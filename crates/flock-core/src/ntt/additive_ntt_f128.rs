@@ -521,13 +521,58 @@ fn v2_dsteal_mode() -> u8 {
     static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
         if std::env::var_os("FLOCK_NO_V2_DSTEAL").is_some() {
             0
-        } else if std::env::var_os("FLOCK_V2_DSTEAL_ALL").is_some() {
+        } else if std::env::var_os("FLOCK_V2_DSTEAL_ALL").is_some() || dsteal_full_enabled() {
             2
         } else {
             1
         }
     });
     *M
+}
+
+/// Whole-pass sibling stealing in the deep pass. In the incumbent schedule
+/// each producer runs every butterfly of its sub-groups alone, and the hash
+/// worker pinned to the same core's SMT sibling only hashes finished blocks;
+/// between blocks it waits in the `help` loop (measured: more than half of
+/// the deep pass). With this on, every sub-group (not only the last
+/// `2 * pairs`) publishes its sweep-1 row chunks and its sixteen per-block
+/// passes through the producer's claim word, and the hash workers claim from
+/// it whenever their own ring is empty. Same butterflies, twiddles, per-block
+/// order and leaf callbacks as the lane-v2 tail path; only which worker runs
+/// a chunk or block changes, so every proof byte is identical.
+/// `FLOCK_NO_DSTEAL_FULL=1` restores the tail-only window and producer-only
+/// stealing.
+#[cfg(target_os = "linux")]
+fn dsteal_full_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DSTEAL_FULL").is_none());
+    *ON
+}
+
+/// Number of trailing deep-pass sub-groups that publish through the claim
+/// word: all of them with whole-pass stealing, else `tail` (the incumbent).
+/// `FLOCK_DSTEAL_WIN=<n>` overrides (diagnostic).
+#[cfg(target_os = "linux")]
+fn dsteal_window(tail: usize) -> usize {
+    static W: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
+        std::env::var("FLOCK_DSTEAL_WIN").ok().and_then(|v| v.parse::<usize>().ok())
+    });
+    match *W {
+        Some(w) => w,
+        None if dsteal_full_enabled() => usize::MAX,
+        None => tail,
+    }
+}
+
+/// With whole-pass stealing a helper drains its own hash ring before it
+/// claims butterfly work, so finished blocks are hashed while still in the
+/// core's cache. `FLOCK_DSTEAL_STEAL_FIRST=1` restores claim-first order.
+#[cfg(target_os = "linux")]
+fn dsteal_hash_first() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        dsteal_full_enabled() && std::env::var_os("FLOCK_DSTEAL_STEAL_FIRST").is_none()
+    });
+    *ON
 }
 
 #[cfg(target_os = "linux")]
@@ -5541,6 +5586,12 @@ impl AdditiveNttF128 {
             // all producers are done and every ring is empty.
             let steal_here = dsteal == 2 || (dsteal == 1 && producer);
             let help = |own: usize| loop {
+                if dsteal_hash_first() {
+                    if let Some(b) = queues[own].try_pop() {
+                        run(b);
+                        continue;
+                    }
+                }
                 if steal_here {
                     let mut got = None;
                     for k in 0..n_pairs {
@@ -5622,7 +5673,7 @@ impl AdditiveNttF128 {
                     }
                     crate::rstrace::evd("dp:claim", i as u32);
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-                    if dsteal != 0 && i + 2 * n_pairs >= n_subs {
+                    if dsteal != 0 && i.saturating_add(dsteal_window(2 * n_pairs)) >= n_subs {
                         use std::sync::atomic::Ordering;
                         let w = &dsteal_words[slot];
                         let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
