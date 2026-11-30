@@ -571,28 +571,26 @@ unsafe fn tr8x16_zmm(stage: *const V8, w: usize) -> [__m512i; 8] {
         let p30 = _mm512_permutex2var_epi32(x6, i10, x7);
         let p31 = _mm512_permutex2var_epi32(x6, i11, x7);
 
-        let i20 = _mm512_setr_epi32(0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23);
-        let i21 = _mm512_setr_epi32(8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31);
-        let q00 = _mm512_permutex2var_epi32(p00, i20, p10);
-        let q01 = _mm512_permutex2var_epi32(p00, i21, p10);
-        let q02 = _mm512_permutex2var_epi32(p01, i20, p11);
-        let q03 = _mm512_permutex2var_epi32(p01, i21, p11);
-        let q10 = _mm512_permutex2var_epi32(p20, i20, p30);
-        let q11 = _mm512_permutex2var_epi32(p20, i21, p30);
-        let q12 = _mm512_permutex2var_epi32(p21, i20, p31);
-        let q13 = _mm512_permutex2var_epi32(p21, i21, p31);
+        // Layers 2 and 3 form two independent 4x4 transposes of 128-bit lanes
+        // (blocks 0..3 and 4..7), using 16 single-uop vshufi32x4 with no index ZMMs.
+        let t00 = _mm512_shuffle_i32x4::<0x88>(p00, p10);
+        let t01 = _mm512_shuffle_i32x4::<0xDD>(p00, p10);
+        let t10 = _mm512_shuffle_i32x4::<0x88>(p20, p30);
+        let t11 = _mm512_shuffle_i32x4::<0xDD>(p20, p30);
+        let u00 = _mm512_shuffle_i32x4::<0x88>(p01, p11);
+        let u01 = _mm512_shuffle_i32x4::<0xDD>(p01, p11);
+        let u10 = _mm512_shuffle_i32x4::<0x88>(p21, p31);
+        let u11 = _mm512_shuffle_i32x4::<0xDD>(p21, p31);
 
-        let i30 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
-        let i31 = _mm512_setr_epi32(8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31);
         [
-            _mm512_permutex2var_epi32(q00, i30, q10),
-            _mm512_permutex2var_epi32(q00, i31, q10),
-            _mm512_permutex2var_epi32(q01, i30, q11),
-            _mm512_permutex2var_epi32(q01, i31, q11),
-            _mm512_permutex2var_epi32(q02, i30, q12),
-            _mm512_permutex2var_epi32(q02, i31, q12),
-            _mm512_permutex2var_epi32(q03, i30, q13),
-            _mm512_permutex2var_epi32(q03, i31, q13),
+            _mm512_shuffle_i32x4::<0x88>(t00, t10),
+            _mm512_shuffle_i32x4::<0x88>(t01, t11),
+            _mm512_shuffle_i32x4::<0xDD>(t00, t10),
+            _mm512_shuffle_i32x4::<0xDD>(t01, t11),
+            _mm512_shuffle_i32x4::<0x88>(u00, u10),
+            _mm512_shuffle_i32x4::<0x88>(u01, u11),
+            _mm512_shuffle_i32x4::<0xDD>(u00, u10),
+            _mm512_shuffle_i32x4::<0xDD>(u01, u11),
         ]
     }
 }
