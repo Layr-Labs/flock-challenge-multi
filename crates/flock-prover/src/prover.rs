@@ -730,6 +730,7 @@ fn prove_fast_ligerito_from_witness_inner<Ch: Challenger>(
         &owned_cfg
     };
 
+    let _hot_scope = flock_core::hot_pool::HotPoolScope::enter();
     let ProveCore {
         zc_proof,
         lc_proof,
@@ -830,6 +831,7 @@ fn prove_fast_ligerito_from_witness_inner<Ch: Challenger>(
         flock_core::rstrace::ev("pv:spin", 0);
         (opened, side_task)
     });
+    drop(_hot_scope);
     if let Some(st) = side_stash.as_ref() {
         if let Some(Some(t)) = side_task {
             flock_core::hot_pool::side::unregister(&t);

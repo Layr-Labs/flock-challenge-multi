@@ -1507,7 +1507,7 @@ pub mod hot_pool {
             std::env::var("FLOCK_HOT_POOL_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2048)
+                .unwrap_or(16384)
         });
         *V
     }
@@ -1590,10 +1590,49 @@ pub mod hot_pool {
                 }
             }
         }
-        rayon::spawn(move || spinner(run, owner, backoff));
+        if run.load(Ordering::Acquire) {
+            rayon::spawn(move || spinner(run, owner, backoff));
+        }
     }
 
-    pub struct HotPool(Arc<AtomicBool>, usize);
+    std::thread_local! {
+        static HANDOFF: core::cell::RefCell<Option<Option<(Arc<AtomicBool>, usize)>>> =
+            const { core::cell::RefCell::new(None) };
+    }
+
+    /// Keeps a single `HotPool` alive across phase boundaries on the owner
+    /// worker thread (zerocheck -> lincheck -> open -> tail_spin_start).
+    pub struct HotPoolScope(bool);
+
+    impl HotPoolScope {
+        pub fn enter() -> Self {
+            let active = HANDOFF.with(|slot| {
+                let mut s = slot.borrow_mut();
+                if s.is_none() {
+                    *s = Some(None);
+                    true
+                } else {
+                    false
+                }
+            });
+            Self(active)
+        }
+    }
+
+    impl Drop for HotPoolScope {
+        fn drop(&mut self) {
+            if !self.0 {
+                return;
+            }
+            let held = HANDOFF.with(|slot| slot.borrow_mut().take().flatten());
+            if let Some((run, prev)) = held {
+                crate::flat_par::TEAM_OWNER.store(prev, Ordering::Release);
+                run.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub struct HotPool(Option<(Arc<AtomicBool>, usize)>);
 
     impl HotPool {
         pub fn start() -> Option<Self> {
@@ -1602,6 +1641,10 @@ pub mod hot_pool {
             }
             if TOP_SP.with(|top| top.get()) == 0 {
                 return None;
+            }
+            // Reuse an already-live HotPool on this owner thread (HotPoolScope).
+            if crate::flat_par::team_ready() {
+                return Some(Self(None));
             }
             let owner = rayon::current_thread_index()?;
             let n = rayon::current_num_threads();
@@ -1629,14 +1672,32 @@ pub mod hot_pool {
             }
             // Lane gl1: the owner may dispatch team regions to the spinners.
             let prev = crate::flat_par::TEAM_OWNER.swap(crate::flat_par::team_token(), Ordering::AcqRel);
-            Some(Self(run, prev))
+            Some(Self(Some((run, prev))))
         }
     }
 
     impl Drop for HotPool {
         fn drop(&mut self) {
-            crate::flat_par::TEAM_OWNER.store(self.1, Ordering::Release);
-            self.0.store(false, Ordering::Release);
+            let Some((run, prev)) = self.0.take() else {
+                return;
+            };
+            if !std::thread::panicking() {
+                let parked = HANDOFF.with(|slot| {
+                    let mut s = slot.borrow_mut();
+                    if let Some(inner) = s.as_mut()
+                        && inner.is_none()
+                    {
+                        *inner = Some((run.clone(), prev));
+                        return true;
+                    }
+                    false
+                });
+                if parked {
+                    return;
+                }
+            }
+            crate::flat_par::TEAM_OWNER.store(prev, Ordering::Release);
+            run.store(false, Ordering::Release);
         }
     }
 

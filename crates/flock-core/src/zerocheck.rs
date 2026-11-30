@@ -620,7 +620,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     static GL1_R345_PRE: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_R345_PRE").is_none());
     let gl1_r345_pre = *GL1_R345_PRE;
-    let r345_pre_slot: std::sync::OnceLock<(Vec<F128>, Option<Vec<F128>>)> = std::sync::OnceLock::new();
+    let r345_pre_slot: std::sync::OnceLock<(Vec<F128>, Option<Vec<F128>>, Option<Vec<F128>>)> = std::sync::OnceLock::new();
     let teq_slot: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let peq_idle = || {
         let peq = peq_slot.get_or_init(|| packed_round2_split_eq(&mlv_pre));
@@ -1293,11 +1293,12 @@ fn prove_packed_padded_inner<C: Challenger>(
             let mut r345_pre = r345_pre_slot.take();
             let eq_lo = round2_eq.as_ref().filter(|eq| eq.n_lo >= 4).map(|eq| {
                 match r345_pre.as_mut() {
-                    Some((lo, _)) if eq_is_early => std::mem::take(lo),
+                    Some((lo, _, _)) if eq_is_early => std::mem::take(lo),
                     _ => multilinear::three_var::marginalize_eq_low3(&eq.lo),
                 }
             });
             let pre_wtab = if eq_is_early { r345_pre.as_ref().and_then(|p| p.1.as_deref()) } else { None };
+            let pre_wtab_casc = if eq_is_early { r345_pre.as_ref().and_then(|p| p.2.as_deref()) } else { None };
             let eq_override = match (&eq_lo, &round2_eq) {
                 (Some(lo), Some(eq)) => Some((&lo[..], &eq.hi[..])),
                 _ => None,
@@ -1334,6 +1335,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     b_canonical,
                     c3_r345,
                     pre_wtab,
+                    pre_wtab_casc,
                     b7,
                     a31,
                 );

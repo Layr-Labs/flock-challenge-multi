@@ -415,37 +415,66 @@ pub(crate) fn hash_indexed_blake3_1k(data: &[u8], indices: &[usize], out: &mut [
     out.par_chunks_mut(BLAKE3_BATCH)
         .zip(indices.par_chunks(BLAKE3_BATCH))
         .for_each(|(outs, positions)| {
-            let n = outs.len();
-            let base_ptr = data.as_ptr();
-            // SAFETY: every element 0..n is written directly into the MaybeUninit
-            // buffer and the entry assertions prove each indexed 1 KiB message
-            // lies in `data`. Shared inputs may alias.
-            let mut inputs = core::mem::MaybeUninit::<[&[u8; LEAF_SIZE]; BLAKE3_BATCH]>::uninit();
-            let inputs_ptr = inputs.as_mut_ptr() as *mut &[u8; LEAF_SIZE];
-            for (i, &pos) in positions.iter().enumerate() {
-                unsafe {
-                    inputs_ptr
-                        .add(i)
-                        .write(&*(base_ptr.add(pos * LEAF_SIZE) as *const [u8; LEAF_SIZE]));
-                }
-            }
-            let inputs_slice: &[&[u8; LEAF_SIZE]] =
-                unsafe { core::slice::from_raw_parts(inputs_ptr, n) };
-            // SAFETY: Hash is exactly 32 initialized bytes; `hash_many`
-            // overwrites every byte in this output chunk.
-            let out_bytes =
-                unsafe { core::slice::from_raw_parts_mut(outs.as_mut_ptr().cast::<u8>(), n * 32) };
-            blake3_platform().hash_many(
-                inputs_slice,
-                &BLAKE3_IV,
-                0,
-                blake3::IncrementCounter::No,
-                0,
-                BLAKE3_CHUNK_START,
-                BLAKE3_CHUNK_END,
-                out_bytes,
-            );
+            hash_indexed_blake3_1k_chunk(data.as_ptr(), outs, positions);
         });
+}
+
+/// Serial variant of [`hash_indexed_blake3_1k`] for background side-workers
+/// so deferred L0 multiproof hashing never injects nested Rayon work onto the
+/// owner's critical path.
+pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out: &mut [Hash]) {
+    const LEAF_SIZE: usize = 1024;
+    assert_eq!(indices.len(), out.len());
+    assert_eq!(data.len() % LEAF_SIZE, 0);
+    let n_leaves = data.len() / LEAF_SIZE;
+    assert!(indices.iter().all(|&i| i < n_leaves));
+    #[cfg(feature = "hash-count")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        hash_count::LEAF_CALLS.fetch_add(out.len() as u64, Relaxed);
+        hash_count::LEAF_COMPRESSIONS.fetch_add(
+            out.len() as u64 * hash_count::blocks(HashKind::Blake3, LEAF_SIZE),
+            Relaxed,
+        );
+    }
+    let base_ptr = data.as_ptr();
+    for (outs, positions) in out.chunks_mut(BLAKE3_BATCH).zip(indices.chunks(BLAKE3_BATCH)) {
+        hash_indexed_blake3_1k_chunk(base_ptr, outs, positions);
+    }
+}
+
+#[inline]
+fn hash_indexed_blake3_1k_chunk(base_ptr: *const u8, outs: &mut [Hash], positions: &[usize]) {
+    const LEAF_SIZE: usize = 1024;
+    let n = outs.len();
+    // SAFETY: every element 0..n is written directly into the MaybeUninit
+    // buffer and the caller assertions prove each indexed 1 KiB message
+    // lies in `data`. Shared inputs may alias.
+    let mut inputs = core::mem::MaybeUninit::<[&[u8; LEAF_SIZE]; BLAKE3_BATCH]>::uninit();
+    let inputs_ptr = inputs.as_mut_ptr() as *mut &[u8; LEAF_SIZE];
+    for (i, &pos) in positions.iter().enumerate() {
+        unsafe {
+            inputs_ptr
+                .add(i)
+                .write(&*(base_ptr.add(pos * LEAF_SIZE) as *const [u8; LEAF_SIZE]));
+        }
+    }
+    let inputs_slice: &[&[u8; LEAF_SIZE]] =
+        unsafe { core::slice::from_raw_parts(inputs_ptr, n) };
+    // SAFETY: Hash is exactly 32 initialized bytes; `hash_many`
+    // overwrites every byte in this output chunk.
+    let out_bytes =
+        unsafe { core::slice::from_raw_parts_mut(outs.as_mut_ptr().cast::<u8>(), n * 32) };
+    blake3_platform().hash_many(
+        inputs_slice,
+        &BLAKE3_IV,
+        0,
+        blake3::IncrementCounter::No,
+        0,
+        BLAKE3_CHUNK_START,
+        BLAKE3_CHUNK_END,
+        out_bytes,
+    );
 }
 
 /// Batched BLAKE3 leaves: `out.len()` messages of `leaf_size` bytes, laid out

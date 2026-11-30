@@ -370,7 +370,7 @@ thread_local! {
 /// Tiles left in the fold when the reconstructing thread starts warming.
 fn sl1_warm_start_tiles() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_SL1_WARM_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+        std::env::var("FLOCK_SL1_WARM_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(128)
     });
     *N
 }
@@ -4826,7 +4826,7 @@ fn gl1_lc_team_min() -> usize {
     }
 }
 
-const GL1_LC_CHUNKS: usize = 16;
+const GL1_LC_CHUNKS: usize = 32;
 
 fn lc_capture_move_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =

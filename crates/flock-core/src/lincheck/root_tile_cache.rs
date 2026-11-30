@@ -58,6 +58,11 @@ pub struct WitnessTileView {
 #[repr(align(64))]
 struct GeneratedTiles([core::mem::MaybeUninit<u8>; 4 * SHIFT_FREE_BLOCKS * 512]);
 
+std::thread_local! {
+    static TLS_GEN_TILES: core::cell::RefCell<Option<Box<GeneratedTiles>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Capture {
     ptr: *mut Block,
@@ -443,7 +448,7 @@ impl RootTileCache {
         static WORD_BATCH: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
             std::env::var("FLOCK_ROOT_FOLD_BATCH")
                 .ok().and_then(|s| s.parse().ok())
-                .filter(|n| (1..=4).contains(n)).unwrap_or(3)
+                .filter(|n| (1..=4).contains(n)).unwrap_or(4)
         });
         let word_batch = if BATCH_WORD_TILES { *WORD_BATCH } else { 4 };
         static TAIL1: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
@@ -479,21 +484,18 @@ impl RootTileCache {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let dynamic = dynamic_tiles_enabled();
         crate::rstrace::ev("rf:par0", workers as u32);
-        planes
-            .par_chunks_mut(stride)
-            .zip(active.par_iter_mut())
-            .enumerate()
-            .for_each(|(worker, (dst, active))| {
+        let run_worker = |worker: usize, dst: &mut [core::mem::MaybeUninit<u8>], active: &mut u8| {
                 crate::rstrace::evd("rf:w0", worker as u32);
-                // MaybeUninit bytes require no initialization; each live tile
-                // is fully overwritten by the checked generator before read.
-                let mut generated = fold_gen.map(|_| unsafe {
-                    Box::<GeneratedTiles>::new_uninit().assume_init()
+                // Reuse a thread-local aligned 370 KiB buffer instead of
+                // allocating/freeing 16 × 370 KiB on every fold.
+                let mut generated = fold_gen.map(|_| {
+                    TLS_GEN_TILES.with(|cell| {
+                        cell.borrow_mut().take().unwrap_or_else(|| unsafe {
+                            Box::<GeneratedTiles>::new_uninit().assume_init()
+                        })
+                    })
                 });
                 let mut mats = [0u64; 128];
-                // Const specialization lets the false worker discard the
-                // entire batch array. The true worker initializes it once,
-                // then fully overwrites only live slots before each call.
                 let mut batch_mats = BATCH_WORD_TILES.then(|| [[0u64; 128]; 4]);
                 let mut first = true;
                 let (mut lo, mut hi) = if dynamic {
@@ -509,11 +511,6 @@ impl RootTileCache {
                         if !dynamic {
                             break;
                         }
-                        // Lane sl1 (`FLOCK_NO_SL1_FOLD_TAIL1`): single-tile
-                        // claims once fewer than `tail1` tiles are left, so the
-                        // workers' last claims end closer together (the plane
-                        // reduce waits for the last one). XOR-accumulated
-                        // planes: any tile-to-worker split gives the same sum.
                         let take = if tail1 != 0
                             && self.tiles.saturating_sub(next.load(std::sync::atomic::Ordering::Relaxed)) <= tail1
                         {
@@ -550,6 +547,26 @@ impl RootTileCache {
                                     &mut matrix[t * 16..(t + 1) * 16]);
                             }
                         }
+                        #[cfg(all(
+                            target_arch = "x86_64",
+                            target_feature = "avx512f",
+                            target_feature = "avx512bw",
+                            target_feature = "avx512vbmi",
+                            target_feature = "gfni"
+                        ))]
+                        if shift_free {
+                            unsafe {
+                                kernels::gfni_fold_word_tiles4_all_blocks_sf(
+                                    source,
+                                    matrices.as_ptr().cast::<u64>(),
+                                    dst.as_mut_ptr().cast::<u8>(),
+                                    count,
+                                    first,
+                                );
+                            }
+                            first = false;
+                            continue;
+                        }
                         for block in 0..fold_blocks {
                             if pipelined {
                                 unsafe {
@@ -561,15 +578,6 @@ impl RootTileCache {
                                 }
                                 continue;
                             }
-                            // SAFETY: tile + count <= hi <= self.tiles, each
-                            // source block has eight initialized 64-byte rows,
-                            // and actual tile stride is blocks*512. Arrays of
-                            // u64 have contiguous layout; every live matrix
-                            // slot was fully overwritten above, and the leaf
-                            // reads exactly count slots. Every dst byte is
-                            // exclusively owned by this worker. On its first
-                            // batch the leaf initializes all sixteen planes
-                            // without reading dst; later calls load them once.
                             unsafe {
                                 kernels::gfni_fold_word_tiles4(
                                     source.add(block * 512),
@@ -594,11 +602,29 @@ impl RootTileCache {
                         let eq8 = logical_eq8(8 * (tile * DIRECT_FOLD_TILE_STRIPES + t));
                         kernels::fold_mats_from_basis(&eq8, &mut mats[t * 16..(t + 1) * 16]);
                     }
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "avx512bw",
+                        target_feature = "avx512vbmi",
+                        target_feature = "gfni"
+                    ))]
+                    if shift_free {
+                        if let Some(base) = generated_base {
+                            unsafe {
+                                kernels::gfni_fold_word_tiles4_all_blocks_sf(
+                                    base,
+                                    mats.as_ptr(),
+                                    dst.as_mut_ptr().cast::<u8>(),
+                                    1,
+                                    first,
+                                );
+                            }
+                            first = false;
+                            continue;
+                        }
+                    }
                     for block in 0..fold_blocks {
-                        // SAFETY: the fully initialized immutable cache is
-                        // 64-byte aligned; this worker owns every dst plane.
-                        // Its first tile initializes all live planes before
-                        // subsequent tiles load their accumulators.
                         unsafe {
                             let src = if let Some(base) = generated_base {
                                 base.add(block * 512).cast::<__m512i>()
@@ -624,9 +650,19 @@ impl RootTileCache {
                     }
                     first = false;
                 }
+                if let Some(buf) = generated {
+                    TLS_GEN_TILES.with(|cell| {
+                        *cell.borrow_mut() = Some(buf);
+                    });
+                }
                 *active = u8::from(!first);
                 crate::rstrace::evd("rf:w1", worker as u32);
-            });
+        };
+        planes
+            .par_chunks_mut(stride)
+            .zip(active.par_iter_mut())
+            .enumerate()
+            .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
         crate::rstrace::ev("rf:red0", 0);
         let active_workers: Vec<usize> = active
             .into_iter()
@@ -652,17 +688,16 @@ impl RootTileCache {
         if shift_free {
             debug_assert!(self.fixed_roots && n_out == 177 * 64);
             let out_addr = out.as_mut_ptr() as usize;
-            (0..fold_blocks).into_par_iter().for_each(|block| {
+            let reduce_sf_block = |block: usize| {
                 crate::rstrace::evd("rf:rb", block as u32);
-                let mut buf = [F128::ZERO; 64];
-                unsafe {
-                    reduce_worker_plane_block(&planes, stride, &active_workers, block, &mut buf);
-                }
                 let out = out_addr as *mut F128;
                 unsafe {
                     if block < 13 {
-                        core::ptr::copy_nonoverlapping(buf.as_ptr(), out.add(block * 64), 64);
+                        let dst = core::slice::from_raw_parts_mut(out.add(block * 64), 64);
+                        reduce_worker_plane_block(&planes, stride, &active_workers, block, dst);
                     } else {
+                        let mut buf = [F128::ZERO; 64];
+                        reduce_worker_plane_block(&planes, stride, &active_workers, block, &mut buf);
                         let g = (block - 13) / 3;
                         let j = (block - 13) % 3;
                         let base = 897 + 186 * g + 62 * j;
@@ -673,7 +708,19 @@ impl RootTileCache {
                         }
                     }
                 }
-            });
+            };
+            static C4_RED_TEAM: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_REDTEAM").is_none());
+            if *C4_RED_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+                crate::flat_par::team_map_reduce(
+                    fold_blocks,
+                    reduce_sf_block,
+                    || (),
+                    |_, _| (),
+                );
+            } else {
+                (0..fold_blocks).into_par_iter().for_each(reduce_sf_block);
+            }
             crate::rstrace::ev("lcf:reduced", 0);
             out[833..897].fill(F128::ZERO);
             out[897 + 186 * 56..].fill(F128::ZERO);

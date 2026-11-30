@@ -6545,8 +6545,12 @@ impl AdditiveNttF128 {
                     kernels::row_prepared::<0>(base, group_stride, num_ntts, lanes, r, &t, 0, &prepared);
                 } else if hint == 1 {
                     kernels::row_prepared::<1>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
-                } else {
+                } else if hint == 2 {
                     kernels::row_prepared::<2>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                } else if hint == 3 {
+                    kernels::row_prepared::<3>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                } else {
+                    kernels::row_prepared::<4>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
                 }
             }
             if packed {
@@ -10363,9 +10367,11 @@ impl WitnessWindowSeed<'_>{
   if first+count==128&&self.target.odd_tail==0 {for row in 0..8{input.add(row*source_cols+source_cols-4).write_bytes(0,4);}}
   let parity=first/64;let col=first%64;let limit=if parity==1{64-self.target.odd_tail}else{64};let active=count.min(limit.saturating_sub(col));
   assert!(active.is_multiple_of(4));if active==0{return;}
-  for kbit in 0..2{let kp=seed_top_stage_row(2*kpair+kbit,self.target.stage_perm);let dst=self.target.output[parity].add(kp*64+col);
-   kernels::seed_window_prepared(input.add(first%source_cols),2,kbit,dst,dst.add(256*64),source_cols,active,&self.prepared);
-  }
+  let kp0=seed_top_stage_row(2*kpair,self.target.stage_perm);
+  let kp1=seed_top_stage_row(2*kpair+1,self.target.stage_perm);
+  let dst0=self.target.output[parity].add(kp0*64+col);
+  let dst1=self.target.output[parity].add(kp1*64+col);
+  kernels::seed_window_prepared_pair(input.add(first%source_cols),dst0,dst1,source_cols,active,&self.prepared);
  }}
 }
 

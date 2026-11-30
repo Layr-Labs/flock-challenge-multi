@@ -601,11 +601,6 @@ fn preseed_spinner(epoch: u64, owner: usize, backoff: usize) {
             }
         }
         spins += 1;
-        // Before the seed (PRESEED_HOLD) the callback does not hand over to a re-spawned copy: a re-spawned job
-        // sits on this worker's deque, where another spinner's `yield_now` steals it, runs it nested, fails the
-        // admission check above and drops it, so the chain ends and this worker goes to sleep. Measured: within
-        // about a millisecond most workers were asleep again (7-13 of 16 CPUs halted when the seed arrived).
-        // This callback runs at the top of the worker's stack (admission), so staying in it suspends nothing.
         if spins >= PRESEED_SPINS_PER_JOB && !PRESEED_HOLD.load(Ordering::Relaxed) {
             break;
         }
@@ -706,7 +701,6 @@ fn spin_read_line_fd(fd: i32) -> Option<Vec<u8>> {
         if n > 0 {
             line.extend_from_slice(&chunk[..n as usize]);
             if line.contains(&b'\n') || line.len() >= 256 {
-                restore();
                 return Some(line);
             }
             continue;
@@ -1005,7 +999,7 @@ fn publish_sized(path: &Path, bundle: &R1csProofBundleLigerito) -> Option<Result
     // length; the bundle is ordinary heap memory.
     unsafe {
         if par && gl2_enc_win() {
-            enc.write_win(bundle, f.base as *mut u8, rayon::current_num_threads().clamp(1, 64));
+            enc.write_win(bundle, f.base as *mut u8, (rayon::current_num_threads() * 2).clamp(1, 64));
         } else if par {
             enc.write_par(bundle, f.base as *mut u8);
         } else {
@@ -1486,20 +1480,20 @@ fn speculative_main(
             if inline {
                 let n = 1usize << log2_size;
                 let init = generator_init(log2_size, seed);
-                let published = SpecBlocks::Endpoints {
-                    len: n,
-                    first: gen_block(init, 0),
-                    last: gen_block(init, n - 1),
-                };
-                {
+                if direct_proof_path.is_none() {
+                    let published = SpecBlocks::Endpoints {
+                        len: n,
+                        first: gen_block(init, 0),
+                        last: gen_block(init, n - 1),
+                    };
                     let mut state = shared().state.lock().unwrap_or_else(|e| e.into_inner());
                     state.seed_at = Some(seed_at);
                     state.blocks_at = Some(std::time::Instant::now());
                     state.blocks = Some(published);
                     flock_core::rstrace::ev("sp:locked", 0);
                     shared().signal.notify_all();
+                    flock_core::rstrace::ev("sp:notified", 0);
                 }
-                flock_core::rstrace::ev("sp:notified", 0);
                 return run(setup_addr, BlockSource::Closed { init, len: n });
             }
 

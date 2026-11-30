@@ -78,13 +78,14 @@ impl Acc {
         }
     }
     #[inline(always)]
-    unsafe fn finish(&self, p: *mut V16) {
+    unsafe fn finish_pair(&self) -> (V16, V16) {
         unsafe {
             let me = _mm512_ternarylogic_epi64::<0x96>(self.me, self.le, self.he);
             let mo = _mm512_ternarylogic_epi64::<0x96>(self.mo, self.lo, self.ho);
-            *p = flock_core::field::gf2_128::x86_64::ghash_reduce_acc_x4(self.le, me, self.he);
-            *p.add(1) =
-                flock_core::field::gf2_128::x86_64::ghash_reduce_acc_x4(self.lo, mo, self.ho);
+            (
+                flock_core::field::gf2_128::x86_64::ghash_reduce_acc_x4(self.le, me, self.he),
+                flock_core::field::gf2_128::x86_64::ghash_reduce_acc_x4(self.lo, mo, self.ho),
+            )
         }
     }
 }
@@ -121,22 +122,17 @@ impl<'a> FoldW16<'a> {
                 1 => self.word1 = v,
                 2 => self.word2 = v,
                 _ => {
-                    let ia =
-                        _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
-                    let ib = _mm512_setr_epi32(
-                        8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31,
-                    );
                     let w = self.weights.lohi[(WORD / 4) % 64];
                     let s = self.weights.sum[(WORD / 4) % 64];
                     self.a.add(
-                        _mm512_permutex2var_epi32(self.word0, ia, self.word1),
-                        _mm512_permutex2var_epi32(self.word2, ia, v),
+                        _mm512_unpacklo_epi32(self.word0, self.word1),
+                        _mm512_unpacklo_epi32(self.word2, v),
                         w,
                         s,
                     );
                     self.b.add(
-                        _mm512_permutex2var_epi32(self.word0, ib, self.word1),
-                        _mm512_permutex2var_epi32(self.word2, ib, v),
+                        _mm512_unpackhi_epi32(self.word0, self.word1),
+                        _mm512_unpackhi_epi32(self.word2, v),
                         w,
                         s,
                     );
@@ -179,8 +175,17 @@ impl<'a> FoldW16<'a> {
     #[inline(always)]
     unsafe fn finish_half(&self, half: usize, out: *mut V16) {
         unsafe {
-            self.a.finish(out.add(half * 4));
-            self.b.finish(out.add(half * 4 + 2));
+            let (ae, ao) = self.a.finish_pair();
+            let (be, bo) = self.b.finish_pair();
+            let p = out.add(half * 4);
+            let e0 = _mm512_shuffle_i64x2::<0x44>(ae, be);
+            let o0 = _mm512_shuffle_i64x2::<0x44>(ao, bo);
+            let e1 = _mm512_shuffle_i64x2::<0xEE>(ae, be);
+            let o1 = _mm512_shuffle_i64x2::<0xEE>(ao, bo);
+            *p = _mm512_shuffle_i64x2::<0xD8>(e0, e0);
+            *p.add(1) = _mm512_shuffle_i64x2::<0xD8>(o0, o0);
+            *p.add(2) = _mm512_shuffle_i64x2::<0xD8>(e1, e1);
+            *p.add(3) = _mm512_shuffle_i64x2::<0xD8>(o1, o1);
         }
     }
 }
