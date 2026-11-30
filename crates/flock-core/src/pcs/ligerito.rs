@@ -2464,8 +2464,6 @@ unsafe fn inverse_ntt_layer_half1_avx512(
     use core::arch::x86_64::*;
     debug_assert!(data.len().is_multiple_of(8));
     unsafe {
-        let idx_top = _mm512_set_epi64(13, 12, 9, 8, 5, 4, 1, 0);
-        let idx_bot = _mm512_set_epi64(15, 14, 11, 10, 7, 6, 3, 2);
         let idx_zip0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
         let idx_zip1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
         let ptr = data.as_mut_ptr();
@@ -2474,8 +2472,8 @@ unsafe fn inverse_ntt_layer_half1_avx512(
         while off < data.len() {
             let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
             let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
-            let y0 = _mm512_permutex2var_epi64(v0, idx_top, v1);
-            let y1 = _mm512_permutex2var_epi64(v0, idx_bot, v1);
+            let y0 = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+            let y1 = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
             let b = base_block + (off >> 1);
             let vt = f128x4_set(
                 ntt.twiddle(layer, b),
@@ -2511,24 +2509,22 @@ unsafe fn inverse_ntt_layer_half2_avx512(
     use core::arch::x86_64::*;
     debug_assert!(data.len().is_multiple_of(8));
     unsafe {
-        let idx_top = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let idx_bot = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
         let ptr = data.as_mut_ptr();
         let base_block = global_base >> 2;
         let mut off = 0usize;
         while off < data.len() {
             let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
             let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
-            let y0 = _mm512_permutex2var_epi64(v0, idx_top, v1);
-            let y1 = _mm512_permutex2var_epi64(v0, idx_bot, v1);
+            let y0 = _mm512_shuffle_i64x2::<0x44>(v0, v1);
+            let y1 = _mm512_shuffle_i64x2::<0xEE>(v0, v1);
             let b = base_block + (off >> 2);
             let t0 = ntt.twiddle(layer, b);
             let t1 = ntt.twiddle(layer, b + 1);
             let vt = f128x4_set(t0, t0, t1, t1);
             let vv = _mm512_xor_si512(y0, y1);
             let vu = _mm512_xor_si512(y0, ghash_mul_x4(vv, vt));
-            let out0 = _mm512_permutex2var_epi64(vu, idx_top, vv);
-            let out1 = _mm512_permutex2var_epi64(vu, idx_bot, vv);
+            let out0 = _mm512_shuffle_i64x2::<0x44>(vu, vv);
+            let out1 = _mm512_shuffle_i64x2::<0xEE>(vu, vv);
             _mm512_storeu_si512(ptr.add(off) as *mut __m512i, out0);
             _mm512_storeu_si512(ptr.add(off + 4) as *mut __m512i, out1);
             off += 8;
@@ -5444,6 +5440,8 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
         let bc_ptr = bc.as_mut_ptr();
         let dst_aligned =
             (fc_ptr as usize).is_multiple_of(16) && (bc_ptr as usize).is_multiple_of(16);
+        let dst_aligned64 =
+            (fc_ptr as usize).is_multiple_of(64) && (bc_ptr as usize).is_multiple_of(64);
 
         let deferred_vec = if CORR {
             use crate::field::gf2_128::x86_64::ghash_shift64_x4;
@@ -5475,7 +5473,9 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
             )
         };
         let store4 = |value: __m512i, ptr: *mut F128| {
-            if stream && dst_aligned {
+            if stream && dst_aligned64 {
+                _mm512_stream_si512(ptr.cast::<__m512i>(), value);
+            } else if stream && dst_aligned {
                 _mm_stream_si128(
                     ptr.cast::<__m128i>(),
                     _mm512_extracti32x4_epi32::<0>(value),
@@ -5521,16 +5521,41 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
             )
         };
 
+        // Join fold and OOD split partials before their common linear reduction.
+        let fold4_ood = |p: *const F128, source: usize,
+                             e: __m512i, sx: __m512i, sx64: __m512i| -> __m512i {
+            let a = _mm512_loadu_si512(p.add(source).cast());
+            let b = _mm512_loadu_si512(p.add(source + 4).cast());
+            let even = _mm512_shuffle_i32x4::<0x88>(a, b);
+            let odd = _mm512_shuffle_i32x4::<0xDD>(a, b);
+            let x = _mm512_xor_si512(even, odd);
+            let lo = _mm512_xor_si512(
+                _mm512_xor_si512(_mm512_clmulepi64_epi128::<0x00>(x, r_x4), _mm512_clmulepi64_epi128::<0x01>(x, r_x64)),
+                _mm512_xor_si512(_mm512_clmulepi64_epi128::<0x00>(e, sx), _mm512_clmulepi64_epi128::<0x01>(e, sx64)));
+            let hi = _mm512_xor_si512(
+                _mm512_xor_si512(_mm512_clmulepi64_epi128::<0x10>(x, r_x4), _mm512_clmulepi64_epi128::<0x11>(x, r_x64)),
+                _mm512_xor_si512(_mm512_clmulepi64_epi128::<0x10>(e, sx), _mm512_clmulepi64_epi128::<0x11>(e, sx64)));
+            let top = _mm512_clmulepi64_epi128::<0x01>(hi, _mm512_set1_epi64(0x87));
+            _mm512_xor_si512(even, _mm512_xor_si512(lo, _mm512_xor_si512(_mm512_bslli_epi128::<8>(hi), top)))
+        };
+
         let mut t = 0usize;
         while t + 8 <= len {
             let f0 = fold4(f_ptr, 2 * (base + t));
             let f1 = fold4(f_ptr, 2 * (base + t + 4));
-            let (mut b0, mut b1) = match defer_one {
-                Some(dptr) => (
+            let joined = match (defer_one, ood_vec) {
+                (None, Some((eptr, sx, sx64))) => Some((
+                    fold4_ood(b_ptr, 2 * (base + t), _mm512_loadu_si512(eptr.add(t).cast()), sx, sx64),
+                    fold4_ood(b_ptr, 2 * (base + t + 4), _mm512_loadu_si512(eptr.add(t + 4).cast()), sx, sx64))),
+                _ => None,
+            };
+            let (mut b0, mut b1) = match (joined, defer_one) {
+                (Some(pair), _) => pair,
+                (None, Some(dptr)) => (
                     fold4_sum(b_ptr, dptr, 2 * (base + t)),
                     fold4_sum(b_ptr, dptr, 2 * (base + t + 4)),
                 ),
-                None => (fold4(b_ptr, 2 * (base + t)), fold4(b_ptr, 2 * (base + t + 4))),
+                (None, None) => (fold4(b_ptr, 2 * (base + t)), fold4(b_ptr, 2 * (base + t + 4))),
             };
             if CORR {
                 if let (None, Some((dptr, ax, ax64))) = (defer_one, deferred_vec) {
@@ -5543,7 +5568,7 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
                         ghash_mul_x4_split(fold4(dptr, 2 * (base + t + 4)), ax, ax64),
                     );
                 }
-                if let Some((eptr, sx, sx64)) = ood_vec {
+                if let (None, Some((eptr, sx, sx64))) = (joined, ood_vec) {
                     let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
                     let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
                     b0 = _mm512_xor_si512(b0, ghash_mul_x4_split(e0, sx, sx64));
@@ -5651,7 +5676,7 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
 
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
     });
     *MAX
 }
@@ -8005,13 +8030,25 @@ fn h3_fold64_seed_pipeline(
     // A fold64 output row (8 F128) is one seed position (`num_ntts` F128).
     assert_eq!(num_ntts, 8);
     let per_group = n_prod / groups;
-    // Group mask each seed task reads: pure geometry, built once.
-    static DEPS: std::sync::OnceLock<(usize, usize, usize, Vec<u64>)> = std::sync::OnceLock::new();
+    // Group mask each seed task reads + claim order: pure geometry, built once.
+    const CONS: u32 = 1 << 31;
+    static DEPS: std::sync::OnceLock<(usize, usize, usize, Vec<u64>, Vec<u32>)> =
+        std::sync::OnceLock::new();
     let deps = DEPS.get_or_init(|| {
-        let masks = (0..n_cons)
+        let masks: Vec<u64> = (0..n_cons)
             .map(|t| plan.task_positions(t).fold(0u64, |m, p| m | 1u64 << tasks.row_group(p)))
             .collect();
-        (n_prod, groups, n_cons, masks)
+        let mut seq: Vec<u32> = Vec::with_capacity(n_prod + n_cons);
+        let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); groups];
+        for (t, &m) in masks.iter().enumerate() {
+            let last = 63 - m.leading_zeros() as usize;
+            by_group[(last + H3_PIPE_LAG).min(groups - 1)].push(t as u32);
+        }
+        for (g, cons) in by_group.iter().enumerate() {
+            seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
+            seq.extend(cons.iter().map(|&t| t | CONS));
+        }
+        (n_prod, groups, n_cons, masks, seq)
     });
     if deps.0 != n_prod || deps.1 != groups || deps.2 != n_cons {
         crate::scratch::give_f128(mat);
@@ -8021,67 +8058,66 @@ fn h3_fold64_seed_pipeline(
         return Some(H3Seeded::Folded);
     }
     let masks = &deps.3;
-    // Claim order: fold64 tasks in order; a seed task right after the
-    // fold64 tasks of group (its last group + LAG).
-    let mut seq: Vec<u32> = Vec::with_capacity(n_prod + n_cons);
-    let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); groups];
-    for (t, &m) in masks.iter().enumerate() {
-        let last = 63 - m.leading_zeros() as usize;
-        by_group[(last + H3_PIPE_LAG).min(groups - 1)].push(t as u32);
-    }
-    const CONS: u32 = 1 << 31;
-    for (g, cons) in by_group.iter().enumerate() {
-        seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
-        seq.extend(cons.iter().map(|&t| t | CONS));
-    }
-    let done: Vec<AtomicU32> = (0..groups).map(|_| AtomicU32::new(0)).collect();
+    let seq = &deps.4;
+    let done: [AtomicU32; 64] = std::array::from_fn(|_| AtomicU32::new(0));
     let next = AtomicUsize::new(0);
     let fin = AtomicUsize::new(0);
     let out = folded_f.as_mut_ptr() as usize;
     let cw = mat.as_mut_ptr() as usize;
-    let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, &seq, &done, &next, &fin);
+    let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, seq, &done[..groups], &next, &fin);
+    std::thread_local! {
+        static H3_STAGING: std::cell::RefCell<Vec<F128>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
-        let mut buf: Option<Vec<F128>> = None;
-        let mut gfni_tmp: Option<crate::scratch::LocalBuf> = None;
-        loop {
-            let s = next.fetch_add(1, Ordering::Relaxed);
-            if s >= seq.len() {
-                if let Some(t) = tail {
-                    while fin.load(Ordering::Acquire) < seq.len() && t.run_one(&mut gfni_tmp) {}
-                }
-                break;
-            }
-            let item = seq[s];
-            if item & CONS == 0 {
-                let u = item as usize;
-                // SAFETY: `out` is the full fold64 output; `u` is claimed once.
-                unsafe { tasks.run(u, out as *mut F128) };
-                done[u / per_group].fetch_add(1, Ordering::Release);
-            } else {
-                let t = (item & !CONS) as usize;
-                let mut m = masks[t];
-                while m != 0 {
-                    let g = m.trailing_zeros() as usize;
-                    while done[g].load(Ordering::Acquire) < per_group as u32 {
-                        core::hint::spin_loop();
+        H3_STAGING.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let mut gfni_tmp: Option<crate::scratch::LocalBuf> = None;
+            let mut did_nt = false;
+            loop {
+                let s = next.fetch_add(1, Ordering::Relaxed);
+                if s >= seq.len() {
+                    if let Some(t) = tail {
+                        while fin.load(Ordering::Acquire) < seq.len() && t.run_one(&mut gfni_tmp) {}
                     }
-                    m &= m - 1;
+                    break;
                 }
-                let b = buf.get_or_insert_with(|| plan.staging());
-                // SAFETY: every message row task `t` reads is final (its
-                // groups are done); `t` is claimed once and writes only its
-                // own codeword rows; NT stores are fenced right after.
-                unsafe {
-                    if nt {
-                        plan.run::<true>(out as *const F128, cw as *mut F128, t, b);
-                        core::arch::x86_64::_mm_sfence();
-                    } else {
-                        plan.run::<false>(out as *const F128, cw as *mut F128, t, b);
+                let item = seq[s];
+                if item & CONS == 0 {
+                    let u = item as usize;
+                    // SAFETY: `out` is the full fold64 output; `u` is claimed once.
+                    unsafe { tasks.run(u, out as *mut F128) };
+                    done[u / per_group].fetch_add(1, Ordering::Release);
+                } else {
+                    let t = (item & !CONS) as usize;
+                    let mut m = masks[t];
+                    while m != 0 {
+                        let g = m.trailing_zeros() as usize;
+                        while done[g].load(Ordering::Acquire) < per_group as u32 {
+                            core::hint::spin_loop();
+                        }
+                        m &= m - 1;
+                    }
+                    if buf.is_empty() {
+                        *buf = plan.staging();
+                    }
+                    // SAFETY: every message row task `t` reads is final (its
+                    // groups are done); `t` is claimed once and writes only its
+                    // own codeword rows; NT stores are fenced once before thread exit.
+                    unsafe {
+                        if nt {
+                            plan.run::<true>(out as *const F128, cw as *mut F128, t, &mut buf);
+                            did_nt = true;
+                        } else {
+                            plan.run::<false>(out as *const F128, cw as *mut F128, t, &mut buf);
+                        }
                     }
                 }
+                fin.fetch_add(1, Ordering::Release);
             }
-            fin.fetch_add(1, Ordering::Release);
-        }
+            if did_nt {
+                unsafe { core::arch::x86_64::_mm_sfence() };
+            }
+        });
     });
     for d in done.iter() {
         assert_eq!(d.load(Ordering::Acquire), per_group as u32, "fold64 task group incomplete");
@@ -9322,6 +9358,17 @@ struct SparseDualFoldWork {
     deep_delta: Option<SumcheckMessage>,
     deep_basis: Option<Vec<F128>>,
     deep_left: Option<usize>,
+    /// A deep dual reached its depth on the open's terminal fold and its
+    /// materialization was skipped (`FLOCK_NO_TERMINAL_DUAL_SKIP` kills).
+    deep_skipped: bool,
+}
+
+/// Kill switch for the terminal-fold skip in [`sparse_duals_fold_step`]:
+/// `FLOCK_NO_TERMINAL_DUAL_SKIP` (any value) keeps materializing and merging a
+/// deep dual that completes on the last fold of the open. Read once per process.
+fn terminal_dual_skip_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_TERMINAL_DUAL_SKIP").is_none())
 }
 
 /// Lane opus-pcs: whether the next fold step materializes any sparse dual
@@ -9345,6 +9392,7 @@ fn sparse_duals_fold_step(
     ri: F128,
     defer_l0: bool,
     defer_deep: bool,
+    terminal: bool,
 ) -> SparseDualFoldWork {
     let mut work = SparseDualFoldWork {
         l0_delta: None,
@@ -9353,6 +9401,7 @@ fn sparse_duals_fold_step(
         deep_delta: None,
         deep_basis: None,
         deep_left: None,
+        deep_skipped: false,
     };
     if let Some((dual, fold_challenges)) = l0.as_mut() {
         fold_challenges.push(ri);
@@ -9382,11 +9431,21 @@ fn sparse_duals_fold_step(
         }
         if fold_challenges.len() == dual.depth {
             assert!(
-                !l0_materialized_here && work.deep_basis.is_none() && work.deep_left.is_none(),
+                !l0_materialized_here
+                    && work.deep_basis.is_none()
+                    && work.deep_left.is_none()
+                    && !work.deep_skipped,
                 "two sparse duals materialize into one fold"
             );
             if defer_deep {
                 work.deep_left = Some(k);
+            } else if terminal && terminal_dual_skip_enabled() {
+                // The open's last fold: the caller would merge this basis
+                // into `combined_basis`, but after this fold the prover reads
+                // only `f` (the final `yr`) and the transcript, never the
+                // combined basis. The round delta above is kept, so the
+                // message is unchanged; only the materialize and merge go.
+                work.deep_skipped = true;
             } else {
                 work.deep_basis = Some(dual.materialize_after_folds(fold_challenges));
             }
@@ -9673,6 +9732,28 @@ fn sample_distinct_queries<Ch: Challenger>(
     );
     let mut out = Vec::with_capacity(count);
     if gl2_qs_reuse() && count <= 256 && block_len < u32::MAX as usize {
+        // The final ranked opening has 1024 possible positions. Membership
+        // fits on the stack, and bit order is already the required query order.
+        if block_len == 1024 {
+            let mut words = [0u64; 16];
+            let mut distinct = 0;
+            crate::rstrace::evd("qs:begin", count as u32);
+            while distinct < count {
+                let q = (challenger.sample_f128().lo as usize) & 1023;
+                let word = &mut words[q >> 6];
+                let bit = 1u64 << (q & 63);
+                distinct += usize::from(*word & bit == 0);
+                *word |= bit;
+            }
+            crate::rstrace::evd("qs:drawn", count as u32);
+            for (i, mut word) in words.into_iter().enumerate() {
+                while word != 0 {
+                    out.push(i * 64 + word.trailing_zeros() as usize);
+                    word &= word - 1;
+                }
+            }
+            return out;
+        }
         // Lane gl2: same draws, same first-occurrence dedupe, small hash set.
         Gl2QSet::with(|seen| {
             crate::rstrace::evd("qs:begin", count as u32);
@@ -10846,6 +10927,9 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             // it to the combined basis).
             let defer_l0 = op_bg_dual_enabled() && j + 1 == k_i && i + 1 < r;
             let defer_deep = od_deep_bg_enabled() && j + 1 == k_i && i + 1 < r;
+            // The last fold of the open: nothing reads the combined basis
+            // after it (the final level returns `yr = f` and the transcript).
+            let terminal = i + 1 == r && j + 1 == k_i;
             // Lane op: a background basis joins this level's first fold.
             if j == 0 {
                 if let Some(job) = op_bg_job.take() {
@@ -10858,17 +10942,17 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 let (l0, deep, scp) =
                     (&mut active_sparse_dual_0, &mut active_deep_duals, &mut sc_prover);
                 if c4_join_swap_enabled() && c4_fold_wants_team(scp.f().len()) {
-                    rayon::join(|| scp.fold(ri), || sparse_duals_fold_step(l0, deep, ri, defer_l0, defer_deep))
+                    rayon::join(|| scp.fold(ri), || sparse_duals_fold_step(l0, deep, ri, defer_l0, defer_deep, terminal))
                 } else {
                     let (work, msg) = rayon::join(
-                        || sparse_duals_fold_step(l0, deep, ri, defer_l0, defer_deep),
+                        || sparse_duals_fold_step(l0, deep, ri, defer_l0, defer_deep, terminal),
                         || scp.fold(ri),
                     );
                     (msg, work)
                 }
             } else {
                 let msg = sc_prover.fold(ri);
-                (msg, sparse_duals_fold_step(&mut active_sparse_dual_0, &mut active_deep_duals, ri, defer_l0, defer_deep))
+                (msg, sparse_duals_fold_step(&mut active_sparse_dual_0, &mut active_deep_duals, ri, defer_l0, defer_deep, terminal))
             };
             if let Some(delta) = dual_work.l0_delta {
                 msg = sc_prover.add_to_last_message(delta);
@@ -12930,6 +13014,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn final_query_bitmap_matches_order_and_challenger_state() {
+        use crate::challenger::FsChallenger;
+        use std::collections::BTreeSet;
+
+        for kind in [HashKind::Blake3, HashKind::Sha256] {
+            let mut actual = FsChallenger::with_hash(b"query-bitmap", kind);
+            let mut reference = actual.clone();
+            for (domain, count) in [(0, 0), (1024, 0), (1024, 1), (1024, 36),
+                                    (1024, 256), (1024, 257), (1023, 36), (1025, 36)] {
+                let mut selected = BTreeSet::new();
+                while selected.len() < count {
+                    selected.insert(reference.sample_f128().lo as usize % domain);
+                }
+                assert_eq!(
+                    sample_distinct_queries(&mut actual, domain, count),
+                    selected.into_iter().collect::<Vec<_>>(),
+                );
+                assert_eq!(actual.sample_f128(), reference.sample_f128());
+            }
+        }
+    }
 
     #[test]
     fn query_phase_gathers_match_sequential_oracles() {
