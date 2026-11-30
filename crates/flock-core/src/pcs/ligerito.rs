@@ -5651,7 +5651,7 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
 
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
     });
     *MAX
 }
@@ -8034,7 +8034,9 @@ fn h3_fold64_seed_pipeline(
         seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
         seq.extend(cons.iter().map(|&t| t | CONS));
     }
-    let done: Vec<AtomicU32> = (0..groups).map(|_| AtomicU32::new(0)).collect();
+    // `groups` is bounded above by 64, so this task-local state neither needs
+    // a heap allocation nor a dynamically sized synchronization object.
+    let done: [AtomicU32; 64] = std::array::from_fn(|_| AtomicU32::new(0));
     let next = AtomicUsize::new(0);
     let fin = AtomicUsize::new(0);
     let out = folded_f.as_mut_ptr() as usize;
@@ -8070,11 +8072,11 @@ fn h3_fold64_seed_pipeline(
                 let b = buf.get_or_insert_with(|| plan.staging());
                 // SAFETY: every message row task `t` reads is final (its
                 // groups are done); `t` is claimed once and writes only its
-                // own codeword rows; NT stores are fenced right after.
+                // own codeword rows. All of this worker's NT stores are
+                // fenced together before it leaves the Rayon task.
                 unsafe {
                     if nt {
                         plan.run::<true>(out as *const F128, cw as *mut F128, t, b);
-                        core::arch::x86_64::_mm_sfence();
                     } else {
                         plan.run::<false>(out as *const F128, cw as *mut F128, t, b);
                     }
@@ -8082,8 +8084,13 @@ fn h3_fold64_seed_pipeline(
             }
             fin.fetch_add(1, Ordering::Release);
         }
+        if nt {
+            // A single fence publishes every non-temporal store issued by
+            // this worker before the enclosing parallel region can finish.
+            unsafe { core::arch::x86_64::_mm_sfence() };
+        }
     });
-    for d in done.iter() {
+    for d in done.iter().take(groups) {
         assert_eq!(d.load(Ordering::Acquire), per_group as u32, "fold64 task group incomplete");
     }
     Some(H3Seeded::Seeded { mat, ntt })

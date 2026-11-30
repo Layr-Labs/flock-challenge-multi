@@ -1507,7 +1507,7 @@ pub mod hot_pool {
             std::env::var("FLOCK_HOT_POOL_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(2048)
+                .unwrap_or(65536)
         });
         *V
     }
@@ -1578,13 +1578,13 @@ pub mod hot_pool {
             return;
         };
         let mut team_last = 0u64;
-        for _ in 0..spins_per_job() {
+        for iter in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
                 return;
             }
             crate::flat_par::team_poll(&mut team_last);
             side::poll(backoff == 64);
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+            if iter & 7 == 0 && !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
                 for _ in 0..backoff {
                     core::hint::spin_loop();
                 }

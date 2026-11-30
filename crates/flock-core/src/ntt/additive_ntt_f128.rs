@@ -6546,7 +6546,7 @@ impl AdditiveNttF128 {
                 } else if hint == 1 {
                     kernels::row_prepared::<1>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
                 } else {
-                    kernels::row_prepared::<2>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                    kernels::row_prepared::<3>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
                 }
             }
             if packed {
@@ -7090,7 +7090,7 @@ unsafe fn butterfly_interleaved_fused_4layer_rows_x86(
                         &prepared,
                     );
                 } else {
-                    kernels::row_prepared::<2>(
+                    kernels::row_prepared::<3>(
                         base,
                         sixteenth,
                         num_ntts,
@@ -7142,7 +7142,7 @@ fn butterfly_interleaved_fused_4layer_rows_fallback(
                     r + 1,
                 )
             } else {
-                kernels::butterfly_fused_4layer_row_pf::<2>(
+                kernels::butterfly_fused_4layer_row_pf::<3>(
                     base,
                     sixteenth,
                     num_ntts,
@@ -7543,7 +7543,7 @@ mod tests {
                                         &tw,
                                         (r + 1) % sixteenth,
                                     ),
-                                    _ => kernels::butterfly_fused_4layer_row_pf::<2>(
+                                    _ => kernels::butterfly_fused_4layer_row_pf::<3>(
                                         data.as_mut_ptr(),
                                         sixteenth,
                                         NN,

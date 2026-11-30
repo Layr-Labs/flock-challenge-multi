@@ -664,6 +664,14 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
 
         let mut i = 0;
         while i + 8 <= lanes {
+            // One vector ahead is exactly one cache line in each source row.
+            // The guard keeps every Rust pointer derivation within its row.
+            if i + 8 < lanes {
+                _mm_prefetch::<_MM_HINT_T0>(a.add(i + 8).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(b.add(i + 8).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(c.add(i + 8).cast::<i8>());
+                _mm_prefetch::<_MM_HINT_T0>(d.add(i + 8).cast::<i8>());
+            }
             let mut va0 = _mm512_loadu_si512(a.add(i) as *const __m512i);
             let mut vb0 = _mm512_loadu_si512(b.add(i) as *const __m512i);
             let mut vc0 = _mm512_loadu_si512(c.add(i) as *const __m512i);
@@ -711,14 +719,15 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
                 vc1 = new_c1;
             }
 
+            // Consecutive line stores keep each row's write-combining buffer
+            // full before moving to the next row.
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
-
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
             stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
             stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
             stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
             i += 8;
         }
@@ -1943,7 +1952,7 @@ pub(super) unsafe fn butterfly_fused_4layer_row(
 
 /// [`butterfly_fused_4layer_row`] that also issues one line hint per row of
 /// row group `pf_r` at every lane step. `H` selects the hint level
-/// (1 = L1, 2 = L2).
+/// (1 = L1, 2 = L2, 3 = L2 for rows 0..3 and L1 for rows 4..15).
 ///
 /// # Safety
 /// Same contract as [`butterfly_fused_4layer_row`]; in addition, row group
@@ -2123,23 +2132,65 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             ".endif",
             ".if {hint} == 1",
             "prefetcht0 [rcx+rax+{stride}*0]",
-            ".elseif {hint} == 2",
+            ".elseif {hint} == 2 || {hint} == 3",
             "prefetcht1 [rcx+rax+{stride}*0]",
             ".endif",
             ".if {hint} == 1",
             "prefetcht0 [rcx+rax+{stride}*1]",
-            ".elseif {hint} == 2",
+            ".elseif {hint} == 2 || {hint} == 3",
             "prefetcht1 [rcx+rax+{stride}*1]",
             ".endif",
             ".if {hint} == 1",
             "prefetcht0 [rcx+rax+{stride}*2]",
-            ".elseif {hint} == 2",
+            ".elseif {hint} == 2 || {hint} == 3",
             "prefetcht1 [rcx+rax+{stride}*2]",
             ".endif",
             ".if {hint} == 1",
             "prefetcht0 [rcx+rax+{stride}*3]",
-            ".elseif {hint} == 2",
+            ".elseif {hint} == 2 || {hint} == 3",
             "prefetcht1 [rcx+rax+{stride}*3]",
+            ".endif",
+            // In the deep strided sweep, the four earliest rows are kept at
+            // L2 and the remaining twelve enter L1.  This avoids overflowing
+            // the 12-way L1D set shared by the sixteen row streams.
+            ".if {hint} == 3",
+            "prefetcht0 [rcx+rax+{stride}*4]",
+            "prefetcht0 [rcx+rax+{stride}*5]",
+            "prefetcht0 [rcx+rax+{stride}*6]",
+            "prefetcht0 [rcx+rax+{stride}*7]",
+            "prefetcht0 [rcx+rax+{stride}*8]",
+            "prefetcht0 [rcx+rax+{stride}*9]",
+            "prefetcht0 [rcx+rax+{stride}*10]",
+            "prefetcht0 [rcx+rax+{stride}*11]",
+            "prefetcht0 [rcx+rax+{stride}*12]",
+            "prefetcht0 [rcx+rax+{stride}*13]",
+            "prefetcht0 [rcx+rax+{stride}*14]",
+            "prefetcht0 [rcx+rax+{stride}*15]",
+            ".endif",
+            // The contiguous 64-column sweep has no strided lookahead. A
+            // one-line rolling lead keeps the next vector of every row warm
+            // without ever crossing the active row extent.
+            ".if {s16} == 1 && {nn} == 64",
+            "lea r11, [rax+64]",
+            "cmp r11, rdx",
+            "jae 4f",
+            "prefetcht0 [rdi+rax+64+{stride}*0]",
+            "prefetcht0 [rdi+rax+64+{stride}*1]",
+            "prefetcht0 [rdi+rax+64+{stride}*2]",
+            "prefetcht0 [rdi+rax+64+{stride}*3]",
+            "prefetcht0 [rdi+rax+64+{stride}*4]",
+            "prefetcht0 [rdi+rax+64+{stride}*5]",
+            "prefetcht0 [rdi+rax+64+{stride}*6]",
+            "prefetcht0 [rdi+rax+64+{stride}*7]",
+            "prefetcht0 [rdi+rax+64+{stride}*8]",
+            "prefetcht0 [rdi+rax+64+{stride}*9]",
+            "prefetcht0 [rdi+rax+64+{stride}*10]",
+            "prefetcht0 [rdi+rax+64+{stride}*11]",
+            "prefetcht0 [rdi+rax+64+{stride}*12]",
+            "prefetcht0 [rdi+rax+64+{stride}*13]",
+            "prefetcht0 [rdi+rax+64+{stride}*14]",
+            "prefetcht0 [rdi+rax+64+{stride}*15]",
+            "4:",
             ".endif",
             "vpclmulqdq zmm22, zmm12, zmm16, 0",
             "vpclmulqdq zmm23, zmm12, zmm17, 1",
@@ -2532,11 +2583,14 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             stride = const S16 * NN * core::mem::size_of::<F128>(),
             hint = const H,
             ord = const ORD,
+            s16 = const S16,
+            nn = const NN,
             in("rdi") ptr,
             in("rsi") prepared,
             in("rdx") vector_bytes,
             in("rcx") prefetch,
             out("rax") _,
+            out("r11") _,
             out("zmm0") _,
             out("zmm1") _,
             out("zmm2") _,
@@ -2738,7 +2792,7 @@ unsafe fn butterfly_fused_4layer_row_impl<
                         let off = lane * core::mem::size_of::<F128>();
                         for i in (4 * $g)..(4 * $g + 4) {
                             let p = pf_row(i).add(off);
-                            if H == 1 {
+                            if H == 1 || (H == 3 && i >= 4) {
                                 _mm_prefetch::<_MM_HINT_T0>(p);
                             } else {
                                 _mm_prefetch::<_MM_HINT_T1>(p);
