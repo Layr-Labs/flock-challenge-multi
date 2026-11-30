@@ -55,4 +55,6 @@ pub(crate) use x86_64::gfni_fold_word_tiles4;
 mod xglm_root_pipelined;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f",
     target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni"))]
-pub(crate) use xglm_root_pipelined::gfni_fold_word_tiles4_pipelined;
+pub(crate) use xglm_root_pipelined::{
+    gfni_fold_word_tiles4_all_blocks_sf, gfni_fold_word_tiles4_pipelined,
+};

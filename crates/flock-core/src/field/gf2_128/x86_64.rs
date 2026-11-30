@@ -418,8 +418,6 @@ impl WideGhashX4 {
 
     #[inline]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
-    #[inline]
-    #[target_feature(enable = "avx512f,vpclmulqdq")]
     pub unsafe fn from_mul(x: __m512i, y: __m512i) -> Self {
         Self {
             lo: _mm512_clmulepi64_epi128::<0x00>(x, y),
@@ -431,6 +429,8 @@ impl WideGhashX4 {
         }
     }
 
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
     pub unsafe fn mul_acc(&mut self, x: __m512i, y: __m512i) {
         self.lo = _mm512_xor_si512(self.lo, _mm512_clmulepi64_epi128::<0x00>(x, y));
         self.hi = _mm512_xor_si512(self.hi, _mm512_clmulepi64_epi128::<0x11>(x, y));
@@ -474,22 +474,18 @@ impl WideGhashX4 {
         a3: Self,
     ) -> __m512i {
         unsafe {
-            let s1_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-            let s1_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-            let s2_lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-            let s2_hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
             let hfold4 = |v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i| -> __m512i {
                 let t0 = _mm512_xor_si512(
-                    _mm512_permutex2var_epi64(v0, s1_lo, v1),
-                    _mm512_permutex2var_epi64(v0, s1_hi, v1),
+                    _mm512_shuffle_i64x2::<0x88>(v0, v1),
+                    _mm512_shuffle_i64x2::<0xDD>(v0, v1),
                 );
                 let t1 = _mm512_xor_si512(
-                    _mm512_permutex2var_epi64(v2, s1_lo, v3),
-                    _mm512_permutex2var_epi64(v2, s1_hi, v3),
+                    _mm512_shuffle_i64x2::<0x88>(v2, v3),
+                    _mm512_shuffle_i64x2::<0xDD>(v2, v3),
                 );
                 _mm512_xor_si512(
-                    _mm512_permutex2var_epi64(t0, s2_lo, t1),
-                    _mm512_permutex2var_epi64(t0, s2_hi, t1),
+                    _mm512_shuffle_i64x2::<0x88>(t0, t1),
+                    _mm512_shuffle_i64x2::<0xDD>(t0, t1),
                 )
             };
             let lo = hfold4(a0.lo, a1.lo, a2.lo, a3.lo);

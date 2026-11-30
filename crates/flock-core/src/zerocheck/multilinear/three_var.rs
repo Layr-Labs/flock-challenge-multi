@@ -212,13 +212,17 @@ pub(crate) fn round4_canonical_window_deltas(
 /// independent tables from round two's low eq tensor — the marginalized
 /// low tensor and its `(w, w·x⁶⁴)` pair table — so round one's idle AB
 /// thread can build them. Same functions as the pass's own setup.
-pub(crate) fn r345_pre_tables(peq_lo: &[F128]) -> (Vec<F128>, Option<Vec<F128>>) {
+pub(crate) fn r345_pre_tables(peq_lo: &[F128]) -> (Vec<F128>, Option<Vec<F128>>, Option<Vec<F128>>) {
     let lo = marginalize_eq_low3(peq_lo);
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-    let w = lo.len().is_multiple_of(8).then(|| build_w_pair_table(&lo));
+    let (w, wc) = if lo.len().is_multiple_of(8) {
+        (Some(build_w_pair_table(&lo)), Some(build_w_pair_table_casc(&lo)))
+    } else {
+        (None, None)
+    };
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq")))]
-    let w = None;
-    (lo, w)
+    let (w, wc) = (None, None);
+    (lo, w, wc)
 }
 
 pub(crate) fn marginalize_eq_low3(eq: &[F128]) -> Vec<F128> {
@@ -344,7 +348,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_into_with_eq(
 ) -> (F128, F128, Round3Lookahead) {
     let (m1, mi, la, _) = fold3_from_packed_and_round_pair_lookahead_casc(
         a_packed, b_packed, m, k_skip, table, padding, a_out, b_out, rho, r_next5, eq_override,
-        out_lm, b_canonical, false, None, false, false,
+        out_lm, b_canonical, false, None, None, false, false,
     );
     (m1, mi, la)
 }
@@ -403,6 +407,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     b_canonical: bool,
     casc: bool,
     pre_wtab: Option<&[F128]>,
+    pre_wtab_casc: Option<&[F128]>,
     b7: bool,
     a31: bool,
 ) -> (F128, F128, Round3Lookahead, Option<Round4Lookahead>) {
@@ -538,7 +543,18 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         target_feature = "gfni",
         target_feature = "vpclmulqdq"
     ))]
-    let wtab_casc = casc.then(|| build_w_pair_table_casc(eq_lo));
+    let wtab_casc_owned = casc.then(|| {
+        if pre_wtab_casc.is_some_and(|w| w.len() == eq_lo.len()) {
+            None
+        } else {
+            Some(build_w_pair_table_casc(eq_lo))
+        }
+    }).flatten();
+    let wtab_casc: Option<&[F128]> = if casc {
+        wtab_casc_owned.as_deref().or_else(|| pre_wtab_casc.filter(|w| w.len() == eq_lo.len()))
+    } else {
+        None
+    };
     let kappa6 = if casc { (F128::ONE + r_next5[2]) * r_next5[2].inv() } else { F128::ZERO };
     #[cfg(not(all(
         target_arch = "x86_64",
@@ -582,7 +598,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                             (@ $nt:literal, $b7:literal, $mk:literal, $pf:literal, $a31:literal) => {
                                 kernels::x86_64::fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86::<$nt, true, true, $b7, $mk, $pf, $a31>(
                                     ap, bp, out_base, a_out, b_out, lo_size, c, rho[2],
-                                    wtab_casc.as_deref().unwrap(), bc, &mut la7, kappa6,
+                                    wtab_casc.unwrap(), bc, &mut la7, kappa6,
                                 )
                             };
                         }
@@ -707,7 +723,9 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     let a_len = a_out.len() / chunk_out * chunk_a;
     let a_out = &mut a_out[..a_len];
     let (sum1_even, sum_inf_even, agg, la7_acc) =
-        if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
+        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            super::team_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
+        } else if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
             super::flat_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
         } else {
             a_out

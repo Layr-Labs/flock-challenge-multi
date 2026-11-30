@@ -1137,6 +1137,53 @@ pub(crate) fn shift_free_enabled() -> bool {
     *ON
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[repr(C, align(64))]
+struct SfConsts {
+    idx0: [u8; 64],
+    idx1: [u8; 64],
+    tr8: [u64; 8],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+static SF_CONSTS: SfConsts = SfConsts {
+    idx0: {
+        let mut a = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            let byte = i / 8;
+            let lane = 7 - (i % 8);
+            a[i] = (if byte < 4 { lane * 4 + byte } else { 64 + lane * 4 + (byte - 4) }) as u8;
+            i += 1;
+        }
+        a
+    },
+    idx1: {
+        let mut a = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            let byte = i / 8;
+            let lane = 7 - (i % 8);
+            a[i] = (if byte < 4 { 32 + lane * 4 + byte } else { 96 + lane * 4 + (byte - 4) }) as u8;
+            i += 1;
+        }
+        a
+    },
+    tr8: [0x8040_2010_0804_0201u64; 8],
+};
+
 #[inline(always)]
 unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
     unsafe {
@@ -1166,11 +1213,74 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
             flags,
         ];
 
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        ))]
+        let sf_consts_ptr = core::ptr::addr_of!(SF_CONSTS).cast::<u8>();
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        ))]
+        macro_rules! pub_sf {
+            ($group:expr, $lo:expr, $hi:expr) => {{
+                let dst = out.add(($group) * 128);
+                let lo: V16 = $lo;
+                let hi: V16 = $hi;
+                let (_t0, _t1, _t2): (V16, V16, V16);
+                core::arch::asm!(
+                    "vmovdqa64 {t0:z}, [{c} + 0]",
+                    "vpermi2b {t0:z}, {lo:z}, {hi:z}",
+                    "vmovdqa64 {t1:z}, [{c} + 64]",
+                    "vpermi2b {t1:z}, {lo:z}, {hi:z}",
+                    "vmovdqa64 {t2:z}, [{c} + 128]",
+                    "vgf2p8affineqb {t0:z}, {t2:z}, {t0:z}, 0",
+                    "vgf2p8affineqb {t1:z}, {t2:z}, {t1:z}, 0",
+                    "vmovdqa64 [{dst} + 0], {t0:z}",
+                    "vmovdqa64 [{dst} + 64], {t1:z}",
+                    c = in(reg) sf_consts_ptr,
+                    dst = in(reg) dst,
+                    lo = in(zmm_reg) lo,
+                    hi = in(zmm_reg) hi,
+                    t0 = out(zmm_reg) _t0,
+                    t1 = out(zmm_reg) _t1,
+                    t2 = out(zmm_reg) _t2,
+                    options(nostack, preserves_flags),
+                );
+            }};
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        )))]
         let wa = RootW16::new(out, dup16(0));
-        wa.publish(0, cv_v[0], cv_v[1]);
-        wa.publish(1, cv_v[2], cv_v[3]);
-        wa.publish(2, cv_v[4], cv_v[5]);
-        wa.publish(3, cv_v[6], cv_v[7]);
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        )))]
+        macro_rules! pub_sf {
+            ($group:expr, $lo:expr, $hi:expr) => {{
+                wa.publish($group, $lo, $hi);
+            }};
+        }
+
+        pub_sf!(0, cv_v[0], cv_v[1]);
+        pub_sf!(1, cv_v[2], cv_v[3]);
+        pub_sf!(2, cv_v[4], cv_v[5]);
+        pub_sf!(3, cv_v[6], cv_v[7]);
         let one = dup16(1);
         let chain: [V16; 18] = [
             m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13],
@@ -1183,15 +1293,15 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
                 or16(shr16::<31>(chain[k - 1]), shl16::<1>(chain[k]))
             }
         };
-        wa.publish(4, pw(0), pw(1));
-        wa.publish(5, pw(2), pw(3));
-        wa.publish(6, pw(4), pw(5));
-        wa.publish(7, pw(6), pw(7));
-        wa.publish(8, pw(8), pw(9));
-        wa.publish(9, pw(10), pw(11));
-        wa.publish(10, pw(12), pw(13));
-        wa.publish(11, pw(14), pw(15));
-        wa.publish(12, pw(16), pw(17));
+        pub_sf!(4, pw(0), pw(1));
+        pub_sf!(5, pw(2), pw(3));
+        pub_sf!(6, pw(4), pw(5));
+        pub_sf!(7, pw(6), pw(7));
+        pub_sf!(8, pw(8), pw(9));
+        pub_sf!(9, pw(10), pw(11));
+        pub_sf!(10, pw(12), pw(13));
+        pub_sf!(11, pw(14), pw(15));
+        pub_sf!(12, pw(16), pw(17));
         core::arch::asm!("", options(nostack, preserves_flags));
 
         macro_rules! g {
@@ -1201,16 +1311,16 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
                 let (t0, p0) = add_root16(state[$la], state[$lb]);
                 let (a1, p1) = add_root16(t0, m[$mx]);
                 let p0 = if ($g) == 0 { RootW16::select(0x8000_0000, thi, p0) } else { p0 };
-                wa.publish(grp, p0, p1);
+                pub_sf!(grp, p0, p1);
                 let d1 = xor_rotr16::<16, 16>(state[$ld], a1);
                 let (c1s, p2) = add_root16(state[$lc], d1);
                 let b1 = xor_rotr16::<12, 20>(state[$lb], c1s);
                 let (t1, p3) = add_root16(a1, b1);
-                wa.publish(grp + 1, p2, p3);
+                pub_sf!(grp + 1, p2, p3);
                 let (a2, p4) = add_root16(t1, m[$my]);
                 let d2 = xor_rotr16::<8, 24>(d1, a2);
                 let (c2s, p5) = add_root16(c1s, d2);
-                wa.publish(grp + 2, p4, p5);
+                pub_sf!(grp + 2, p4, p5);
                 core::arch::asm!("", options(nostack, preserves_flags));
                 let bn = xor_rotr16::<7, 25>(b1, c2s);
                 state[$la] = a2;
@@ -1256,6 +1366,21 @@ pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
             let physical = tile * 64 + pair * 16;
             let base = physical / 256 + ((physical % 256) / 8) * 2048;
             let input = prepare16(init, base);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))]
+            recompute_pair_tile_sf(&input, out.add(pair * SF_BLOCKS * 128));
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            )))]
             recompute_pair_tile_sf(&input, out.add(pair * 128));
         }
     }
@@ -1273,6 +1398,31 @@ mod shift_free_validation {
         let lo = u32::from_le_bytes(tile[off..off + 4].try_into().unwrap());
         let hi = u32::from_le_bytes(tile[off + 32..off + 36].try_into().unwrap());
         u64::from(lo) | (u64::from(hi) << 32)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    fn sf_bit(tile: &[u8], group: usize, c: usize, b: usize) -> u64 {
+        let pair = c / 16;
+        let l = c % 16;
+        let half = l / 8;
+        let lane = l % 8;
+        let off = pair * SF_BLOCKS * 128 + group * 128 + half * 64 + (b / 8) * 8 + (b % 8);
+        u64::from((tile[off] >> lane) & 1)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    )))]
+    fn sf_bit(tile: &[u8], group: usize, c: usize, b: usize) -> u64 {
+        (bits(tile, group, c) >> b) & 1
     }
     fn sf_pos(r: usize) -> (usize, usize) {
         if r < 832 {
@@ -1300,7 +1450,7 @@ mod shift_free_validation {
                     for r in 0..DIRECT_BITS {
                         let d = (bits(&dense.0, r / 64, c) >> (r % 64)) & 1;
                         let (g, b) = sf_pos(r);
-                        let x = (bits(&sf.0, g, c) >> b) & 1;
+                        let x = sf_bit(&sf.0, g, c, b);
                         assert_eq!(d, x, "seed {seed:x} tile {tile} c {c} root {r}");
                     }
                 }

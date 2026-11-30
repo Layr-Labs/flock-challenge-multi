@@ -662,8 +662,29 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
         let inner_a = tw_x4::<INNER_LOW, DIET>(t_inner_a);
         let inner_b = tw_x4::<INNER_LOW, DIET>(t_inner_b);
 
+        _mm_prefetch(a as *const i8, _MM_HINT_T0);
+        _mm_prefetch(b as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c as *const i8, _MM_HINT_T0);
+        _mm_prefetch(d as *const i8, _MM_HINT_T0);
+        if lanes >= 8 {
+            _mm_prefetch(a.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(d.add(4) as *const i8, _MM_HINT_T0);
+        }
+
         let mut i = 0;
         while i + 8 <= lanes {
+            if i + 16 <= lanes {
+                _mm_prefetch(a.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(a.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 12) as *const i8, _MM_HINT_T0);
+            }
             let mut va0 = _mm512_loadu_si512(a.add(i) as *const __m512i);
             let mut vb0 = _mm512_loadu_si512(b.add(i) as *const __m512i);
             let mut vc0 = _mm512_loadu_si512(c.add(i) as *const __m512i);
@@ -712,13 +733,12 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
             }
 
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
-
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
             stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
             stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
             stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
             i += 8;
         }
@@ -2181,6 +2201,17 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpclmulqdq zmm23, zmm25, zmm30, 1",
             "vpternlogd zmm7, zmm23, zmm22, 0x96",
             "vpxorq zmm15, zmm15, zmm7",
+            ".if {hint} == 3",
+            "prefetcht1 [rcx+rax+{stride}*0]",
+            "prefetcht1 [rcx+rax+{stride}*1]",
+            "prefetcht1 [rcx+rax+{stride}*2]",
+            "prefetcht1 [rcx+rax+{stride}*3]",
+            ".elseif {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*0]",
+            "prefetcht0 [rcx+rax+{stride}*1]",
+            "prefetcht0 [rcx+rax+{stride}*2]",
+            "prefetcht0 [rcx+rax+{stride}*3]",
+            ".endif",
             "vpclmulqdq zmm22, zmm8, zmm16, 0",
             "vpclmulqdq zmm23, zmm8, zmm17, 1",
             "vpternlogd zmm0, zmm22, zmm23, 0x96",
@@ -2209,22 +2240,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpxorq zmm9, zmm9, zmm1",
             "vpxorq zmm10, zmm10, zmm2",
             "vpxorq zmm11, zmm11, zmm3",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*4]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*4]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*5]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*5]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*6]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*6]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*7]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*7]",
@@ -2297,22 +2328,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm23, zmm28, zmm29, 0x96",
             "vpxorq zmm4, zmm4, zmm0",
             "vpxorq zmm5, zmm5, zmm1",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*8]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*8]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*9]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*9]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*10]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*10]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*11]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*11]",
@@ -2393,22 +2424,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm9, zmm26, zmm27, 0x96",
             "vpxorq zmm11, zmm11, zmm9",
             "vpxorq zmm10, zmm10, zmm8",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*12]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*12]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*13]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*13]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*14]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*14]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*15]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*15]",
@@ -2622,13 +2653,29 @@ unsafe fn butterfly_fused_4layer_row_impl<
             // `S16 * NN * 16` bytes is a multiple of 4 KiB (the deep sweeps: 128 KiB and 8 KiB). The
             // contiguous-row shapes keep the original order. `FLOCK_NO_NTT_ALIAS_LOAD_ORDER=1` restores
             // the original order everywhere (exact same-binary A/B).
-            if (S16 * NN) % 256 == 0 && super::super::ntt_alias_load_order_enabled() {
-                butterfly_four_fixed_registers::<S16, NN, H, 1>(
+            if S16 == 1 && NN == 64 && H == 0 {
+                butterfly_four_fixed_registers::<1, 64, 1, 0>(
                     ptr.add(r * num_ntts),
                     prepared,
                     lanes * core::mem::size_of::<F128>(),
-                    ptr.add(pf_index),
+                    ptr.add(r * num_ntts + 4),
                 );
+            } else if (S16 * NN) % 256 == 0 && super::super::ntt_alias_load_order_enabled() {
+                if H == 1 {
+                    butterfly_four_fixed_registers::<S16, NN, 3, 1>(
+                        ptr.add(r * num_ntts),
+                        prepared,
+                        lanes * core::mem::size_of::<F128>(),
+                        ptr.add(pf_index),
+                    );
+                } else {
+                    butterfly_four_fixed_registers::<S16, NN, H, 1>(
+                        ptr.add(r * num_ntts),
+                        prepared,
+                        lanes * core::mem::size_of::<F128>(),
+                        ptr.add(pf_index),
+                    );
+                }
             } else {
                 butterfly_four_fixed_registers::<S16, NN, H, 0>(
                     ptr.add(r * num_ntts),
@@ -5338,6 +5385,679 @@ pub(super) unsafe fn seed_window_prepared(src:*const F128,src_quarter:usize,src_
  else{seed_sparse_dense_compact::<false,true>(src,src_quarter,src_r,dst_sparse,dst_dense,64,64,active,prepared[0],&dense,core::ptr::null(),prepared.as_ptr(),source_cols);}
 }}
 
+/// Fused pair seed for `kbit = 0` and `kbit = 1` of a prepared witness window.
+/// Keeps all 8 twiddle ZMMs and `0x87` resident across both `kbit` rows, passes
+/// all 6 parameters in GPRs (no stack arguments), and omits null prefetch checks.
+#[cfg(target_feature="avx512bw")]
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
+unsafe fn seed_window_prepared_pair_impl<const OUTER_LOW: bool>(
+    src: *const F128,
+    dst0: *mut F128,
+    dst1: *mut F128,
+    source_cols: usize,
+    active: usize,
+    prepared: *const F128,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |i: usize, low: bool| {
+            let t = _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i).cast()));
+            let c = if low {
+                t
+            } else {
+                _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i + 1).cast()))
+            };
+            (t, c)
+        };
+        let sparse_b = load_pair(0, false);
+        let outer = load_pair(1, OUTER_LOW);
+        let inner_a = load_pair(2, false);
+        let inner_b = load_pair(3, false);
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+        let src_stride = 2 * source_cols * 16;
+        let src_3stride = 6 * source_cols * 16;
+        let dst_stride: usize = 64 * 64 * 16;
+        let dst_3stride: usize = 3 * 64 * 64 * 16;
+        let lanes = active & !3;
+
+        macro_rules! run_one_kbit {
+            ($s:expr, $d:expr) => {{
+                let d_sparse = $d;
+                let d_dense = $d.add(256 * 64);
+                if OUTER_LOW {
+                    core::arch::asm!(
+                        "cmp r9, 8",
+                        "jb 5f",
+                        "2:",
+                        "vmovdqu64 zmm0, [rdi + 0]",
+                        "vmovdqu64 zmm1, [rdi + rsi + 0]",
+                        "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+                        "vmovdqu64 zmm3, [rdi + r11 + 0]",
+                        "vmovdqu64 [rdx + 0], zmm0",
+                        "vpxorq zmm8, zmm0, zmm1",
+                        "vmovdqu64 [rdx + r8 + 0], zmm8",
+                        "vmovdqu64 zmm4, [rdi + 64]",
+                        "vmovdqu64 zmm5, [rdi + rsi + 64]",
+                        "vmovdqu64 zmm6, [rdi + rsi*2 + 64]",
+                        "vmovdqu64 zmm7, [rdi + r11 + 64]",
+                        "vmovdqu64 [rdx + 64], zmm4",
+                        "vpxorq zmm8, zmm4, zmm5",
+                        "vmovdqu64 [rdx + r8 + 64], zmm8",
+                        "vpxorq zmm8, zmm3, zmm1",
+                        "vpxorq zmm9, zmm7, zmm5",
+                        "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm11, zmm12, zmm14, 0x96",
+                        "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                        "vpxorq zmm8, zmm8, zmm10",
+                        "vmovdqu64 [rdx + rax + 0], zmm8",
+                        "vpternlogq zmm11, zmm6, zmm4, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+                        "vpxorq zmm9, zmm9, zmm11",
+                        "vmovdqu64 [rdx + rax + 64], zmm9",
+                        "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                        "vpxorq zmm0, zmm12, zmm0",
+                        "vpclmulqdq zmm24, zmm2, zmm18, 0x01",
+                        "vpclmulqdq zmm12, zmm6, zmm18, 0x00",
+                        "vpxorq zmm4, zmm12, zmm4",
+                        "vpclmulqdq zmm25, zmm6, zmm18, 0x01",
+                        "vpxorq zmm2, zmm2, zmm0",
+                        "vpxorq zmm6, zmm6, zmm4",
+                        "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                        "vpxorq zmm12, zmm12, zmm1",
+                        "vpclmulqdq zmm14, zmm3, zmm18, 0x01",
+                        "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+                        "vpxorq zmm12, zmm12, zmm5",
+                        "vpclmulqdq zmm14, zmm7, zmm18, 0x01",
+                        "vpclmulqdq zmm5, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm5, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm1",
+                        "vpxorq zmm7, zmm7, zmm5",
+                        "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                        "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm4, 0x96",
+                        "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                        "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm4, zmm12, zmm14, 0x96",
+                        "vpxorq zmm1, zmm1, zmm0",
+                        "vpxorq zmm5, zmm5, zmm4",
+                        "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm6, 0x96",
+                        "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                        "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm6, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm2",
+                        "vpxorq zmm7, zmm7, zmm6",
+                        "vmovdqu64 [rcx + 0], zmm0",
+                        "vmovdqu64 [rcx + r8 + 0], zmm1",
+                        "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                        "vmovdqu64 [rcx + rax + 0], zmm3",
+                        "vmovdqu64 [rcx + 64], zmm4",
+                        "vmovdqu64 [rcx + r8 + 64], zmm5",
+                        "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+                        "vmovdqu64 [rcx + rax + 64], zmm7",
+                        "add rdi, 128",
+                        "add rdx, 128",
+                        "add rcx, 128",
+                        "sub r9, 8",
+                        "cmp r9, 8",
+                        "jae 2b",
+                        "test r9, r9",
+                        "jz 9f",
+                        "5:",
+                        "vmovdqu64 zmm0, [rdi + 0]",
+                        "vmovdqu64 zmm1, [rdi + rsi + 0]",
+                        "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+                        "vmovdqu64 zmm3, [rdi + r11 + 0]",
+                        "vmovdqu64 [rdx + 0], zmm0",
+                        "vpxorq zmm8, zmm0, zmm1",
+                        "vmovdqu64 [rdx + r8 + 0], zmm8",
+                        "vpxorq zmm8, zmm3, zmm1",
+                        "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                        "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                        "vpxorq zmm8, zmm8, zmm10",
+                        "vmovdqu64 [rdx + rax + 0], zmm8",
+                        "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                        "vpxorq zmm0, zmm12, zmm0",
+                        "vpclmulqdq zmm24, zmm2, zmm18, 0x01",
+                        "vpxorq zmm2, zmm2, zmm0",
+                        "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                        "vpxorq zmm12, zmm12, zmm1",
+                        "vpclmulqdq zmm14, zmm3, zmm18, 0x01",
+                        "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm1",
+                        "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                        "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                        "vpxorq zmm1, zmm1, zmm0",
+                        "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm2",
+                        "vmovdqu64 [rcx + 0], zmm0",
+                        "vmovdqu64 [rcx + r8 + 0], zmm1",
+                        "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                        "vmovdqu64 [rcx + rax + 0], zmm3",
+                        "9:",
+                        inout("rdi") $s => _,
+                        in("rsi") src_stride,
+                        inout("rdx") d_sparse => _,
+                        inout("rcx") d_dense => _,
+                        in("r8") dst_stride,
+                        inout("r9") lanes => _,
+                        in("r11") src_3stride,
+                        in("rax") dst_3stride,
+                        in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+                        in("zmm18") outer.0, in("zmm19") outer.1,
+                        in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+                        in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+                        in("zmm31") poly,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm24") _, out("zmm25") _,
+                        options(nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "cmp r9, 8",
+                        "jb 5f",
+                        "2:",
+                        "vmovdqu64 zmm0, [rdi + 0]",
+                        "vmovdqu64 zmm1, [rdi + rsi + 0]",
+                        "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+                        "vmovdqu64 zmm3, [rdi + r11 + 0]",
+                        "vmovdqu64 [rdx + 0], zmm0",
+                        "vpxorq zmm8, zmm0, zmm1",
+                        "vmovdqu64 [rdx + r8 + 0], zmm8",
+                        "vmovdqu64 zmm4, [rdi + 64]",
+                        "vmovdqu64 zmm5, [rdi + rsi + 64]",
+                        "vmovdqu64 zmm6, [rdi + rsi*2 + 64]",
+                        "vmovdqu64 zmm7, [rdi + r11 + 64]",
+                        "vmovdqu64 [rdx + 64], zmm4",
+                        "vpxorq zmm8, zmm4, zmm5",
+                        "vmovdqu64 [rdx + r8 + 64], zmm8",
+                        "vpxorq zmm8, zmm3, zmm1",
+                        "vpxorq zmm9, zmm7, zmm5",
+                        "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm11, zmm12, zmm14, 0x96",
+                        "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                        "vpxorq zmm8, zmm8, zmm10",
+                        "vmovdqu64 [rdx + rax + 0], zmm8",
+                        "vpternlogq zmm11, zmm6, zmm4, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+                        "vpxorq zmm9, zmm9, zmm11",
+                        "vmovdqu64 [rdx + rax + 64], zmm9",
+                        "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+                        "vpternlogq zmm0, zmm12, zmm13, 0x96",
+                        "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+                        "vpxorq zmm24, zmm24, zmm15",
+                        "vpclmulqdq zmm12, zmm6, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm6, zmm19, 0x01",
+                        "vpternlogq zmm4, zmm12, zmm13, 0x96",
+                        "vpclmulqdq zmm25, zmm6, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm6, zmm19, 0x11",
+                        "vpxorq zmm25, zmm25, zmm15",
+                        "vpxorq zmm2, zmm2, zmm0",
+                        "vpxorq zmm6, zmm6, zmm4",
+                        "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm1, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm7, zmm19, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm5, 0x96",
+                        "vpclmulqdq zmm14, zmm7, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm7, zmm19, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm5, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm5, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm1",
+                        "vpxorq zmm7, zmm7, zmm5",
+                        "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                        "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm4, 0x96",
+                        "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                        "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm4, zmm12, zmm14, 0x96",
+                        "vpxorq zmm1, zmm1, zmm0",
+                        "vpxorq zmm5, zmm5, zmm4",
+                        "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                        "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm6, 0x96",
+                        "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                        "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm6, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm2",
+                        "vpxorq zmm7, zmm7, zmm6",
+                        "vmovdqu64 [rcx + 0], zmm0",
+                        "vmovdqu64 [rcx + r8 + 0], zmm1",
+                        "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                        "vmovdqu64 [rcx + rax + 0], zmm3",
+                        "vmovdqu64 [rcx + 64], zmm4",
+                        "vmovdqu64 [rcx + r8 + 64], zmm5",
+                        "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+                        "vmovdqu64 [rcx + rax + 64], zmm7",
+                        "add rdi, 128",
+                        "add rdx, 128",
+                        "add rcx, 128",
+                        "sub r9, 8",
+                        "cmp r9, 8",
+                        "jae 2b",
+                        "test r9, r9",
+                        "jz 9f",
+                        "5:",
+                        "vmovdqu64 zmm0, [rdi + 0]",
+                        "vmovdqu64 zmm1, [rdi + rsi + 0]",
+                        "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+                        "vmovdqu64 zmm3, [rdi + r11 + 0]",
+                        "vmovdqu64 [rdx + 0], zmm0",
+                        "vpxorq zmm8, zmm0, zmm1",
+                        "vmovdqu64 [rdx + r8 + 0], zmm8",
+                        "vpxorq zmm8, zmm3, zmm1",
+                        "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                        "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                        "vpxorq zmm12, zmm12, zmm13",
+                        "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                        "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                        "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                        "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                        "vpxorq zmm8, zmm8, zmm10",
+                        "vmovdqu64 [rdx + rax + 0], zmm8",
+                        "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+                        "vpternlogq zmm0, zmm12, zmm13, 0x96",
+                        "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+                        "vpxorq zmm24, zmm24, zmm15",
+                        "vpxorq zmm2, zmm2, zmm0",
+                        "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm1, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+                        "vpxorq zmm14, zmm14, zmm15",
+                        "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm1",
+                        "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                        "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                        "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                        "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                        "vpxorq zmm1, zmm1, zmm0",
+                        "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                        "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                        "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                        "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                        "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                        "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                        "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                        "vpslldq zmm14, zmm14, 8",
+                        "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                        "vpxorq zmm3, zmm3, zmm2",
+                        "vmovdqu64 [rcx + 0], zmm0",
+                        "vmovdqu64 [rcx + r8 + 0], zmm1",
+                        "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                        "vmovdqu64 [rcx + rax + 0], zmm3",
+                        "9:",
+                        inout("rdi") $s => _,
+                        in("rsi") src_stride,
+                        inout("rdx") d_sparse => _,
+                        inout("rcx") d_dense => _,
+                        in("r8") dst_stride,
+                        inout("r9") lanes => _,
+                        in("r11") src_3stride,
+                        in("rax") dst_3stride,
+                        in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+                        in("zmm18") outer.0, in("zmm19") outer.1,
+                        in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+                        in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+                        in("zmm31") poly,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm24") _, out("zmm25") _,
+                        options(nostack),
+                    );
+                }
+            }};
+        }
+        run_one_kbit!(src, dst0);
+        run_one_kbit!(src.add(source_cols), dst1);
+    }
+}
+
+#[cfg(target_feature="avx512bw")]
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
+unsafe fn seed_window_prepared_pair8_full(
+    src: *const F128,
+    dst0: *mut F128,
+    dst1: *mut F128,
+    prepared: *const F128,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |i: usize| {
+            let t = _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i).cast()));
+            let c = _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i + 1).cast()));
+            (t, c)
+        };
+        let sparse_b = load_pair(0);
+        let outer = load_pair(1);
+        let inner_a = load_pair(2);
+        let inner_b = load_pair(3);
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+        let dst_stride: usize = 64 * 64 * 16;
+        let dst_3stride: usize = 3 * 64 * 64 * 16;
+
+        macro_rules! body8 {
+            ($off:literal, $d:expr) => {{
+                let d_sparse = $d;
+                let d_dense = $d.add(256 * 64);
+                core::arch::asm!(
+                    concat!("vmovdqu64 zmm0, [rdi + ", stringify!($off), " + 0]"),
+                    concat!("vmovdqu64 zmm1, [rdi + ", stringify!($off), " + 256]"),
+                    concat!("vmovdqu64 zmm2, [rdi + ", stringify!($off), " + 512]"),
+                    concat!("vmovdqu64 zmm3, [rdi + ", stringify!($off), " + 768]"),
+                    "vmovdqu64 [rdx + 0], zmm0",
+                    "vpxorq zmm8, zmm0, zmm1",
+                    "vmovdqu64 [rdx + r8 + 0], zmm8",
+                    concat!("vmovdqu64 zmm4, [rdi + ", stringify!($off), " + 64]"),
+                    concat!("vmovdqu64 zmm5, [rdi + ", stringify!($off), " + 320]"),
+                    concat!("vmovdqu64 zmm6, [rdi + ", stringify!($off), " + 576]"),
+                    concat!("vmovdqu64 zmm7, [rdi + ", stringify!($off), " + 832]"),
+                    "vmovdqu64 [rdx + 64], zmm4",
+                    "vpxorq zmm8, zmm4, zmm5",
+                    "vmovdqu64 [rdx + r8 + 64], zmm8",
+                    "vpxorq zmm8, zmm3, zmm1",
+                    "vpxorq zmm9, zmm7, zmm5",
+                    "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                    "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                    "vpxorq zmm12, zmm12, zmm13",
+                    "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                    "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+                    "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+                    "vpxorq zmm12, zmm12, zmm13",
+                    "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+                    "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm11, zmm12, zmm14, 0x96",
+                    "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                    "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                    "vpxorq zmm8, zmm8, zmm10",
+                    "vmovdqu64 [rdx + rax + 0], zmm8",
+                    "vpternlogq zmm11, zmm6, zmm4, 0x96",
+                    "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+                    "vpxorq zmm9, zmm9, zmm11",
+                    "vmovdqu64 [rdx + rax + 64], zmm9",
+                    "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+                    "vpternlogq zmm0, zmm12, zmm13, 0x96",
+                    "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+                    "vpxorq zmm24, zmm24, zmm15",
+                    "vpclmulqdq zmm12, zmm6, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm6, zmm19, 0x01",
+                    "vpternlogq zmm4, zmm12, zmm13, 0x96",
+                    "vpclmulqdq zmm25, zmm6, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm6, zmm19, 0x11",
+                    "vpxorq zmm25, zmm25, zmm15",
+                    "vpxorq zmm2, zmm2, zmm0",
+                    "vpxorq zmm6, zmm6, zmm4",
+                    "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm1, 0x96",
+                    "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm7, zmm19, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm5, 0x96",
+                    "vpclmulqdq zmm14, zmm7, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm7, zmm19, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm5, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm5, zmm12, zmm14, 0x96",
+                    "vpxorq zmm3, zmm3, zmm1",
+                    "vpxorq zmm7, zmm7, zmm5",
+                    "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                    "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                    "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                    "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                    "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+                    "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm4, 0x96",
+                    "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+                    "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                    "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm4, zmm12, zmm14, 0x96",
+                    "vpxorq zmm1, zmm1, zmm0",
+                    "vpxorq zmm5, zmm5, zmm4",
+                    "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                    "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                    "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                    "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                    "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+                    "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm6, 0x96",
+                    "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+                    "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                    "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm6, zmm12, zmm14, 0x96",
+                    "vpxorq zmm3, zmm3, zmm2",
+                    "vpxorq zmm7, zmm7, zmm6",
+                    "vmovdqu64 [rcx + 0], zmm0",
+                    "vmovdqu64 [rcx + r8 + 0], zmm1",
+                    "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                    "vmovdqu64 [rcx + rax + 0], zmm3",
+                    "vmovdqu64 [rcx + 64], zmm4",
+                    "vmovdqu64 [rcx + r8 + 64], zmm5",
+                    "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+                    "vmovdqu64 [rcx + rax + 64], zmm7",
+                    in("rdi") src,
+                    in("rdx") d_sparse,
+                    in("rcx") d_dense,
+                    in("r8") dst_stride,
+                    in("rax") dst_3stride,
+                    in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+                    in("zmm18") outer.0, in("zmm19") outer.1,
+                    in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+                    in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+                    in("zmm31") poly,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm24") _, out("zmm25") _,
+                    options(nostack, preserves_flags),
+                );
+            }};
+        }
+        body8!(0, dst0);
+        body8!(128, dst1);
+    }
+}
+
+#[cfg(target_feature="avx512bw")]
+#[inline]
+#[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
+pub(super) unsafe fn seed_window_prepared_pair(
+    src: *const F128,
+    dst0: *mut F128,
+    dst1: *mut F128,
+    source_cols: usize,
+    active: usize,
+    prepared: &[F128; 8],
+) {
+    unsafe {
+        debug_assert!(matches!(source_cols, 8 | 16 | 32 | 64));
+        debug_assert!(active > 0 && active.is_multiple_of(4));
+        if prepared[2].hi != 0 && source_cols == 8 && active == 8 {
+            seed_window_prepared_pair8_full(src, dst0, dst1, prepared.as_ptr());
+        } else if prepared[2].hi == 0 {
+            seed_window_prepared_pair_impl::<true>(src, dst0, dst1, source_cols, active, prepared.as_ptr());
+        } else {
+            seed_window_prepared_pair_impl::<false>(src, dst0, dst1, source_cols, active, prepared.as_ptr());
+        }
+    }
+}
+
 
 #[inline]
 fn zero_chain_twiddles(t:&[F128;15])->bool {
@@ -5352,8 +6072,16 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
     use core::arch::x86_64::*;
     let zero=_mm512_setzero_si512();
+    let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
     let mut lane=0;
     let wide=lanes&!3;
+    let load_tw=|tw:usize|->(__m512i,__m512i){unsafe{
+        let pair=(*prepared).pairs.as_ptr().add(tw).cast::<__m128i>();
+        (
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair)),
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1))),
+        )
+    }};
     while lane<wide {
         let mut v=[zero;16];
         v[0]=_mm512_loadu_si512(ptr.add(0*64+lane).cast());
@@ -5372,15 +6100,15 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         v[13]=_mm512_loadu_si512(ptr.add(13*64+lane).cast());
         v[14]=_mm512_loadu_si512(ptr.add(14*64+lane).cast());
         v[15]=_mm512_loadu_si512(ptr.add(15*64+lane).cast());
-        macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
-            let pair=(*prepared).pairs.as_ptr().add($tw).cast::<__m128i>();
-            let t=_mm512_broadcast_i32x4(_mm_loadu_si128(pair));
-            let c=_mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1)));
-            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],t),_mm512_clmulepi64_epi128::<1>(v[$v],c));
-            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],t),_mm512_clmulepi64_epi128::<17>(v[$v],c));
-            let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
+        macro_rules! bf_tc {($u:literal,$v:literal,$t:expr,$c:expr)=>{{
+            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],$t),_mm512_clmulepi64_epi128::<1>(v[$v],$c));
+            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],$t),_mm512_clmulepi64_epi128::<17>(v[$v],$c));
             let product=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
             v[$u]=_mm512_xor_si512(v[$u],product);v[$v]=_mm512_xor_si512(v[$v],v[$u]);
+        }}}
+        macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
+            let (t,c)=load_tw($tw);
+            bf_tc!($u,$v,t,c);
         }}}
         v[8]=_mm512_xor_si512(v[8],v[0]);
         v[9]=_mm512_xor_si512(v[9],v[1]);
@@ -5394,18 +6122,22 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         v[5]=_mm512_xor_si512(v[5],v[1]);
         v[6]=_mm512_xor_si512(v[6],v[2]);
         v[7]=_mm512_xor_si512(v[7],v[3]);
-        bf!(8,12,2);
-        bf!(9,13,2);
-        bf!(10,14,2);
-        bf!(11,15,2);
+        let (t2,c2)=load_tw(2);
+        bf_tc!(8,12,t2,c2);
+        bf_tc!(9,13,t2,c2);
+        bf_tc!(10,14,t2,c2);
+        bf_tc!(11,15,t2,c2);
         v[2]=_mm512_xor_si512(v[2],v[0]);
         v[3]=_mm512_xor_si512(v[3],v[1]);
-        bf!(4,6,4);
-        bf!(5,7,4);
-        bf!(8,10,5);
-        bf!(9,11,5);
-        bf!(12,14,6);
-        bf!(13,15,6);
+        let (t4,c4)=load_tw(4);
+        bf_tc!(4,6,t4,c4);
+        bf_tc!(5,7,t4,c4);
+        let (t5,c5)=load_tw(5);
+        bf_tc!(8,10,t5,c5);
+        bf_tc!(9,11,t5,c5);
+        let (t6,c6)=load_tw(6);
+        bf_tc!(12,14,t6,c6);
+        bf_tc!(13,15,t6,c6);
         v[1]=_mm512_xor_si512(v[1],v[0]);
         bf!(2,3,8);
         bf!(4,5,9);
@@ -5494,7 +6226,7 @@ pub(crate) unsafe fn rows_raw7_s8(ptr: *mut F128, t: &[F128; 15], hint: u8) -> b
             (0, false) => rows_raw7_s8_impl::<0, 0>(ptr, &p),
             (0, true) => rows_raw7_s8_impl::<0, 1>(ptr, &p),
             (1, false) => rows_raw7_s8_impl::<1, 0>(ptr, &p),
-            (1, true) => rows_raw7_s8_impl::<1, 1>(ptr, &p),
+            (1, true) => rows_raw7_s8_impl::<3, 1>(ptr, &p),
             (_, false) => rows_raw7_s8_impl::<2, 0>(ptr, &p),
             (_, true) => rows_raw7_s8_impl::<2, 1>(ptr, &p),
         }
@@ -5600,3 +6332,4 @@ unsafe fn rows_raw7_s8_impl<const H: u8, const ORD: u8>(ptr: *mut F128, p: &Prep
         }
     }
 }
+

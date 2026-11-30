@@ -13306,48 +13306,51 @@ lea r9,[rsi+0]
 mov ecx,32
 .p2align 5
 .Lns32p_0_1_0_0:
+lea r10, [r8 + 237568]
+cmp ecx, 2
+cmovbe r10, r8
 vmovdqu64 zmm27, [r8+0]
 vmovdqu64 zmm28, [r8+64]
 vmovdqu64 zmm29, [r8+128]
 vmovdqu64 zmm30, [r8+192]
 vgf2p8affineqb zmm31,zmm27,QWORD PTR [r9+0]{1to8},0
 vpxorq zmm0,zmm0,zmm31
-prefetcht1 [r8 + 0]
+prefetcht0 [r10 + 0]
 vgf2p8affineqb zmm31,zmm28,QWORD PTR [r9+8]{1to8},0
 vpxorq zmm1,zmm1,zmm31
-prefetcht1 [r8 + 64]
-prefetcht1 [r8 + 128]
+prefetcht0 [r10 + 64]
+prefetcht0 [r10 + 128]
 vpxorq zmm31,zmm27,zmm28
 vgf2p8affineqb zmm31,zmm31,QWORD PTR [r9+16]{1to8},0
 vpxorq zmm2,zmm2,zmm31
-prefetcht1 [r8 + 192]
+prefetcht0 [r10 + 192]
 vgf2p8affineqb zmm31,zmm29,QWORD PTR [r9+24]{1to8},0
 vpxorq zmm3,zmm3,zmm31
-prefetcht1 [r8 + 256]
-prefetcht1 [r8 + 320]
+prefetcht0 [r10 + 256]
+prefetcht0 [r10 + 320]
 vgf2p8affineqb zmm31,zmm30,QWORD PTR [r9+32]{1to8},0
 vpxorq zmm4,zmm4,zmm31
-prefetcht1 [r8 + 384]
+prefetcht0 [r10 + 384]
 vpxorq zmm31,zmm29,zmm30
 vgf2p8affineqb zmm31,zmm31,QWORD PTR [r9+40]{1to8},0
 vpxorq zmm5,zmm5,zmm31
-prefetcht1 [r8 + 448]
-prefetcht1 [r8 + 512]
+prefetcht0 [r10 + 448]
+prefetcht1 [r10 + 512]
 vpxorq zmm31,zmm27,zmm29
 vgf2p8affineqb zmm31,zmm31,QWORD PTR [r9+48]{1to8},0
 vpxorq zmm6,zmm6,zmm31
-prefetcht1 [r8 + 576]
+prefetcht1 [r10 + 576]
 vpxorq zmm31,zmm28,zmm30
 vgf2p8affineqb zmm31,zmm31,QWORD PTR [r9+56]{1to8},0
 vpxorq zmm7,zmm7,zmm31
-prefetcht1 [r8 + 640]
-prefetcht1 [r8 + 704]
+prefetcht1 [r10 + 640]
+prefetcht1 [r10 + 704]
 vpxorq zmm31,zmm27,zmm28
 vpternlogq zmm31,zmm29,zmm30,0x96
 vgf2p8affineqb zmm31,zmm31,QWORD PTR [r9+64]{1to8},0
 vpxorq zmm8,zmm8,zmm31
-prefetcht1 [r8 + 768]
-prefetcht1 [r8 + 832]
+prefetcht1 [r10 + 768]
+prefetcht1 [r10 + 832]
 vmovdqu64 zmm27, [r8+256]
 vmovdqu64 zmm28, [r8+320]
 vmovdqu64 zmm29, [r8+384]
@@ -14684,36 +14687,39 @@ lea r9,[rsi+0]
 mov ecx,32
 .p2align 5
 .Lns32p_2_1_0_0:
+lea r10, [r8 + 237568]
+cmp ecx, 2
+cmovbe r10, r8
 vmovdqu64 zmm27, [r8+0]
 vmovdqu64 zmm28, [r8+64]
 vmovdqu64 zmm29, [r8+0]
 vpxorq zmm29, zmm29, [r8+64]
 vgf2p8affineqb zmm31,zmm27,QWORD PTR [r9+0]{1to8},0
 vpxorq zmm0,zmm0,zmm31
-prefetcht1 [r8 + 0]
-prefetcht1 [r8 + 64]
+prefetcht0 [r10 + 0]
+prefetcht0 [r10 + 64]
 vgf2p8affineqb zmm31,zmm28,QWORD PTR [r9+8]{1to8},0
 vpxorq zmm1,zmm1,zmm31
-prefetcht1 [r8 + 128]
-prefetcht1 [r8 + 192]
+prefetcht0 [r10 + 128]
+prefetcht0 [r10 + 192]
 vgf2p8affineqb zmm31,zmm29,QWORD PTR [r9+16]{1to8},0
 vpxorq zmm2,zmm2,zmm31
-prefetcht1 [r8 + 256]
-prefetcht1 [r8 + 320]
-prefetcht1 [r8 + 384]
+prefetcht0 [r10 + 256]
+prefetcht0 [r10 + 320]
+prefetcht0 [r10 + 384]
 vgf2p8affineqb zmm31,zmm27,QWORD PTR [r9+24]{1to8},0
 vpxorq zmm3,zmm3,zmm31
-prefetcht1 [r8 + 448]
-prefetcht1 [r8 + 512]
+prefetcht1 [r10 + 448]
+prefetcht1 [r10 + 512]
 vgf2p8affineqb zmm31,zmm28,QWORD PTR [r9+32]{1to8},0
 vpxorq zmm4,zmm4,zmm31
-prefetcht1 [r8 + 576]
-prefetcht1 [r8 + 640]
+prefetcht1 [r10 + 576]
+prefetcht1 [r10 + 640]
 vgf2p8affineqb zmm31,zmm29,QWORD PTR [r9+40]{1to8},0
 vpxorq zmm5,zmm5,zmm31
-prefetcht1 [r8 + 704]
-prefetcht1 [r8 + 768]
-prefetcht1 [r8 + 832]
+prefetcht1 [r10 + 704]
+prefetcht1 [r10 + 768]
+prefetcht1 [r10 + 832]
 vmovdqu64 zmm27, [r8+128]
 vmovdqu64 zmm28, [r8+192]
 vmovdqu64 zmm29, [r8+256]

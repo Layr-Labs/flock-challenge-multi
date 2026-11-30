@@ -6675,7 +6675,7 @@ mod tests {
                 let mut b_out = vec![F128::ZERO; n_out];
                 let msg = three_var::fold3_from_packed_and_round_pair_lookahead_casc(
                     &a, &b, m, K_SKIP, &table, &padding, &mut a_out, &mut b_out, rho, &r_next5,
-                    Some((&eq.lo[..], &eq.hi[..])), false, true, casc, None, false, false,
+                    Some((&eq.lo[..], &eq.hi[..])), false, true, casc, None, None, false, false,
                 );
                 (msg, a_out, b_out)
             };
@@ -6688,7 +6688,7 @@ mod tests {
                 let mut b7 = vec![F128::ZERO; n_out];
                 let msg7 = three_var::fold3_from_packed_and_round_pair_lookahead_casc(
                     &a, &b, m, K_SKIP, &table, &padding, &mut a7, &mut b7, rho, &r_next5,
-                    Some((&eq.lo[..], &eq.hi[..])), false, true, true, None, true, false,
+                    Some((&eq.lo[..], &eq.hi[..])), false, true, true, None, None, true, false,
                 );
                 assert_eq!(msg7, got, "b7 messages {case}");
                 assert!(a7 == a_oct, "b7 a table {case}");
