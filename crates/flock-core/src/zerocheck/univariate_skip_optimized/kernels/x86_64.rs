@@ -2056,11 +2056,6 @@ unsafe fn byte_transpose_8x64<const REV: bool>(
     // SAFETY: only register-to-register shuffles plus loads of the fixed
     // 64-byte index constants; the cfg gate supplies the target features.
     unsafe {
-        let s2_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
-        let s2_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
-        let s3_lo = _mm512_setr_epi64(0, 1, 2, 3, 8, 9, 10, 11);
-        let s3_hi = _mm512_setr_epi64(4, 5, 6, 7, 12, 13, 14, 15);
-
         let e01 = _mm512_unpacklo_epi64(rows[0], rows[1]);
         let o01 = _mm512_unpackhi_epi64(rows[0], rows[1]);
         let e23 = _mm512_unpacklo_epi64(rows[2], rows[3]);
@@ -2070,24 +2065,24 @@ unsafe fn byte_transpose_8x64<const REV: bool>(
         let e67 = _mm512_unpacklo_epi64(rows[6], rows[7]);
         let o67 = _mm512_unpackhi_epi64(rows[6], rows[7]);
 
-        let h02_a = _mm512_permutex2var_epi64(e01, s2_lo, e23);
-        let h46_a = _mm512_permutex2var_epi64(e01, s2_hi, e23);
-        let h13_a = _mm512_permutex2var_epi64(o01, s2_lo, o23);
-        let h57_a = _mm512_permutex2var_epi64(o01, s2_hi, o23);
-        let h02_b = _mm512_permutex2var_epi64(e45, s2_lo, e67);
-        let h46_b = _mm512_permutex2var_epi64(e45, s2_hi, e67);
-        let h13_b = _mm512_permutex2var_epi64(o45, s2_lo, o67);
-        let h57_b = _mm512_permutex2var_epi64(o45, s2_hi, o67);
+        let h04_a = _mm512_shuffle_i64x2::<0x88>(e01, e23);
+        let h26_a = _mm512_shuffle_i64x2::<0xDD>(e01, e23);
+        let h15_a = _mm512_shuffle_i64x2::<0x88>(o01, o23);
+        let h37_a = _mm512_shuffle_i64x2::<0xDD>(o01, o23);
+        let h04_b = _mm512_shuffle_i64x2::<0x88>(e45, e67);
+        let h26_b = _mm512_shuffle_i64x2::<0xDD>(e45, e67);
+        let h15_b = _mm512_shuffle_i64x2::<0x88>(o45, o67);
+        let h37_b = _mm512_shuffle_i64x2::<0xDD>(o45, o67);
 
         let cur = [
-            _mm512_permutex2var_epi64(h02_a, s3_lo, h02_b),
-            _mm512_permutex2var_epi64(h13_a, s3_lo, h13_b),
-            _mm512_permutex2var_epi64(h02_a, s3_hi, h02_b),
-            _mm512_permutex2var_epi64(h13_a, s3_hi, h13_b),
-            _mm512_permutex2var_epi64(h46_a, s3_lo, h46_b),
-            _mm512_permutex2var_epi64(h57_a, s3_lo, h57_b),
-            _mm512_permutex2var_epi64(h46_a, s3_hi, h46_b),
-            _mm512_permutex2var_epi64(h57_a, s3_hi, h57_b),
+            _mm512_shuffle_i64x2::<0x88>(h04_a, h04_b),
+            _mm512_shuffle_i64x2::<0x88>(h15_a, h15_b),
+            _mm512_shuffle_i64x2::<0x88>(h26_a, h26_b),
+            _mm512_shuffle_i64x2::<0x88>(h37_a, h37_b),
+            _mm512_shuffle_i64x2::<0xDD>(h04_a, h04_b),
+            _mm512_shuffle_i64x2::<0xDD>(h15_a, h15_b),
+            _mm512_shuffle_i64x2::<0xDD>(h26_a, h26_b),
+            _mm512_shuffle_i64x2::<0xDD>(h37_a, h37_b),
         ];
 
         let table = if REV { IDX_REV.as_ptr() } else { IDX.as_ptr() };
@@ -2579,22 +2574,18 @@ unsafe fn accumulate_transposed_banks_half_tc_x86_avx512(
         let scaled: [__m512i; 8] =
             core::array::from_fn(|m| ghash_mul_x4_split(accs[m].reduce_lanes(), tv, tv_x64));
         // Lane i of hfold4(v0..v3) is the XOR of the four lanes of v_i.
-        let s1_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let s1_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-        let s2_lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let s2_hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
         let hfold4 = |v0: __m512i, v1: __m512i, v2: __m512i, v3: __m512i| -> __m512i {
             let t0 = _mm512_xor_si512(
-                _mm512_permutex2var_epi64(v0, s1_lo, v1),
-                _mm512_permutex2var_epi64(v0, s1_hi, v1),
+                _mm512_shuffle_i64x2::<0x88>(v0, v1),
+                _mm512_shuffle_i64x2::<0xDD>(v0, v1),
             );
             let t1 = _mm512_xor_si512(
-                _mm512_permutex2var_epi64(v2, s1_lo, v3),
-                _mm512_permutex2var_epi64(v2, s1_hi, v3),
+                _mm512_shuffle_i64x2::<0x88>(v2, v3),
+                _mm512_shuffle_i64x2::<0xDD>(v2, v3),
             );
             _mm512_xor_si512(
-                _mm512_permutex2var_epi64(t0, s2_lo, t1),
-                _mm512_permutex2var_epi64(t0, s2_hi, t1),
+                _mm512_shuffle_i64x2::<0x88>(t0, t1),
+                _mm512_shuffle_i64x2::<0xDD>(t0, t1),
             )
         };
         let dst = (local_res_ab.as_mut_ptr() as *mut __m512i).add(4 * q + half_offset / 4);
@@ -2709,21 +2700,17 @@ unsafe fn accumulate_transposed_banks_half_tc2_x86_avx512(
             core::array::from_fn(|m| ghash_mul_x4_split(accs[m].reduce_lanes(), tv[m & 1], tv_x64[m & 1]));
         let s: [__m512i; 4] = core::array::from_fn(|y| _mm512_xor_si512(scaled[2 * y], scaled[2 * y + 1]));
         // Lane i of hfold4(v0..v3) is the XOR of the four lanes of v_i.
-        let s1_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let s1_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-        let s2_lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let s2_hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
         let t0 = _mm512_xor_si512(
-            _mm512_permutex2var_epi64(s[0], s1_lo, s[1]),
-            _mm512_permutex2var_epi64(s[0], s1_hi, s[1]),
+            _mm512_shuffle_i64x2::<0x88>(s[0], s[1]),
+            _mm512_shuffle_i64x2::<0xDD>(s[0], s[1]),
         );
         let t1 = _mm512_xor_si512(
-            _mm512_permutex2var_epi64(s[2], s1_lo, s[3]),
-            _mm512_permutex2var_epi64(s[2], s1_hi, s[3]),
+            _mm512_shuffle_i64x2::<0x88>(s[2], s[3]),
+            _mm512_shuffle_i64x2::<0xDD>(s[2], s[3]),
         );
         let folded = _mm512_xor_si512(
-            _mm512_permutex2var_epi64(t0, s2_lo, t1),
-            _mm512_permutex2var_epi64(t0, s2_hi, t1),
+            _mm512_shuffle_i64x2::<0x88>(t0, t1),
+            _mm512_shuffle_i64x2::<0xDD>(t0, t1),
         );
         let dst = (local_res_ab.as_mut_ptr() as *mut __m512i).add(2 * j + half_offset / 8);
         let cur = _mm512_loadu_si512(dst as *const __m512i);
@@ -2832,7 +2819,6 @@ pub(crate) unsafe fn fold_ab_plane_banks_x86_avx512(
         accumulate_transposed_banks_half_x86_avx512(plane_banks, eq_bot, eq_hi_val, 8, local_res_ab);
     }
 }
-
 
 
 #[cfg(all(test, target_arch = "x86_64", target_feature = "avx512f",
