@@ -5816,14 +5816,12 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
         let mut octs = core::mem::MaybeUninit::<Octs>::uninit();
         let op = octs.as_mut_ptr().cast::<u64>();
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for g in 0..4 {
                 let (z0, z1) = (z[2 * g], z[2 * g + 1]);
                 _mm512_storeu_si512(op.add(16 * g) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)));
                 _mm512_storeu_si512(op.add(16 * g + 8) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)));
             }
         } else {
         for (i, zi) in z.iter().enumerate() {
@@ -6013,16 +6011,14 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
                 _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)));
                 _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)));
             }
         } else {
         for relative in 0..6 {
@@ -6154,16 +6150,14 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
                 _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)));
                 _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)));
             }
         } else {
         for relative in 0..6 {

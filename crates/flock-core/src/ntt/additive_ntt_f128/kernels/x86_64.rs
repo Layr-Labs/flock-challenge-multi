@@ -662,8 +662,29 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
         let inner_a = tw_x4::<INNER_LOW, DIET>(t_inner_a);
         let inner_b = tw_x4::<INNER_LOW, DIET>(t_inner_b);
 
+        _mm_prefetch(a as *const i8, _MM_HINT_T0);
+        _mm_prefetch(b as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c as *const i8, _MM_HINT_T0);
+        _mm_prefetch(d as *const i8, _MM_HINT_T0);
+        if lanes >= 8 {
+            _mm_prefetch(a.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(d.add(4) as *const i8, _MM_HINT_T0);
+        }
+
         let mut i = 0;
         while i + 8 <= lanes {
+            if i + 16 <= lanes {
+                _mm_prefetch(a.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(a.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 12) as *const i8, _MM_HINT_T0);
+            }
             let mut va0 = _mm512_loadu_si512(a.add(i) as *const __m512i);
             let mut vb0 = _mm512_loadu_si512(b.add(i) as *const __m512i);
             let mut vc0 = _mm512_loadu_si512(c.add(i) as *const __m512i);
@@ -712,13 +733,12 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
             }
 
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
-
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
             stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
             stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
             stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
             i += 8;
         }
@@ -2181,6 +2201,17 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpclmulqdq zmm23, zmm25, zmm30, 1",
             "vpternlogd zmm7, zmm23, zmm22, 0x96",
             "vpxorq zmm15, zmm15, zmm7",
+            ".if {hint} == 3",
+            "prefetcht1 [rcx+rax+{stride}*0]",
+            "prefetcht1 [rcx+rax+{stride}*1]",
+            "prefetcht1 [rcx+rax+{stride}*2]",
+            "prefetcht1 [rcx+rax+{stride}*3]",
+            ".elseif {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*0]",
+            "prefetcht0 [rcx+rax+{stride}*1]",
+            "prefetcht0 [rcx+rax+{stride}*2]",
+            "prefetcht0 [rcx+rax+{stride}*3]",
+            ".endif",
             "vpclmulqdq zmm22, zmm8, zmm16, 0",
             "vpclmulqdq zmm23, zmm8, zmm17, 1",
             "vpternlogd zmm0, zmm22, zmm23, 0x96",
@@ -2209,22 +2240,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpxorq zmm9, zmm9, zmm1",
             "vpxorq zmm10, zmm10, zmm2",
             "vpxorq zmm11, zmm11, zmm3",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*4]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*4]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*5]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*5]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*6]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*6]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*7]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*7]",
@@ -2297,22 +2328,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm23, zmm28, zmm29, 0x96",
             "vpxorq zmm4, zmm4, zmm0",
             "vpxorq zmm5, zmm5, zmm1",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*8]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*8]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*9]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*9]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*10]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*10]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*11]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*11]",
