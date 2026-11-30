@@ -182,6 +182,9 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
         let planes = scratch.as_mut_ptr().cast::<u8>();
         // SAFETY: compile-time AVX-512/SysV module gate; disjoint exact-size
         // input/output slices; full 16-lane groups. Zero counters throughout.
+        // PROBE (critical-path test): time the leaf+parent kernels and then
+        // spin for 25% of that time.
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         unsafe {
             leaf(leaves.as_ptr(), 2 * parents.len(), N / 64,
                 BLAKE3_IV.as_ptr(), 0, false, 0,
@@ -189,6 +192,11 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
             flock_blake3_planes_parent(planes, parents.len(), 1,
                 BLAKE3_IV.as_ptr(), 0, false, super::BLAKE3_PARENT, 0, 0,
                 parents.as_mut_ptr().cast());
+        }
+        let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+        let extra = t1.wrapping_sub(t0) / 4;
+        while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t1) < extra {
+            core::hint::spin_loop();
         }
     }
 }
