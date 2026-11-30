@@ -438,12 +438,11 @@ impl RootTileCache {
             std::env::var_os("FLOCK_NO_ROOT_PIPELINED").is_none()
         });
         let pipelined = BATCH_WORD_TILES && *PIPELINED;
-        // Resolve the tile group once, outside the parallel reader. Two-tile
-        // groups reduced measured lincheck latency on the ranked CPU shape.
+        // Resolve the tile group once, outside the parallel reader.
         static WORD_BATCH: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
             std::env::var("FLOCK_ROOT_FOLD_BATCH")
                 .ok().and_then(|s| s.parse().ok())
-                .filter(|n| (1..=4).contains(n)).unwrap_or(3)
+                .filter(|n| (1..=4).contains(n)).unwrap_or(4)
         });
         let word_batch = if BATCH_WORD_TILES { *WORD_BATCH } else { 4 };
         static TAIL1: std::sync::LazyLock<Option<usize>> = std::sync::LazyLock::new(|| {
@@ -652,17 +651,16 @@ impl RootTileCache {
         if shift_free {
             debug_assert!(self.fixed_roots && n_out == 177 * 64);
             let out_addr = out.as_mut_ptr() as usize;
-            (0..fold_blocks).into_par_iter().for_each(|block| {
+            let reduce_sf_block = |block: usize| {
                 crate::rstrace::evd("rf:rb", block as u32);
-                let mut buf = [F128::ZERO; 64];
-                unsafe {
-                    reduce_worker_plane_block(&planes, stride, &active_workers, block, &mut buf);
-                }
                 let out = out_addr as *mut F128;
                 unsafe {
                     if block < 13 {
-                        core::ptr::copy_nonoverlapping(buf.as_ptr(), out.add(block * 64), 64);
+                        let dst = core::slice::from_raw_parts_mut(out.add(block * 64), 64);
+                        reduce_worker_plane_block(&planes, stride, &active_workers, block, dst);
                     } else {
+                        let mut buf = [F128::ZERO; 64];
+                        reduce_worker_plane_block(&planes, stride, &active_workers, block, &mut buf);
                         let g = (block - 13) / 3;
                         let j = (block - 13) % 3;
                         let base = 897 + 186 * g + 62 * j;
@@ -673,7 +671,19 @@ impl RootTileCache {
                         }
                     }
                 }
-            });
+            };
+            static C4_RED_TEAM: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_REDTEAM").is_none());
+            if *C4_RED_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+                crate::flat_par::team_map_reduce(
+                    fold_blocks,
+                    reduce_sf_block,
+                    || (),
+                    |_, _| (),
+                );
+            } else {
+                (0..fold_blocks).into_par_iter().for_each(reduce_sf_block);
+            }
             crate::rstrace::ev("lcf:reduced", 0);
             out[833..897].fill(F128::ZERO);
             out[897 + 186 * 56..].fill(F128::ZERO);
