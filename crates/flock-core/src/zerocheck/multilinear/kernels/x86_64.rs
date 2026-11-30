@@ -1807,14 +1807,10 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                 let b_src = if B7 { b_in.add(7 * input / 8) } else { b_in.add(input) };
                 let pa = a_src.cast::<i8>().wrapping_add(PF_OFF);
                 let pb = b_src.cast::<i8>().wrapping_add(if B7 { 7 * PF_OFF / 8 } else { PF_OFF });
-                let b_lines = if B7 { 28 } else { 32 };
-                for l in 0..16 {
-                    _mm_prefetch(pa.wrapping_add(64 * l), _MM_HINT_T0);
-                    if l < b_lines / 2 {
-                        _mm_prefetch(pb.wrapping_add(64 * l), _MM_HINT_T0);
-                    }
-                }
                 let fa = |k: usize, z7: __m512i| {
+                    for j in 0..8 {
+                        _mm_prefetch(pa.wrapping_add(64 * (8 * k + j)), _MM_HINT_T0);
+                    }
                     let p = a_src.add(28 * k);
                     let x: [__m512i; 8] = core::array::from_fn(|j| {
                         if j == 7 { z7 } else { _mm512_loadu_si512(p.add(4 * j).cast::<__m512i>()) }
@@ -1832,13 +1828,11 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                         fold32_oct_to_4(a_src.add(96), &r),
                     )
                 };
-                for l in 16..32 {
-                    _mm_prefetch(pa.wrapping_add(64 * l), _MM_HINT_T0);
-                    if l - 16 < b_lines / 2 {
-                        _mm_prefetch(pb.wrapping_add(64 * (l - 16 + b_lines / 2)), _MM_HINT_T0);
-                    }
-                }
                 let fb = |k: usize| {
+                    let step = if B7 { 7 } else { 8 };
+                    for j in 0..step {
+                        _mm_prefetch(pb.wrapping_add(64 * (step * k + j)), _MM_HINT_T0);
+                    }
                     if B7 {
                         fold32_oct_regs_to_4(b7_unpack(b_src.add(28 * k), kv, kv6, kv7), &r)
                     } else {
@@ -4553,16 +4547,58 @@ struct R4SplitDst {
 }
 
 #[inline(always)]
-unsafe fn r4_split_emit(sp: *const R4SplitDst, g: usize, k: usize, v: core::arch::x86_64::__m512i) {
+unsafe fn r4_split_emit4(
+    sp: *const R4SplitDst,
+    g: usize,
+    v0: core::arch::x86_64::__m512i,
+    v1: core::arch::x86_64::__m512i,
+    v2: core::arch::x86_64::__m512i,
+    v3: core::arch::x86_64::__m512i,
+) {
     use core::arch::x86_64::*;
-    if sp.is_null() { return; }
+    if sp.is_null() {
+        return;
+    }
     unsafe {
         let e = (*sp).ev[g];
-        if e.is_null() { return; }
-        _mm256_storeu_si256(e.add(8 * k).cast::<__m256i>(), _mm512_castsi512_si256(v));
-        _mm256_storeu_si256((*sp).od[g].add(8 * k).cast::<__m256i>(), _mm512_extracti64x4_epi64::<1>(v));
+        if e.is_null() {
+            return;
+        }
+        let o = (*sp).od[g];
+        _mm256_storeu_si256(e.cast::<__m256i>(), _mm512_castsi512_si256(v0));
+        _mm256_storeu_si256(e.add(8).cast::<__m256i>(), _mm512_castsi512_si256(v1));
+        _mm256_storeu_si256(e.add(16).cast::<__m256i>(), _mm512_castsi512_si256(v2));
+        _mm256_storeu_si256(e.add(24).cast::<__m256i>(), _mm512_castsi512_si256(v3));
+        core::arch::asm!(
+            "vextracti64x4 [{o}], {v0}, 1",
+            "vextracti64x4 [{o} + 128], {v1}, 1",
+            "vextracti64x4 [{o} + 256], {v2}, 1",
+            "vextracti64x4 [{o} + 384], {v3}, 1",
+            o = in(reg) o,
+            v0 = in(zmm_reg) v0,
+            v1 = in(zmm_reg) v1,
+            v2 = in(zmm_reg) v2,
+            v3 = in(zmm_reg) v3,
+            options(nostack),
+        );
     }
 }
+
+#[rustfmt::skip]
+const BT_SPLIT: [i8; 64] = [
+    0, 8, 16, 24, 32, 40, 48, 56,  1, 9, 17, 25, 33, 41, 49, 57,
+    4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61,
+    2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59,
+    6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63,
+];
+
+#[rustfmt::skip]
+const BT_NOYS: [i8; 64] = [
+    0, 8, 16, 24, 32, 40, 48, 56,  2, 10, 18, 26, 34, 42, 50, 58,
+    4, 12, 20, 28, 36, 44, 52, 60, 6, 14, 22, 30, 38, 46, 54, 62,
+    1, 9, 17, 25, 33, 41, 49, 57,  3, 11, 19, 27, 35, 43, 51, 59,
+    5, 13, 21, 29, 37, 45, 53, 61, 7, 15, 23, 31, 39, 47, 55, 63,
+];
 
 pub(crate) fn zc_r4_split_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
@@ -5131,7 +5167,7 @@ const fn la1_env_usize(s: Option<&str>, d: usize) -> usize {
         }
     }
 }
-const R2_PAD: usize = la1_env_usize(option_env!("R2_PAD"), 3072);
+const R2_PAD: usize = la1_env_usize(option_env!("R2_PAD"), 3000);
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 core::arch::global_asm!(
     ".section .text.r2hot,\"ax\",@progbits",
@@ -5816,14 +5852,16 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
         let mut octs = core::mem::MaybeUninit::<Octs>::uninit();
         let op = octs.as_mut_ptr().cast::<u64>();
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for g in 0..4 {
                 let (z0, z1) = (z[2 * g], z[2 * g + 1]);
-                _mm512_storeu_si512(op.add(16 * g) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
-                _mm512_storeu_si512(op.add(16 * g + 8) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                _mm512_storeu_si512(
+                    op.add(16 * g) as *mut __m512i,
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)),
+                );
+                _mm512_storeu_si512(
+                    op.add(16 * g + 8) as *mut __m512i,
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)),
+                );
             }
         } else {
         for (i, zi) in z.iter().enumerate() {
@@ -5837,12 +5875,13 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
         // lo1 (YS): each 8-row set holds rows {k, k+1, k+4, k+5} of both
         // halves, so its two outputs are already FoldCache ZMMs.
         let split = YS && !sp.is_null();
-        let p01 = if split { _mm512_setr_epi64(0, 8, 4, 12, 2, 10, 6, 14) }
-                  else if YS { _mm512_setr_epi64(0, 8, 2, 10, 4, 12, 6, 14) }
-                  else { _mm512_setr_epi64(0, 8, 4, 12, 1, 9, 5, 13) };
-        let p23 = if split { _mm512_setr_epi64(1, 9, 5, 13, 3, 11, 7, 15) }
-                  else if YS { _mm512_setr_epi64(1, 9, 3, 11, 5, 13, 7, 15) }
-                  else { _mm512_setr_epi64(2, 10, 6, 14, 3, 11, 7, 15) };
+        let bt_out = if split {
+            _mm512_loadu_si512(BT_SPLIT.as_ptr().cast::<__m512i>())
+        } else if YS {
+            bt
+        } else {
+            _mm512_loadu_si512(BT_NOYS.as_ptr().cast::<__m512i>())
+        };
         for g in 0..4 {
             let mut a01 = [_mm512_setzero_si512(); 2];
             let mut a23 = [_mm512_setzero_si512(); 2];
@@ -5863,10 +5902,10 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
                     let v3 = _mm512_ternarylogic_epi64::<0x96>(aff(6), aff(7), v1);
                     _mm512_xor_si512(v2, v3)
                 };
-                let l = _mm512_permutexvar_epi8(bt, plane(0));
-                let hh = _mm512_permutexvar_epi8(bt, plane(1));
-                a01[half] = _mm512_permutex2var_epi64(l, p01, hh);
-                a23[half] = _mm512_permutex2var_epi64(l, p23, hh);
+                let l = _mm512_permutexvar_epi8(bt_out, plane(0));
+                let hh = _mm512_permutexvar_epi8(bt_out, plane(1));
+                a01[half] = _mm512_unpacklo_epi64(l, hh);
+                a23[half] = _mm512_unpackhi_epi64(l, hh);
             }
             let dst = (out as *mut __m512i).add(g);
             if YS {
@@ -5874,10 +5913,7 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
                 _mm512_storeu_si512(dst.add(4), a23[0]);
                 _mm512_storeu_si512(dst.add(8), a01[1]);
                 _mm512_storeu_si512(dst.add(12), a23[1]);
-                r4_split_emit(sp, g, 0, a01[0]);
-                r4_split_emit(sp, g, 1, a23[0]);
-                r4_split_emit(sp, g, 2, a01[1]);
-                r4_split_emit(sp, g, 3, a23[1]);
+                r4_split_emit4(sp, g, a01[0], a23[0], a01[1], a23[1]);
             } else {
                 _mm512_storeu_si512(dst, _mm512_shuffle_i64x2::<0x44>(a01[0], a01[1]));
                 _mm512_storeu_si512(dst.add(4), _mm512_shuffle_i64x2::<0xEE>(a01[0], a01[1]));
@@ -6013,16 +6049,18 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
-                _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
-                _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                _mm512_storeu_si512(
+                    op.add(16 * g).cast::<__m512i>(),
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)),
+                );
+                _mm512_storeu_si512(
+                    op.add(16 * g + 8).cast::<__m512i>(),
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)),
+                );
             }
         } else {
         for relative in 0..6 {
@@ -6039,12 +6077,13 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
         // lo1 (YS): each 8-row set holds rows {k, k+1, k+4, k+5} of both
         // halves, so its two outputs are already FoldCache ZMMs.
         let split = YS && !sp.is_null();
-        let p01 = if split { _mm512_setr_epi64(0, 8, 4, 12, 2, 10, 6, 14) }
-                  else if YS { _mm512_setr_epi64(0, 8, 2, 10, 4, 12, 6, 14) }
-                  else { _mm512_setr_epi64(0, 8, 4, 12, 1, 9, 5, 13) };
-        let p23 = if split { _mm512_setr_epi64(1, 9, 5, 13, 3, 11, 7, 15) }
-                  else if YS { _mm512_setr_epi64(1, 9, 3, 11, 5, 13, 7, 15) }
-                  else { _mm512_setr_epi64(2, 10, 6, 14, 3, 11, 7, 15) };
+        let bt_out = if split {
+            _mm512_loadu_si512(BT_SPLIT.as_ptr().cast::<__m512i>())
+        } else if YS {
+            bt
+        } else {
+            _mm512_loadu_si512(BT_NOYS.as_ptr().cast::<__m512i>())
+        };
         for relative in 0..3 {
             let g = first_g + relative;
             let mi = mp;
@@ -6066,10 +6105,10 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
                     let v3 = _mm512_ternarylogic_epi64::<0x96>(aff(6), aff(7), v1);
                     _mm512_xor_si512(v2, v3)
                 };
-                let l = _mm512_permutexvar_epi8(bt, plane(0));
-                let hh = _mm512_permutexvar_epi8(bt, plane(1));
-                a01[half] = _mm512_permutex2var_epi64(l, p01, hh);
-                a23[half] = _mm512_permutex2var_epi64(l, p23, hh);
+                let l = _mm512_permutexvar_epi8(bt_out, plane(0));
+                let hh = _mm512_permutexvar_epi8(bt_out, plane(1));
+                a01[half] = _mm512_unpacklo_epi64(l, hh);
+                a23[half] = _mm512_unpackhi_epi64(l, hh);
             }
             let dst = out.cast::<__m512i>().add(g);
             if YS {
@@ -6077,10 +6116,7 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
                 _mm512_storeu_si512(dst.add(4), a23[0]);
                 _mm512_storeu_si512(dst.add(8), a01[1]);
                 _mm512_storeu_si512(dst.add(12), a23[1]);
-                r4_split_emit(sp, g, 0, a01[0]);
-                r4_split_emit(sp, g, 1, a23[0]);
-                r4_split_emit(sp, g, 2, a01[1]);
-                r4_split_emit(sp, g, 3, a23[1]);
+                r4_split_emit4(sp, g, a01[0], a23[0], a01[1], a23[1]);
             } else {
                 _mm512_storeu_si512(dst, _mm512_shuffle_i64x2::<0x44>(a01[0], a01[1]));
                 _mm512_storeu_si512(dst.add(4), _mm512_shuffle_i64x2::<0xEE>(a01[0], a01[1]));
@@ -6154,16 +6190,18 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
-                _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
-                _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                _mm512_storeu_si512(
+                    op.add(16 * g).cast::<__m512i>(),
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0x88>(z0, z1)),
+                );
+                _mm512_storeu_si512(
+                    op.add(16 * g + 8).cast::<__m512i>(),
+                    _mm512_permutexvar_epi8(bt, _mm512_shuffle_i64x2::<0xDD>(z0, z1)),
+                );
             }
         } else {
         for relative in 0..6 {
@@ -6180,12 +6218,13 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
         // lo1 (YS): each 8-row set holds rows {k, k+1, k+4, k+5} of both
         // halves, so its two outputs are already FoldCache ZMMs.
         let split = YS && !sp.is_null();
-        let p01 = if split { _mm512_setr_epi64(0, 8, 4, 12, 2, 10, 6, 14) }
-                  else if YS { _mm512_setr_epi64(0, 8, 2, 10, 4, 12, 6, 14) }
-                  else { _mm512_setr_epi64(0, 8, 4, 12, 1, 9, 5, 13) };
-        let p23 = if split { _mm512_setr_epi64(1, 9, 5, 13, 3, 11, 7, 15) }
-                  else if YS { _mm512_setr_epi64(1, 9, 3, 11, 5, 13, 7, 15) }
-                  else { _mm512_setr_epi64(2, 10, 6, 14, 3, 11, 7, 15) };
+        let bt_out = if split {
+            _mm512_loadu_si512(BT_SPLIT.as_ptr().cast::<__m512i>())
+        } else if YS {
+            bt
+        } else {
+            _mm512_loadu_si512(BT_NOYS.as_ptr().cast::<__m512i>())
+        };
         for relative in 0..3 {
             let g = first_g + relative;
             let mi = if MULTI { mp.add(128 * g) } else { mp };
@@ -6207,10 +6246,10 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
                     let v3 = _mm512_ternarylogic_epi64::<0x96>(aff(6), aff(7), v1);
                     _mm512_xor_si512(v2, v3)
                 };
-                let l = _mm512_permutexvar_epi8(bt, plane(0));
-                let hh = _mm512_permutexvar_epi8(bt, plane(1));
-                a01[half] = _mm512_permutex2var_epi64(l, p01, hh);
-                a23[half] = _mm512_permutex2var_epi64(l, p23, hh);
+                let l = _mm512_permutexvar_epi8(bt_out, plane(0));
+                let hh = _mm512_permutexvar_epi8(bt_out, plane(1));
+                a01[half] = _mm512_unpacklo_epi64(l, hh);
+                a23[half] = _mm512_unpackhi_epi64(l, hh);
             }
             let dst = out.cast::<__m512i>().add(g);
             if YS {
@@ -6218,10 +6257,7 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
                 _mm512_storeu_si512(dst.add(4), a23[0]);
                 _mm512_storeu_si512(dst.add(8), a01[1]);
                 _mm512_storeu_si512(dst.add(12), a23[1]);
-                r4_split_emit(sp, g, 0, a01[0]);
-                r4_split_emit(sp, g, 1, a23[0]);
-                r4_split_emit(sp, g, 2, a01[1]);
-                r4_split_emit(sp, g, 3, a23[1]);
+                r4_split_emit4(sp, g, a01[0], a23[0], a01[1], a23[1]);
             } else {
                 _mm512_storeu_si512(dst, _mm512_shuffle_i64x2::<0x44>(a01[0], a01[1]));
                 _mm512_storeu_si512(dst.add(4), _mm512_shuffle_i64x2::<0xEE>(a01[0], a01[1]));
@@ -6447,20 +6483,18 @@ pub(crate) struct R4LaneWeights {
     not(target_feature = "avx512bw"),
     target_feature(enable = "avx512f,avx512vbmi,gfni,vpclmulqdq")
 )]
-#[inline(never)]
-unsafe fn r4_round4_batch(fa: *const F128, fb: *const F128, acc4: &mut [WideGhashX4; 10], skip: u8) {
+#[inline]
+unsafe fn r4_round4_batch<const SKIP: u8>(fa: *const F128, fb: *const F128, acc4: &mut [WideGhashX4; 10]) {
     static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var_os("FLOCK_NO_ZC_R4_STREAM").is_some()
     });
     unsafe {
         if *OFF {
-            return r4_round4_batch_staged(fa, fb, acc4, skip);
+            return r4_round4_batch_staged(fa, fb, acc4, SKIP);
         }
-        match skip {
-            0 => r4_round4_batch_stream::<0>(fa, fb, acc4),
-            3 => r4_round4_batch_stream::<3>(fa, fb, acc4),
-            255 => r4_round4_batch_stream::<255>(fa, fb, acc4),
-            _ => r4_round4_batch_staged(fa, fb, acc4, skip),
+        match SKIP {
+            0 | 3 | 255 => r4_round4_batch_stream::<SKIP>(fa, fb, acc4),
+            _ => r4_round4_batch_staged(fa, fb, acc4, SKIP),
         }
     }
 }
@@ -7185,6 +7219,17 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                         core::arch::x86_64::_MM_HINT_T0,
                     );
                 }
+                if PAIR && MERGE && SPLIT {
+                    let bm_idx = (($g0 - row_base) >> 6) + 1;
+                    let bp = b_mats_slice
+                        .wrapping_add(bm_idx)
+                        .cast::<i8>()
+                        .wrapping_add(256 * ($q as usize));
+                    _mm_prefetch(bp, core::arch::x86_64::_MM_HINT_T0);
+                    _mm_prefetch(bp.wrapping_add(64), core::arch::x86_64::_MM_HINT_T0);
+                    _mm_prefetch(bp.wrapping_add(128), core::arch::x86_64::_MM_HINT_T0);
+                    _mm_prefetch(bp.wrapping_add(192), core::arch::x86_64::_MM_HINT_T0);
+                }
             }};
         }
 
@@ -7336,7 +7381,7 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                 // (`fa_first` survives until then).
                 if PAIR && MERGE { pf_quarter!(g0, 1); } else { accum1!(g0, 1); }
                 accum2!(g0, 2, 3);
-                if !PAIR { r4_round4_batch(fa, fb, &mut acc4, 0); }
+                if !PAIR { r4_round4_batch::<0>(fa, fb, &mut acc4); }
             }
             fa=fa_work; fb=fb_work;
             {
@@ -7348,7 +7393,7 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                 accum2!(g0, 2, 3);
                 if SPLIT {
                     r4_round4_batch_split((*sa_p).m_e.0.as_ptr(), (*sa_p).m_o.0.as_ptr().wrapping_add(0), (*sb_p).m_e.0.as_ptr(), (*sb_p).m_o.0.as_ptr(), &mut acc4);
-                } else { r4_round4_batch(fa, fb, &mut acc4, 255); }
+                } else { r4_round4_batch::<255>(fa, fb, &mut acc4); }
             }
             {
                 let g0 = row_base + 2 * (x_lo + 64);
@@ -7359,7 +7404,7 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                 accum2!(g0, 2, 3);
                 if SPLIT {
                     r4_round4_batch_split((*sa_p).m_e.0.as_ptr(), (*sa_p).m_o.0.as_ptr().wrapping_add(0), (*sb_p).m_e.0.as_ptr(), (*sb_p).m_o.0.as_ptr(), &mut acc4);
-                } else { r4_round4_batch(fa, fb, &mut acc4, 255); }
+                } else { r4_round4_batch::<255>(fa, fb, &mut acc4); }
             }
             {
                 let g0 = row_base + 2 * (x_lo + 96);
@@ -7393,7 +7438,7 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                         r4_canonical_set(fa_first,fb_first,1,fa,fb,2,&mut acc4);
                     }
                     if !SPLIT { r4_canonical_set(fa,fb,0,fa,fb,1,&mut acc4); }
-                } else { r4_round4_batch(fa, fb, &mut acc4, 3); }
+                } else { r4_round4_batch::<3>(fa, fb, &mut acc4); }
                 pf_quarter!(g0, 3);
                 #[cfg(test)]
                 R2_CANON_ELIDE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8026,7 +8071,6 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
     kappa6: F128,
 ) -> [F128; 8] {
     crate::realign_frame64!();
-    use super::super::lane_select;
     use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split};
     use core::arch::x86_64::*;
     debug_assert!(lo_size.is_multiple_of(16));
@@ -8038,14 +8082,6 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
     #[cfg(test)]
     R345_B_CANON_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // Lane sources for `_mm512_permutex2var_epi64(a, idx, b)`: (0, l) is lane
-    // `l` of `a`, (1, l) lane `l` of `b`.
-    const B0_A0_A1_A2: [u64; 8] = lane_select([(1, 0), (0, 0), (0, 1), (0, 2)]);
-    const A3_B1_B3_B3: [u64; 8] = lane_select([(0, 3), (1, 1), (1, 3), (1, 3)]);
-    const A0_A1_A2_B2: [u64; 8] = lane_select([(0, 0), (0, 1), (0, 2), (1, 2)]);
-    const A0_A1_A2_B3: [u64; 8] = lane_select([(0, 0), (0, 1), (0, 2), (1, 3)]);
-    const A0_A2_B0_B0: [u64; 8] = lane_select([(0, 0), (0, 2), (1, 0), (1, 0)]);
-    const A0_A2_B1_B1: [u64; 8] = lane_select([(0, 0), (0, 2), (1, 1), (1, 1)]);
     // Prefetch targets sit `ZC_PKT_PF_TILES` half-blocks ahead, so an odd
     // lead makes a block's first half prefetch a second half and vice versa.
     let pf_flips_half: bool = PFD % 2 == 1;
@@ -8060,13 +8096,6 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
         let (c1, _) = ghash_broadcast_split(b_canon[1]);
         let (c30, _) = ghash_broadcast_split(b_canon[2]);
         let (c31, _) = ghash_broadcast_split(b_canon[3]);
-        let ix = |t: &[u64; 8]| _mm512_loadu_si512(t.as_ptr().cast::<__m512i>());
-        let i_b0_a012 = ix(&B0_A0_A1_A2);
-        let i_a3_b1_b3 = ix(&A3_B1_B3_B3);
-        let i_a012_b2 = ix(&A0_A1_A2_B2);
-        let i_a012_b3 = ix(&A0_A1_A2_B3);
-        let i_a02_b0 = ix(&A0_A2_B0_B0);
-        let i_a02_b1 = ix(&A0_A2_B1_B1);
 
         macro_rules! g64 {
             ($p:expr) => {{
@@ -8210,10 +8239,10 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
             let te = _mm512_shuffle_i64x2::<0xDD>(e1, e2); // lines 4, 8, 12, 16
             let to = _mm512_shuffle_i64x2::<0xDD>(o1, o2); // lines 5, 9, 13, 17
             let b_tile = [
-                _mm512_permutex2var_epi64(te, i_b0_a012, c0), // lines 0, 4, 8, 12
-                _mm512_permutex2var_epi64(to, i_b0_a012, c1), // lines 1, 5, 9, 13
-                _mm512_shuffle_i64x2::<0x88>(e1, e2),         // lines 2, 6, 10, 14
-                _mm512_shuffle_i64x2::<0x88>(o1, o2),         // lines 3, 7, 11, 15
+                _mm512_alignr_epi64::<6>(te, c0),     // lines 0, 4, 8, 12
+                _mm512_alignr_epi64::<6>(to, c1),     // lines 1, 5, 9, 13
+                _mm512_shuffle_i64x2::<0x88>(e1, e2), // lines 2, 6, 10, 14
+                _mm512_shuffle_i64x2::<0x88>(o1, o2), // lines 3, 7, 11, 15
             ];
             let (a0w, a1w, a2w, a3w, b0, b1, b2, b3, wa, wa64) = emit_tile!(x_lo, a_tile, b_tile);
 
@@ -8227,21 +8256,13 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
             let f4 = fold_r3!(h0, h1); // lines 26, 27, 28, 29
             let d_tile = [
                 // lines 16, 20, 24, 28
-                _mm512_permutex2var_epi64(
-                    _mm512_permutex2var_epi64(te, i_a3_b1_b3, e3),
-                    i_a012_b2,
-                    f4,
-                ),
+                _mm512_alignr_epi64::<6>(_mm512_shuffle_i64x2::<0xAD>(e3, f4), te),
                 // lines 17, 21, 25, 29
-                _mm512_permutex2var_epi64(
-                    _mm512_permutex2var_epi64(to, i_a3_b1_b3, o3),
-                    i_a012_b3,
-                    f4,
-                ),
+                _mm512_alignr_epi64::<6>(_mm512_shuffle_i64x2::<0xFD>(o3, f4), to),
                 // lines 18, 22, 26, 30
-                _mm512_mask_blend_epi64(0xC0, _mm512_permutex2var_epi64(e3, i_a02_b0, f4), c30),
+                _mm512_mask_blend_epi64(0xC0, _mm512_shuffle_i64x2::<0x08>(e3, f4), c30),
                 // lines 19, 23, 27, 31
-                _mm512_mask_blend_epi64(0xC0, _mm512_permutex2var_epi64(o3, i_a02_b1, f4), c31),
+                _mm512_mask_blend_epi64(0xC0, _mm512_shuffle_i64x2::<0x58>(o3, f4), c31),
             ];
             let (c0w, c1w, c2w, c3w, d0, d1, d2, d3, wc, wc64) =
                 emit_tile!(x_lo + 8, c_tile, d_tile);
@@ -8468,4 +8489,3 @@ mod r4_canonical_pair_tests {
         }}}
     }
 }
-
