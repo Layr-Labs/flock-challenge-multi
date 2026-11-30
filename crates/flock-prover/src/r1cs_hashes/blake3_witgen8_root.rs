@@ -99,11 +99,41 @@ impl RootEmitPlan {
     }
 }
 
+/// An octa either emits selected roots while draining its witness ring, or
+/// publishes its already transposed inputs once before the compression rounds.
+pub(crate) enum RootOutput<'a> {
+    Ring(RootOctaWriter<'a>),
+    Prepared(*mut u8),
+}
+
+impl<'a> RootOutput<'a> {
+    /// # Safety
+    /// A prepared destination exclusively owns one 64-byte-aligned octa
+    /// (832 bytes). All producers must fence and join before a reader starts.
+    pub(super) unsafe fn begin(self, inputs: &PreparedInputs) -> Option<RootOctaWriter<'a>> {
+        match self {
+            Self::Ring(writer) => Some(writer),
+            Self::Prepared(out) => unsafe {
+                debug_assert_eq!(out as usize % 64, 0);
+                for (line, words) in inputs.cv.chunks_exact(2).chain(inputs.message.chunks_exact(2)).enumerate() {
+                    let value = _mm512_loadu_si512(words.as_ptr().cast());
+                    _mm512_stream_si512(out.add(line * 64).cast(), value);
+                }
+                let counter = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(inputs.counter_lo), inputs.counter_hi);
+                _mm512_stream_si512(out.add(12 * 64).cast(), counter);
+                None
+            },
+        }
+    }
+}
+
 pub(crate) struct RootOctaWriter<'a> {
     plan: &'a RootEmitPlan,
     out: *mut u8,
     carry: __m512i,
     pending: bool,
+    header_only: bool,
 }
 
 impl<'a> RootOctaWriter<'a> {
@@ -114,7 +144,33 @@ impl<'a> RootOctaWriter<'a> {
     /// live source word has been emitted, including deferred window zero.
     pub(crate) unsafe fn new(plan: &'a RootEmitPlan, out: *mut u8) -> Self {
         debug_assert_eq!(out as usize % 64, 0);
-        Self { plan, out, carry: unsafe { _mm512_setzero_si512() }, pending: false }
+        Self { plan, out, carry: unsafe { _mm512_setzero_si512() }, pending: false, header_only: false }
+    }
+
+    /// # Safety
+    /// Own one aligned 64-byte stripe in each of fourteen groups. The caller
+    /// joins and fences all producers before any header is consumed.
+    pub(crate) unsafe fn input_header(plan: &'a RootEmitPlan, out: *mut u8) -> Self {
+        debug_assert_eq!(out as usize % 64, 0);
+        Self { plan, out, carry: unsafe { _mm512_setzero_si512() }, pending: false, header_only: true }
+    }
+
+    #[inline(always)]
+    unsafe fn emit_input_band(&self, base: usize, ring: usize, words: usize, a: *const V8, b: *const V8) {
+        // CV occupies words 0..8. The shifted message and counter occupy
+        // words 16..35. Only bit zero of word 34 is used by the decoder.
+        for word in (base..(base + words).min(36)).step_by(2) {
+            if (8..16).contains(&word) { continue; }
+            let group = if word < 8 { word / 2 } else { word / 2 - 4 };
+            let index = ring + word - base;
+            unsafe {
+                let mut value = _mm512_loadu_si512(a.add(index).cast());
+                if word >= 32 {
+                    value = _mm512_and_si512(value, _mm512_loadu_si512(b.add(index).cast()));
+                }
+                _mm512_stream_si512(self.out.add(group * 512).cast(), value);
+            }
+        }
     }
 
     #[inline(never)]
@@ -229,6 +285,7 @@ impl<'a> RootOctaWriter<'a> {
 
     /// Packed product words already contain z; never read a second ring.
     pub(crate) unsafe fn emit_z_range(&mut self, base: usize, ring: usize, words: usize, z: *const V8) {
+        assert!(!self.header_only);
         unsafe {
             if base >= 32 && base <= 480 && base % 32 == 0 && ring == 0 && words == 32 {
                 self.emit_batch::<true, true>(base / 32 + 1, z, z);
@@ -245,6 +302,10 @@ impl<'a> RootOctaWriter<'a> {
     #[inline(never)]
     pub(crate) unsafe fn emit_range(&mut self, base_word: usize, ring_word: usize, words: usize, a: *const V8, b: *const V8) {
         unsafe {
+            if self.header_only {
+                if base_word < 36 { self.emit_input_band(base_word, ring_word, words, a, b); }
+                return;
+            }
             if base_word >= 32 && base_word <= 480 && base_word % 32 == 0 && ring_word == 0 && words == 32 {
                 self.emit_batch::<false, false>(base_word / 32 + 1, a, b);
             } else if base_word == 0 && ring_word == 0 && words == 16 {
@@ -297,14 +358,32 @@ mod tests {
         #[repr(align(64))]
         struct Tile([u8; 176 * 512]);
         let mut out = Box::new(Tile([0xa5; 176 * 512]));
+        #[repr(align(64))]
+        struct GuardedHeader([u8; flock_core::lincheck::INPUT_HEADER_BYTES + 128]);
+        let mut header = Box::new(GuardedHeader([0xa5; flock_core::lincheck::INPUT_HEADER_BYTES + 128]));
         unsafe {
             let mut writer = RootOctaWriter::new(&plan, out.0.as_mut_ptr().add(3 * 64));
+            let mut compact = RootOctaWriter::input_header(&plan, header.0.as_mut_ptr().add(64 + 3 * 64));
+            for base in (16..512).step_by(16) {
+                compact.emit_range(base, base, 16, a.as_ptr().cast(), b.as_ptr().cast());
+            }
+            compact.emit_range(0, 0, 16, a.as_ptr().cast(), b.as_ptr().cast());
             // Match the real producer: window zero is deferred until last.
             for base in (16..512).step_by(16) {
                 writer.emit_range(base, base, 16, a.as_ptr().cast(), b.as_ptr().cast());
             }
             writer.emit_range(0, 0, 16, a.as_ptr().cast(), b.as_ptr().cast());
             _mm_sfence();
+        }
+        for (i, &byte) in header.0.iter().enumerate() {
+            if i < 64 || i >= header.0.len() - 64 || (i-64)/64 % 8 != 3 {
+                assert_eq!(byte, 0xa5);
+            } else {
+                let group = (i-64) / 512;
+                let word = 2 * if group < 4 {group} else {group + 4} + i % 64 / 32;
+                let lane = i % 32 / 4;
+                assert_eq!(byte, (a[word][lane] & b[word][lane]).to_le_bytes()[i%4]);
+            }
         }
         for group in 0..176 {
             for stripe in 0..8 {

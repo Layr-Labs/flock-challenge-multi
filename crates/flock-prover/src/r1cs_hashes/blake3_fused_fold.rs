@@ -1,13 +1,12 @@
 //! Direct BLAKE3 witness generation and challenge-dependent PCS field fold.
 use super::*;
 #[repr(C, align(64))]
-struct FoldWeights {
+pub(crate) struct FoldWeights {
     lohi: [V16; 64],
     sum: [V16; 64],
 }
 impl FoldWeights {
-    #[cfg(test)]
-    fn new(w: &[flock_core::field::F128; 64]) -> Box<Self> {
+    pub(crate) fn new(w: &[flock_core::field::F128; 64]) -> Box<Self> {
         unsafe {
             Box::new(Self {
                 lohi: core::array::from_fn(|i| {
@@ -423,6 +422,25 @@ unsafe fn baseline_fold(st: &Stage, w: &FoldWeights) -> [[__m512i; 2]; 2] {
             slot[1] = flock_core::field::gf2_128::x86_64::ghash_reduce_acc_x4(lo, mo, ho);
         }
         out
+    }
+}
+
+/// Fold from the original compression inputs encoded in a stored root tile.
+///
+/// # Safety
+/// The tile is initialized in the indicated format and 64-byte aligned, pair is below four, and the
+/// destination owns eight aligned ZMMs. Ranked storage validates length 64
+/// and flags 11 for every supplied block before its root writer can run.
+pub(crate) unsafe fn fold_stored_pair(
+    tile: *const u8,
+    pair: usize,
+    prepared_octas: bool,
+    weights: &FoldWeights,
+    out: *mut u8,
+) {
+    unsafe {
+        let prepared = if prepared_octas { load_prepared_pair(tile, pair) } else { prepare_stored_pair(tile, pair) };
+        recompute_folded16(&prepared, weights, out.cast());
     }
 }
 

@@ -323,9 +323,8 @@ fn roots_only_matches_production_stripes() {
                     );
                     for lane in 0..8 {
                         let reference_base = base + compression_lane_offset(lane, cross);
-                        build_octa_witness_ab_stream_ranked_closed(
-                            init,
-                            reference_base,
+                        build_octa_witness_ab_stream_ranked(
+                            OctaInputs::Closed { init, base: reference_base },
                             z.0.as_mut_ptr(),
                             a.0.as_mut_ptr(),
                             b.0.as_mut_ptr(),
@@ -344,10 +343,10 @@ fn roots_only_matches_production_stripes() {
                             },
                             &preps,
                             [true; 3],
-                            Some(root_emit::RootOctaWriter::new(
+                            Some(root_emit::RootOutput::Ring(root_emit::RootOctaWriter::new(
                                 &root_plan,
                                 original.0.as_mut_ptr(),
-                            )),
+                            ))),
                             false,
                         );
                         _mm_sfence();
@@ -1245,6 +1244,72 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
     }
 }
 
+/// Load two adjacent 832-byte records. Each contains eight CV words,
+/// sixteen message words and two counter words in eight-lane vectors.
+#[inline(always)]
+unsafe fn load_prepared_pair(tile: *const u8, pair: usize) -> Prepared16 {
+    use flock_core::lincheck::PREPARED_OCTA_BYTES;
+    unsafe {
+        let first = tile.add(2 * pair * PREPARED_OCTA_BYTES).cast::<V8>();
+        let second = first.add(26);
+        let word = |i: usize| _mm512_inserti64x4::<1>(
+            _mm512_castsi256_si512(_mm256_load_si256(first.add(i))),
+            _mm256_load_si256(second.add(i)));
+        Prepared16 {
+            cv: core::array::from_fn(word),
+            message: core::array::from_fn(|i| word(8 + i)),
+            counter_lo: word(24),
+            counter_hi: word(25),
+            block_len: dup16(64),
+            flags: dup16(11),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn prepare_stored_pair(tile: *const u8, pair: usize) -> Prepared16 {
+    use crate::r1cs_hashes::blake3::blake3_zregen::imp::tile_inputs;
+
+    let words = unsafe { tile_inputs(tile, 2 * pair) };
+    Prepared16 {
+        cv: words.cv,
+        message: words.message,
+        counter_lo: words.counter_lo,
+        counter_hi: words.counter_hi,
+        block_len: dup16(64),
+        flags: dup16(11),
+    }
+}
+
+pub(crate) fn stored_shift_free_enabled() -> bool {
+    shift_free_enabled() && direct_plan_valid()
+}
+
+/// # Safety
+/// Read a live aligned header in the selected format and initialize all 176 canonical
+/// output groups in a separate, aligned worker tile.
+pub(crate) unsafe fn expand_input_header<const PREPARED: bool>(header: *const u8, out: *mut u8) {
+    for pair in 0..4 {
+        unsafe {
+            let input = if PREPARED { load_prepared_pair(header, pair) } else { prepare_stored_pair(header, pair) };
+            recompute_pair_tile_inline::<false>(&input, out.add(pair * 128),
+                core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        }
+    }
+}
+
+/// # Safety
+/// Read the selected input layout with validated block metadata and write one
+/// complete shift-free tile. Both pointers are aligned to 64 bytes and disjoint.
+pub(crate) unsafe fn generate_stored_tile_sf<const PREPARED: bool>(tile: *const u8, out: *mut u8) {
+    for pair in 0..4 {
+        unsafe {
+            let prepared = if PREPARED { load_prepared_pair(tile, pair) } else { prepare_stored_pair(tile, pair) };
+            recompute_pair_tile_sf(&prepared, out.add(pair * 128));
+        }
+    }
+}
+
 /// # Safety
 pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
     #[repr(C,align(64))] struct StackAnchor([u8;64]);
@@ -1289,13 +1354,51 @@ mod shift_free_validation {
     fn shift_free_tile_matches_dense_roots() {
         assert_eq!(SF_BLOCKS, 181);
         let mut dense = Box::new(Tile([0xa5; 176 * 512]));
+        #[repr(align(64))]
+        struct Header([u8; flock_core::lincheck::INPUT_HEADER_BYTES]);
+        let mut header = Box::new(Header([0; flock_core::lincheck::INPUT_HEADER_BYTES]));
+        const OCTA: usize = flock_core::lincheck::PREPARED_OCTA_BYTES;
+        #[repr(align(64))]
+        struct Records([u8; 64 + 8 * OCTA + 64]);
+        let mut records = Box::new(Records([0xc7; 64 + 8 * OCTA + 64]));
+        let mut rebuilt = Box::new(Tile([0x7e; 176 * 512]));
         let mut sf = Box::new(SfTile([0x5a; SF_BLOCKS * 512]));
+        let mut stored = Box::new(SfTile([0xc3; SF_BLOCKS * 512]));
         for seed in [0u64, 0x1234_5678_9abc_def0, u64::MAX] {
             for tile in [0usize, 1, 3, 4, 31, 127, 1024, 2047, 4095] {
                 unsafe {
                     generate_tile16_inline(seed, tile, dense.0.as_mut_ptr());
+                    let n = header.0.len();
+                    header.0.copy_from_slice(&dense.0[..n]);
+                    // Only bit zero of each low word in group 13 belongs to
+                    // the counter. Raw headers retain unrelated ring bits here.
+                    for row in header.0[13*512..].chunks_exact_mut(64) {
+                        for (i, byte) in row.iter_mut().enumerate() {
+                            *byte ^= if i < 32 && i % 4 == 0 { 0xfe } else { 0xff };
+                        }
+                    }
+                    expand_input_header::<false>(header.0.as_ptr(), rebuilt.0.as_mut_ptr());
+                    assert_eq!(rebuilt.0.as_slice(), dense.0.as_slice());
+                    generate_stored_tile_sf::<false>(header.0.as_ptr(), stored.0.as_mut_ptr());
                     generate_tile16_sf(seed, tile, sf.0.as_mut_ptr());
+                    assert_eq!(stored.0.as_slice(), sf.0.as_slice());
+                    let start = records.0.as_mut_ptr().add(64);
+                    for octa in 0..8 {
+                        let physical = tile * 64 + octa * 8;
+                        let base = physical / 256 + ((physical % 256) / 8) * 2048;
+                        let input = prepare_closed_inputs_ordered(seed, base, true);
+                        let output = root_emit::RootOutput::Prepared(start.add(octa * OCTA));
+                        assert!(output.begin(&input).is_none());
+                    }
+                    _mm_sfence();
+                    assert!(records.0[..64].iter().chain(&records.0[64+8*OCTA..]).all(|&b| b == 0xc7));
+                    rebuilt.0.fill(0x5b);
+                    stored.0.fill(0x1f);
+                    expand_input_header::<true>(start, rebuilt.0.as_mut_ptr());
+                    generate_stored_tile_sf::<true>(start, stored.0.as_mut_ptr());
+                    assert_eq!(rebuilt.0.as_slice(), dense.0.as_slice());
                 }
+                assert_eq!(stored.0.as_slice(), sf.0.as_slice(), "seed {seed:x} tile {tile}");
                 for c in 0..64 {
                     for r in 0..DIRECT_BITS {
                         let d = (bits(&dense.0, r / 64, c) >> (r % 64)) & 1;

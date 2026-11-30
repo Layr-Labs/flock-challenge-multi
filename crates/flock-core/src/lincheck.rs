@@ -764,7 +764,7 @@ pub use root_tile_cache::RootTileCache as WitnessRootTiles;
     target_feature = "gfni",
     target_feature = "vpclmulqdq"
 ))]
-pub use root_tile_cache::{WitnessTileView, RootPairGenerator, SHIFT_FREE_BLOCKS};
+pub use root_tile_cache::{WitnessTileView, RootPairGenerator, CompactInputLayout, PREPARED_OCTA_BYTES, INPUT_HEADER_BYTES, SHIFT_FREE_BLOCKS};
 
 pub struct RootFoldSource {
     plan: &'static LinearFoldPlan,

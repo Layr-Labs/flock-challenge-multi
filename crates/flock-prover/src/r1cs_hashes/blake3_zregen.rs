@@ -323,16 +323,20 @@ pub(crate) mod imp {
         }
     }
 
-    /// BLAKE3 over octas `o0`, `o0 + 1` (sixteen u32 lanes) from their input
-    /// words in the tile; stores every dependent qword in `scratch` (slots
-    /// 0 and 1). Issues one `pf` step per odd G (28 lines).
+    pub(crate) struct TileInputs {
+        pub(crate) cv: [__m512i; 8],
+        pub(crate) message: [__m512i; 16],
+        pub(crate) counter_lo: __m512i,
+        pub(crate) counter_hi: __m512i,
+    }
+
+    /// Decode the original input words for two adjacent eight-lane stripes.
     ///
     /// # Safety
-    /// `tile` points at one complete, initialized, 64-byte-aligned witness
-    /// tile (176 groups x 512 bytes) and `o0 + 1 < 8`.
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,gfni,vpclmulqdq")]
-    pub(super) unsafe fn blake3_pair(tile: *const u8, o0: usize, scratch: &mut Scratch, pf: &mut PfCur) {
+    /// `tile` addresses at least fourteen aligned input groups and `o0 + 1 < 8`.
+    /// The splice in group thirteen contributes only counter wire 1088.
+    #[inline(always)]
+    pub(crate) unsafe fn tile_inputs(tile: *const u8, o0: usize) -> TileInputs {
         unsafe {
             macro_rules! stripe {
                 ($cg:expr, $o:expr) => {
@@ -363,6 +367,23 @@ pub(crate) mod imp {
             let m: [__m512i; 16] = core::array::from_fn(|i| _mm512_shrdi_epi32::<1>(zw[i], zw[i + 1]));
             let t_lo = _mm512_shrdi_epi32::<1>(zw[16], zw[17]);
             let t_hi = _mm512_shrdi_epi32::<1>(zw[17], zw[18]);
+            TileInputs { cv, message: m, counter_lo: t_lo, counter_hi: t_hi }
+        }
+    }
+
+    /// BLAKE3 over octas `o0`, `o0 + 1` (sixteen u32 lanes) from their input
+    /// words in the tile; stores every dependent qword in `scratch` (slots
+    /// 0 and 1). Issues one `pf` step per odd G (28 lines).
+    ///
+    /// # Safety
+    /// `tile` points at one complete, initialized, 64-byte-aligned witness
+    /// tile (176 groups x 512 bytes) and `o0 + 1 < 8`.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vbmi2,gfni,vpclmulqdq")]
+    pub(super) unsafe fn blake3_pair(tile: *const u8, o0: usize, scratch: &mut Scratch, pf: &mut PfCur) {
+        unsafe {
+            let TileInputs { cv, message: m, counter_lo: t_lo, counter_hi: t_hi } =
+                tile_inputs(tile, o0);
             let iv = super::super::BLAKE3_IV;
             let mut v: [__m512i; 16] = [
                 cv[0],
@@ -739,10 +760,14 @@ pub(crate) mod imp {
                             unsafe { generate(seed, t, dst); }
                         }
                         dst.cast_const()
+                    } else if let Some(expand) = view.expand_header {
+                        let dst = generated_tile.0.as_mut_ptr().cast::<u8>();
+                        unsafe { expand((base + t * view.stored_tile_bytes()) as *const u8, dst); }
+                        dst.cast_const()
                     } else {
                         (base + t * TILE_BYTES) as *const u8
                     };
-                    let next = (view.generator.is_none() && t + 1 < tiles)
+                    let next = (view.generator.is_none() && view.expand_header.is_none() && t + 1 < tiles)
                         .then(|| base + (t + 1) * TILE_BYTES);
                     for pair in 0..4 {
                         if mode == 0 && let Some(generate) = view.stage_generator {
@@ -868,6 +893,21 @@ pub(crate) mod imp {
         weights: &Weights,
         generate: unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8),
     ) {
+        unsafe {
+            fold64_pair_task(u, dst, |tile, pair, out| {
+                generate(seed, tile, pair, out, core::ptr::null_mut(), (weights as *const Weights).cast());
+            })
+        }
+    }
+
+    /// Scatter the two folded field elements per compression. The pair
+    /// kernel fills eight aligned ZMMs in [half][octa][parity] order.
+    /// The caller owns every output slot of the eight tiles assigned to u.
+    unsafe fn fold64_pair_task(
+        u: usize,
+        dst: *mut F128,
+        fold_pair: impl Fn(usize, usize, *mut u8),
+    ) {
         #[repr(C, align(64))]
         struct FoldOut([__m512i; 8]);
         thread_local! {static OUTPUT:core::cell::RefCell<Option<Box<FoldOut>>>=const {core::cell::RefCell::new(None)};}
@@ -879,14 +919,7 @@ pub(crate) mod imp {
             for tile in u * 8..(u + 1) * 8 {
                 for pair in 0..4 {
                     unsafe {
-                        generate(
-                            seed,
-                            tile,
-                            pair,
-                            output.0.as_mut_ptr().cast(),
-                            core::ptr::null_mut(),
-                            (weights as *const Weights).cast(),
-                        );
+                        fold_pair(tile, pair, output.0.as_mut_ptr().cast());
                         let base = 64 * tile + 16 * pair;
                         for octa in 0..2 {
                             for parity in 0..2 {
@@ -919,7 +952,7 @@ pub(crate) mod imp {
         });
     }
 
-    /// Lane h3: `fold64_generated` as [`flock_core::pcs::elided_z::Fold64Tasks`].
+    /// Cross-quarter pair folds as [`flock_core::pcs::elided_z::Fold64Tasks`].
     ///
     /// Task `u` covers tiles `8u..8u+8`. In the cross-quarter layout slot
     /// `s = 64·tile + o` is compression `c = (lane/2)·2^16 + (2·kpair +
@@ -930,17 +963,9 @@ pub(crate) mod imp {
     /// (two consecutive tasks). Group `g` = tasks `16g..16g+16` (tiles
     /// `128g..128g+128`) writes exactly the rows with `((p % 1024) / 8) % 32
     /// == g`.
-    pub(crate) struct GeneratedFoldTasks {
-        seed: u64,
-        weights: Box<Weights>,
-        generate: unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8),
-    }
+    struct PairFoldTasks<F>(F);
 
-    // SAFETY: plain data plus a function pointer; tasks share `weights`
-    // read-only.
-    unsafe impl Sync for GeneratedFoldTasks {}
-
-    impl flock_core::pcs::elided_z::Fold64Tasks for GeneratedFoldTasks {
+    impl<F: Fn(usize, *mut F128) + Sync> flock_core::pcs::elided_z::Fold64Tasks for PairFoldTasks<F> {
         fn len(&self) -> usize {
             512
         }
@@ -952,18 +977,8 @@ pub(crate) mod imp {
         }
         unsafe fn run(&self, u: usize, out: *mut F128) {
             assert!(u < 512);
-            // SAFETY: forwarded caller contract.
-            unsafe { fold64_generated_task(self.seed, u, out, &self.weights, self.generate) }
+            (self.0)(u, out);
         }
-    }
-
-    pub(crate) fn fold64_tasks(view: &WitnessTileView, w: &[F128; 64]) -> Option<GeneratedFoldTasks> {
-        if !super::fused_fold_enabled() || !view.cross_quarter || view.tiles != 4096 {
-            return None;
-        }
-        let generate = view.stage_generator?;
-        let seed = view.generator?.0;
-        Some(GeneratedFoldTasks { seed, weights: Weights::new(w), generate })
     }
 
     pub(crate) fn fold64(view: &WitnessTileView, out: &mut [F128], w: &[F128; 64]) {
@@ -1039,14 +1054,18 @@ pub(crate) mod imp {
 
     #[cfg(test)]
     pub(crate) fn read_only(view: &WitnessTileView) -> u64 {
-        if let Some((seed, generate)) = view.generator {
+        if view.generator.is_some() || view.expand_header.is_some() {
             #[repr(align(64))]
             struct Tile([core::mem::MaybeUninit<u8>; TILE_BYTES]);
             return (0..view.tiles).into_par_iter().map_init(
                 || unsafe { Box::<Tile>::new_uninit().assume_init() },
                 |tile, index| unsafe {
                     let p = tile.0.as_mut_ptr().cast::<u8>();
-                    generate(seed, index, p);
+                    if let Some((seed, generate)) = view.generator {
+                        generate(seed, index, p);
+                    } else {
+                        view.expand_header.unwrap()((view.base + index * view.stored_tile_bytes()) as *const u8, p);
+                    }
                     let mut x = _mm512_setzero_si512();
                     for line in 0..TILE_BYTES / 64 {
                         x = _mm512_xor_si512(x, _mm512_load_si512(p.add(line * 64).cast()));
@@ -1114,9 +1133,40 @@ pub(crate) mod imp {
             &'a self,
             w: &[F128; 64],
         ) -> Option<Box<dyn flock_core::pcs::elided_z::Fold64Tasks + 'a>> {
-            let tasks = fold64_tasks(&self.view(), w)?;
+            use flock_core::pcs::elided_z::Fold64Tasks;
+
+            let view = self.view();
+            if !super::fused_fold_enabled() || !view.cross_quarter || view.tiles != 4096 {
+                return None;
+            }
+            let tasks: Box<dyn Fold64Tasks + 'a> = if let Some((seed, _)) = view.generator {
+                let generate = view.stage_generator?;
+                let weights = Weights::new(w);
+                Box::new(PairFoldTasks(move |u, out| unsafe {
+                    fold64_generated_task(seed, u, out, &weights, generate)
+                }))
+            } else {
+                #[cfg(all(target_feature = "avx2", target_feature = "avx512vl", target_feature = "avx512dq"))]
+                {
+                    use super::super::blake3_witgen8::root_recompute::fused_fold;
+                    let weights = fused_fold::FoldWeights::new(w);
+                    let base = view.base;
+                    let source_stride = view.stored_tile_bytes();
+                    let prepared_octas = view.compact_layout == flock_core::lincheck::CompactInputLayout::PreparedOctas;
+                    // The returned tasks borrow this regenerator, keeping its
+                    // immutable tile storage live until the scheduler joins.
+                    Box::new(PairFoldTasks(move |u, out| unsafe {
+                        fold64_pair_task(u, out, |tile, pair, dest| {
+                            let ptr = (base as *const u8).add(tile * source_stride);
+                            fused_fold::fold_stored_pair(ptr, pair, prepared_octas, &weights, dest);
+                        })
+                    }))
+                }
+                #[cfg(not(all(target_feature = "avx2", target_feature = "avx512vl", target_feature = "avx512dq")))]
+                return None;
+            };
             super::REGEN_FOLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Some(Box::new(tasks))
+            Some(tasks)
         }
 
         fn materialize(&self, z: &mut [F128]) {
