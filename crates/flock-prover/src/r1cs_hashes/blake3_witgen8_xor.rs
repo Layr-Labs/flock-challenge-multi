@@ -658,37 +658,33 @@ unsafe fn affine_prepared_reference(p: *const u64, m: *const u64) -> [__m512i; 8
 #[inline(always)]
 unsafe fn trq(x: [__m512i; 8]) -> [__m512i; 8] {
     unsafe {
-        let lo1 = _mm512_set_epi64(11, 3, 10, 2, 9, 1, 8, 0);
-        let hi1 = _mm512_set_epi64(15, 7, 14, 6, 13, 5, 12, 4);
-        let lo2 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let hi2 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-        let lo4 = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let hi4 = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-        let t0 = _mm512_permutex2var_epi64(x[0], lo1, x[1]);
-        let t1 = _mm512_permutex2var_epi64(x[0], hi1, x[1]);
-        let t2 = _mm512_permutex2var_epi64(x[2], lo1, x[3]);
-        let t3 = _mm512_permutex2var_epi64(x[2], hi1, x[3]);
-        let t4 = _mm512_permutex2var_epi64(x[4], lo1, x[5]);
-        let t5 = _mm512_permutex2var_epi64(x[4], hi1, x[5]);
-        let t6 = _mm512_permutex2var_epi64(x[6], lo1, x[7]);
-        let t7 = _mm512_permutex2var_epi64(x[6], hi1, x[7]);
-        let u0 = _mm512_permutex2var_epi64(t0, lo2, t2);
-        let u1 = _mm512_permutex2var_epi64(t0, hi2, t2);
-        let u2 = _mm512_permutex2var_epi64(t1, lo2, t3);
-        let u3 = _mm512_permutex2var_epi64(t1, hi2, t3);
-        let u4 = _mm512_permutex2var_epi64(t4, lo2, t6);
-        let u5 = _mm512_permutex2var_epi64(t4, hi2, t6);
-        let u6 = _mm512_permutex2var_epi64(t5, lo2, t7);
-        let u7 = _mm512_permutex2var_epi64(t5, hi2, t7);
+        let a0 = _mm512_unpacklo_epi64(x[0], x[1]);
+        let b0 = _mm512_unpackhi_epi64(x[0], x[1]);
+        let a1 = _mm512_unpacklo_epi64(x[2], x[3]);
+        let b1 = _mm512_unpackhi_epi64(x[2], x[3]);
+        let a2 = _mm512_unpacklo_epi64(x[4], x[5]);
+        let b2 = _mm512_unpackhi_epi64(x[4], x[5]);
+        let a3 = _mm512_unpacklo_epi64(x[6], x[7]);
+        let b3 = _mm512_unpackhi_epi64(x[6], x[7]);
+
+        let c0 = _mm512_shuffle_i64x2::<0x88>(a0, a1);
+        let c1 = _mm512_shuffle_i64x2::<0xDD>(a0, a1);
+        let c2 = _mm512_shuffle_i64x2::<0x88>(a2, a3);
+        let c3 = _mm512_shuffle_i64x2::<0xDD>(a2, a3);
+        let d0 = _mm512_shuffle_i64x2::<0x88>(b0, b1);
+        let d1 = _mm512_shuffle_i64x2::<0xDD>(b0, b1);
+        let d2 = _mm512_shuffle_i64x2::<0x88>(b2, b3);
+        let d3 = _mm512_shuffle_i64x2::<0xDD>(b2, b3);
+
         [
-            _mm512_permutex2var_epi64(u0, lo4, u4),
-            _mm512_permutex2var_epi64(u0, hi4, u4),
-            _mm512_permutex2var_epi64(u1, lo4, u5),
-            _mm512_permutex2var_epi64(u1, hi4, u5),
-            _mm512_permutex2var_epi64(u2, lo4, u6),
-            _mm512_permutex2var_epi64(u2, hi4, u6),
-            _mm512_permutex2var_epi64(u3, lo4, u7),
-            _mm512_permutex2var_epi64(u3, hi4, u7),
+            _mm512_shuffle_i64x2::<0x88>(c0, c2),
+            _mm512_shuffle_i64x2::<0x88>(d0, d2),
+            _mm512_shuffle_i64x2::<0x88>(c1, c3),
+            _mm512_shuffle_i64x2::<0x88>(d1, d3),
+            _mm512_shuffle_i64x2::<0xDD>(c0, c2),
+            _mm512_shuffle_i64x2::<0xDD>(d0, d2),
+            _mm512_shuffle_i64x2::<0xDD>(c1, c3),
+            _mm512_shuffle_i64x2::<0xDD>(d1, d3),
         ]
     }
 }
