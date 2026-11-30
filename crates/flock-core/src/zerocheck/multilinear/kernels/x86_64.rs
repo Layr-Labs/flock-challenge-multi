@@ -325,6 +325,17 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_x86(
                         core::arch::x86_64::_MM_HINT_T0,
                     );
                 }
+                // The B matrices are a separate 1 KiB/quarter stream.  Bring
+                // four evenly-spaced lines for the same lookahead quarter to
+                // L1 while the packet lines above are in flight.  `wrapping`
+                // keeps this hint-only address calculation out of Rust's
+                // in-bounds pointer rules at the final lookahead.
+                let bm = b_mats_slice.wrapping_add(
+                    (($g0 - row_base) >> 6) + ZC_PKT_PF_TILES,
+                ).cast::<i8>();
+                for off in [0isize, 256, 512, 768] {
+                    _mm_prefetch(bm.wrapping_offset(off), core::arch::x86_64::_MM_HINT_T0);
+                }
             }};
         }
 
@@ -409,17 +420,19 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_x86(
             {
                 let g0 = row_base + 2 * x_lo;
                 let bm = &(*b_mats_slice.add(batch_base)).0;
-                gfni_fold64_rows_tr_bcast_skip_group::<true>(
+                gfni_fold64_rows_tr_bcast_skip_group_y::<true, true>(
                     a_pkt.add(g0 * 8),
                     a_mats_ptr,
                     fa,
                     0,
+                    core::ptr::null(),
                 );
-                gfni_fold64_rows_tr_bcast_skip_group::<false>(
+                gfni_fold64_rows_tr_bcast_skip_group_y::<false, true>(
                     b_pkt.add(g0 * 8),
                     bm.as_ptr(),
                     fb,
                     0,
+                    core::ptr::null(),
                 );
                 pf_quarter!(g0, 0);
                 #[cfg(test)]
@@ -430,33 +443,43 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_x86(
             {
                 let g0 = row_base + 2 * (x_lo + 32);
                 let bm = &(*b_mats_slice.add(batch_base + 1)).0;
-                gfni_fold64_rows_masked_tr_bcast4(a_pkt.add(g0 * 8), a_mats_ptr, fa, 0);
-                gfni_fold64_rows_masked_tr_bcast(b_pkt.add(g0 * 8), bm, fb, 0);
+                gfni_fold64_rows_masked_tr_bcast4_y::<true>(
+                    a_pkt.add(g0 * 8), a_mats_ptr, fa, 0, core::ptr::null(),
+                );
+                gfni_fold64_rows_masked_tr_bcast_y::<true>(
+                    b_pkt.add(g0 * 8), bm, fb, 0, core::ptr::null(),
+                );
                 accum2!(g0, 0, 1);
                 accum2!(g0, 2, 3);
             }
             {
                 let g0 = row_base + 2 * (x_lo + 64);
                 let bm = &(*b_mats_slice.add(batch_base + 2)).0;
-                gfni_fold64_rows_masked_tr_bcast4(a_pkt.add(g0 * 8), a_mats_ptr, fa, 0);
-                gfni_fold64_rows_masked_tr_bcast(b_pkt.add(g0 * 8), bm, fb, 0);
+                gfni_fold64_rows_masked_tr_bcast4_y::<true>(
+                    a_pkt.add(g0 * 8), a_mats_ptr, fa, 0, core::ptr::null(),
+                );
+                gfni_fold64_rows_masked_tr_bcast_y::<true>(
+                    b_pkt.add(g0 * 8), bm, fb, 0, core::ptr::null(),
+                );
                 accum2!(g0, 0, 1);
                 accum2!(g0, 2, 3);
             }
             {
                 let g0 = row_base + 2 * (x_lo + 96);
                 let bm = &(*b_mats_slice.add(batch_base + 3)).0;
-                gfni_fold64_rows_tr_bcast_skip_group::<true>(
+                gfni_fold64_rows_tr_bcast_skip_group_y::<true, true>(
                     a_pkt.add(g0 * 8),
                     a_mats_ptr,
                     fa,
                     3,
+                    core::ptr::null(),
                 );
-                gfni_fold64_rows_tr_bcast_skip_group::<false>(
+                gfni_fold64_rows_tr_bcast_skip_group_y::<false, true>(
                     b_pkt.add(g0 * 8),
                     bm.as_ptr(),
                     fb,
                     3,
+                    core::ptr::null(),
                 );
                 accum2!(g0, 0, 1);
                 accum1!(g0, 2);
@@ -4535,6 +4558,23 @@ pub(crate) unsafe fn gfni_fold64_rows_masked_tr_bcast4_y<const YS: bool>(
 #[repr(C, align(64))]
 struct FoldCache([F128; 64]);
 
+// For byte `j`, these are `8 * I[BT[j] / 8] + BT[j] % 8`, composing
+// `vpermb(BT, vpermt2q(z0, I, z1))` into one vpermi2b.
+#[rustfmt::skip]
+const R2_IA_COMPOSED_BT: [i8; 64] = [
+      0,   8,  32,  40,  64,  72,  96, 104,   1,   9,  33,  41,  65,  73,  97, 105,
+      2,  10,  34,  42,  66,  74,  98, 106,   3,  11,  35,  43,  67,  75,  99, 107,
+      4,  12,  36,  44,  68,  76, 100, 108,   5,  13,  37,  45,  69,  77, 101, 109,
+      6,  14,  38,  46,  70,  78, 102, 110,   7,  15,  39,  47,  71,  79, 103, 111,
+];
+#[rustfmt::skip]
+const R2_IB_COMPOSED_BT: [i8; 64] = [
+     16,  24,  48,  56,  80,  88, 112, 120,  17,  25,  49,  57,  81,  89, 113, 121,
+     18,  26,  50,  58,  82,  90, 114, 122,  19,  27,  51,  59,  83,  91, 115, 123,
+     20,  28,  52,  60,  84,  92, 116, 124,  21,  29,  53,  61,  85,  93, 117, 125,
+     22,  30,  54,  62,  86,  94, 118, 126,  23,  31,  55,  63,  87,  95, 119, 127,
+];
+
 #[repr(C, align(64))]
 struct R4SplitBuf([F128; 32]);
 
@@ -5816,14 +5856,14 @@ unsafe fn gfni_fold64_regs_sigma_bcast_gen<const MULTI: bool, const YS: bool>(
         let mut octs = core::mem::MaybeUninit::<Octs>::uninit();
         let op = octs.as_mut_ptr().cast::<u64>();
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+            let idx_ia_composed_bt = _mm512_loadu_si512(R2_IA_COMPOSED_BT.as_ptr().cast::<__m512i>());
+            let idx_ib_composed_bt = _mm512_loadu_si512(R2_IB_COMPOSED_BT.as_ptr().cast::<__m512i>());
             for g in 0..4 {
                 let (z0, z1) = (z[2 * g], z[2 * g + 1]);
                 _mm512_storeu_si512(op.add(16 * g) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ia_composed_bt, z1));
                 _mm512_storeu_si512(op.add(16 * g + 8) as *mut __m512i,
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ib_composed_bt, z1));
             }
         } else {
         for (i, zi) in z.iter().enumerate() {
@@ -6013,16 +6053,16 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_readonly_leaf<const WRITE_CANONI
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+            let idx_ia_composed_bt = _mm512_loadu_si512(R2_IA_COMPOSED_BT.as_ptr().cast::<__m512i>());
+            let idx_ib_composed_bt = _mm512_loadu_si512(R2_IB_COMPOSED_BT.as_ptr().cast::<__m512i>());
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
                 _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ia_composed_bt, z1));
                 _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ib_composed_bt, z1));
             }
         } else {
         for relative in 0..6 {
@@ -6154,16 +6194,16 @@ unsafe fn gfni_fold64_rows_tr_bcast_b_canonical_leaf<
         let skipped = usize::from(group);
         let first_g = if group == 0 { 1 } else { 0 };
         if YS {
-            let ia = _mm512_setr_epi64(0, 1, 4, 5, 8, 9, 12, 13);
-            let ib = _mm512_setr_epi64(2, 3, 6, 7, 10, 11, 14, 15);
+            let idx_ia_composed_bt = _mm512_loadu_si512(R2_IA_COMPOSED_BT.as_ptr().cast::<__m512i>());
+            let idx_ib_composed_bt = _mm512_loadu_si512(R2_IB_COMPOSED_BT.as_ptr().cast::<__m512i>());
             for relative in 0..3 {
                 let g = first_g + relative;
                 let z0 = _mm512_loadu_si512(rows.add(128 * g).cast::<__m512i>());
                 let z1 = _mm512_loadu_si512(rows.add(128 * g + 64).cast::<__m512i>());
                 _mm512_storeu_si512(op.add(16 * g).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ia, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ia_composed_bt, z1));
                 _mm512_storeu_si512(op.add(16 * g + 8).cast::<__m512i>(),
-                    _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(z0, ib, z1)));
+                    _mm512_permutex2var_epi8(z0, idx_ib_composed_bt, z1));
             }
         } else {
         for relative in 0..6 {
@@ -7184,6 +7224,15 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
                         b_pkt.wrapping_add(next + 64 * l).cast::<i8>(),
                         core::arch::x86_64::_MM_HINT_T0,
                     );
+                }
+                // Match the R2 packet lookahead with four spread B-matrix
+                // lines.  These are hints only; the wrapping address avoids
+                // constructing an out-of-bounds Rust pointer in the tail.
+                let bm = b_mats_slice.wrapping_add(
+                    (($g0 - row_base) >> 6) + ZC_PKT_PF_TILES,
+                ).cast::<i8>();
+                for off in [0isize, 256, 512, 768] {
+                    _mm_prefetch(bm.wrapping_offset(off), core::arch::x86_64::_MM_HINT_T0);
                 }
             }};
         }
