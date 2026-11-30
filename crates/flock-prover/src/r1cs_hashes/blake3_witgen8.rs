@@ -3216,6 +3216,14 @@ unsafe fn build_octa_witness_ab_stream_prepared_elide<const RANKED_CLOSED: bool,
     cached_z: bool,
 ) {
     unsafe {
+        // PROBE (critical-path test, not an optimization): spin ~1000 TSC ticks per octa.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let t0 = core::arch::x86_64::_rdtsc();
+            while core::arch::x86_64::_rdtsc().wrapping_sub(t0) < 1000 {
+                core::hint::spin_loop();
+            }
+        }
         #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
         let ranked_static = RANKED_CLOSED || ranked_static;
         let ranked_fast = RANKED_CLOSED
