@@ -99,14 +99,6 @@ flock_blake3_contiguous_64:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+416], 0x01
         vpunpcklqdq zmm10, zmm24, zmm25
         vpunpckhqdq zmm11, zmm24, zmm25
-        prefetcht0 [rdi+rdx+128]
-        prefetcht0 [rdi+rdx+640]
-        prefetcht0 [rdi+rdx+192]
-        prefetcht0 [rdi+rdx+704]
-        prefetcht0 [rdi+rdx+256]
-        prefetcht0 [rdi+rdx+768]
-        prefetcht0 [rdi+rdx+320]
-        prefetcht0 [rdi+rdx+832]
         vmovdqu32 ymm24, ymmword ptr [rdi+rdx+480]
         vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+736], 0x01
         vmovdqu32 ymm25, ymmword ptr [rdi+rdx+544]
@@ -119,14 +111,6 @@ flock_blake3_contiguous_64:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+928], 0x01
         vpunpcklqdq zmm14, zmm24, zmm25
         vpunpckhqdq zmm15, zmm24, zmm25
-        prefetcht0 [rdi+rdx+384]
-        prefetcht0 [rdi+rdx+896]
-        prefetcht0 [rdi+rdx+448]
-        prefetcht0 [rdi+rdx+960]
-        prefetcht0 [rdi+rdx+512]
-        prefetcht0 [rdi+rdx+1024]
-        prefetcht0 [rdi+rdx+576]
-        prefetcht0 [rdi+rdx+1088]
         vshufps zmm24, zmm8, zmm10, 136
         vshufps zmm30, zmm12, zmm14, 136
         vshufi32x4 zmm28, zmm24, zmm30, 0xdd
@@ -164,6 +148,7 @@ flock_blake3_contiguous_64:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+128]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -188,6 +173,7 @@ flock_blake3_contiguous_64:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+640]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -212,6 +198,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
         vpxord  zmm15, zmm15, zmm0
+        prefetcht0 [rdi+rdx+192]
         vpxord  zmm12, zmm12, zmm1
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
@@ -236,6 +223,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm2, zmm2, zmm29
         vpaddd  zmm3, zmm3, zmm31
         vpaddd  zmm0, zmm0, zmm5
+        prefetcht0 [rdi+rdx+704]
         vpaddd  zmm1, zmm1, zmm6
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
@@ -260,6 +248,7 @@ flock_blake3_contiguous_64:
         vprord  zmm7, zmm7, 7
         vprord  zmm4, zmm4, 7
         vpaddd  zmm0, zmm0, zmm18
+        prefetcht0 [rdi+rdx+256]
         vpaddd  zmm1, zmm1, zmm19
         vpaddd  zmm2, zmm2, zmm23
         vpaddd  zmm3, zmm3, zmm20
@@ -284,6 +273,7 @@ flock_blake3_contiguous_64:
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
         vprord  zmm4, zmm4, 12
+        prefetcht0 [rdi+rdx+768]
         vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
@@ -308,6 +298,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
         vpxord  zmm4, zmm4, zmm8
+        prefetcht0 [rdi+rdx+320]
         vpxord  zmm5, zmm5, zmm9
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
@@ -332,6 +323,7 @@ flock_blake3_contiguous_64:
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
         vpaddd  zmm10, zmm10, zmm15
+        prefetcht0 [rdi+rdx+832]
         vpaddd  zmm11, zmm11, zmm12
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
@@ -356,6 +348,7 @@ flock_blake3_contiguous_64:
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
         vprord  zmm15, zmm15, 8
+        prefetcht0 [rdi+rdx+384]
         vprord  zmm12, zmm12, 8
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
@@ -380,6 +373,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
         vpxord  zmm12, zmm12, zmm0
+        prefetcht0 [rdi+rdx+896]
         vpxord  zmm13, zmm13, zmm1
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
@@ -404,6 +398,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm2, zmm2, zmm18
         vpaddd  zmm3, zmm3, zmm30
         vpaddd  zmm0, zmm0, zmm4
+        prefetcht0 [rdi+rdx+448]
         vpaddd  zmm1, zmm1, zmm5
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
@@ -428,6 +423,7 @@ flock_blake3_contiguous_64:
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
         vpaddd  zmm0, zmm0, zmm22
+        prefetcht0 [rdi+rdx+960]
         vpaddd  zmm1, zmm1, zmm25
         vpaddd  zmm2, zmm2, zmm27
         vpaddd  zmm3, zmm3, zmm24
@@ -452,6 +448,7 @@ flock_blake3_contiguous_64:
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
         vprord  zmm5, zmm5, 12
+        prefetcht0 [rdi+rdx+512]
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
         vprord  zmm4, zmm4, 12
@@ -476,6 +473,7 @@ flock_blake3_contiguous_64:
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
+        prefetcht0 [rdi+rdx+1024]
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
@@ -500,6 +498,7 @@ flock_blake3_contiguous_64:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+576]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -524,6 +523,7 @@ flock_blake3_contiguous_64:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+1088]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -1100,14 +1100,6 @@ flock_blake3_contiguous_128:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+864], 0x01
         vpunpcklqdq zmm10, zmm24, zmm25
         vpunpckhqdq zmm11, zmm24, zmm25
-        prefetcht0 [rdi+rdx+128]
-        prefetcht0 [rdi+rdx+1152]
-        prefetcht0 [rdi+rdx+256]
-        prefetcht0 [rdi+rdx+1280]
-        prefetcht0 [rdi+rdx+384]
-        prefetcht0 [rdi+rdx+1408]
-        prefetcht0 [rdi+rdx+512]
-        prefetcht0 [rdi+rdx+1536]
         vmovdqu32 ymm24, ymmword ptr [rdi+rdx+992]
         vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+1504], 0x01
         vmovdqu32 ymm25, ymmword ptr [rdi+rdx+1120]
@@ -1120,14 +1112,6 @@ flock_blake3_contiguous_128:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+1888], 0x01
         vpunpcklqdq zmm14, zmm24, zmm25
         vpunpckhqdq zmm15, zmm24, zmm25
-        prefetcht0 [rdi+rdx+640]
-        prefetcht0 [rdi+rdx+1664]
-        prefetcht0 [rdi+rdx+768]
-        prefetcht0 [rdi+rdx+1792]
-        prefetcht0 [rdi+rdx+896]
-        prefetcht0 [rdi+rdx+1920]
-        prefetcht0 [rdi+rdx+1024]
-        prefetcht0 [rdi+rdx+2048]
         vshufps zmm24, zmm8, zmm10, 136
         vshufps zmm30, zmm12, zmm14, 136
         vshufi32x4 zmm28, zmm24, zmm30, 0xdd
@@ -1165,6 +1149,7 @@ flock_blake3_contiguous_128:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+128]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -1189,6 +1174,7 @@ flock_blake3_contiguous_128:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+1152]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -1213,6 +1199,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
         vpxord  zmm15, zmm15, zmm0
+        prefetcht0 [rdi+rdx+256]
         vpxord  zmm12, zmm12, zmm1
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
@@ -1237,6 +1224,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm2, zmm2, zmm29
         vpaddd  zmm3, zmm3, zmm31
         vpaddd  zmm0, zmm0, zmm5
+        prefetcht0 [rdi+rdx+1280]
         vpaddd  zmm1, zmm1, zmm6
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
@@ -1261,6 +1249,7 @@ flock_blake3_contiguous_128:
         vprord  zmm7, zmm7, 7
         vprord  zmm4, zmm4, 7
         vpaddd  zmm0, zmm0, zmm18
+        prefetcht0 [rdi+rdx+384]
         vpaddd  zmm1, zmm1, zmm19
         vpaddd  zmm2, zmm2, zmm23
         vpaddd  zmm3, zmm3, zmm20
@@ -1285,6 +1274,7 @@ flock_blake3_contiguous_128:
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
         vprord  zmm4, zmm4, 12
+        prefetcht0 [rdi+rdx+1408]
         vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
@@ -1309,6 +1299,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
         vpxord  zmm4, zmm4, zmm8
+        prefetcht0 [rdi+rdx+512]
         vpxord  zmm5, zmm5, zmm9
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
@@ -1333,6 +1324,7 @@ flock_blake3_contiguous_128:
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
         vpaddd  zmm10, zmm10, zmm15
+        prefetcht0 [rdi+rdx+1536]
         vpaddd  zmm11, zmm11, zmm12
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
@@ -1357,6 +1349,7 @@ flock_blake3_contiguous_128:
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
         vprord  zmm15, zmm15, 8
+        prefetcht0 [rdi+rdx+640]
         vprord  zmm12, zmm12, 8
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
@@ -1381,6 +1374,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
         vpxord  zmm12, zmm12, zmm0
+        prefetcht0 [rdi+rdx+1664]
         vpxord  zmm13, zmm13, zmm1
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
@@ -1405,6 +1399,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm2, zmm2, zmm18
         vpaddd  zmm3, zmm3, zmm30
         vpaddd  zmm0, zmm0, zmm4
+        prefetcht0 [rdi+rdx+768]
         vpaddd  zmm1, zmm1, zmm5
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
@@ -1429,6 +1424,7 @@ flock_blake3_contiguous_128:
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
         vpaddd  zmm0, zmm0, zmm22
+        prefetcht0 [rdi+rdx+1792]
         vpaddd  zmm1, zmm1, zmm25
         vpaddd  zmm2, zmm2, zmm27
         vpaddd  zmm3, zmm3, zmm24
@@ -1453,6 +1449,7 @@ flock_blake3_contiguous_128:
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
         vprord  zmm5, zmm5, 12
+        prefetcht0 [rdi+rdx+896]
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
         vprord  zmm4, zmm4, 12
@@ -1477,6 +1474,7 @@ flock_blake3_contiguous_128:
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
+        prefetcht0 [rdi+rdx+1920]
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
@@ -1501,6 +1499,7 @@ flock_blake3_contiguous_128:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+1024]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -1525,6 +1524,7 @@ flock_blake3_contiguous_128:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+2048]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -2101,14 +2101,6 @@ flock_blake3_contiguous_256:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+1760], 0x01
         vpunpcklqdq zmm10, zmm24, zmm25
         vpunpckhqdq zmm11, zmm24, zmm25
-        prefetcht0 [rdi+rdx+128]
-        prefetcht0 [rdi+rdx+2176]
-        prefetcht0 [rdi+rdx+384]
-        prefetcht0 [rdi+rdx+2432]
-        prefetcht0 [rdi+rdx+640]
-        prefetcht0 [rdi+rdx+2688]
-        prefetcht0 [rdi+rdx+896]
-        prefetcht0 [rdi+rdx+2944]
         vmovdqu32 ymm24, ymmword ptr [rdi+rdx+2016]
         vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+3040], 0x01
         vmovdqu32 ymm25, ymmword ptr [rdi+rdx+2272]
@@ -2121,14 +2113,6 @@ flock_blake3_contiguous_256:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+3808], 0x01
         vpunpcklqdq zmm14, zmm24, zmm25
         vpunpckhqdq zmm15, zmm24, zmm25
-        prefetcht0 [rdi+rdx+1152]
-        prefetcht0 [rdi+rdx+3200]
-        prefetcht0 [rdi+rdx+1408]
-        prefetcht0 [rdi+rdx+3456]
-        prefetcht0 [rdi+rdx+1664]
-        prefetcht0 [rdi+rdx+3712]
-        prefetcht0 [rdi+rdx+1920]
-        prefetcht0 [rdi+rdx+3968]
         vshufps zmm24, zmm8, zmm10, 136
         vshufps zmm30, zmm12, zmm14, 136
         vshufi32x4 zmm28, zmm24, zmm30, 0xdd
@@ -2166,6 +2150,7 @@ flock_blake3_contiguous_256:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+128]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -2190,6 +2175,7 @@ flock_blake3_contiguous_256:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+2176]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -2214,6 +2200,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
         vpxord  zmm15, zmm15, zmm0
+        prefetcht0 [rdi+rdx+384]
         vpxord  zmm12, zmm12, zmm1
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
@@ -2238,6 +2225,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm2, zmm2, zmm29
         vpaddd  zmm3, zmm3, zmm31
         vpaddd  zmm0, zmm0, zmm5
+        prefetcht0 [rdi+rdx+2432]
         vpaddd  zmm1, zmm1, zmm6
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
@@ -2262,6 +2250,7 @@ flock_blake3_contiguous_256:
         vprord  zmm7, zmm7, 7
         vprord  zmm4, zmm4, 7
         vpaddd  zmm0, zmm0, zmm18
+        prefetcht0 [rdi+rdx+640]
         vpaddd  zmm1, zmm1, zmm19
         vpaddd  zmm2, zmm2, zmm23
         vpaddd  zmm3, zmm3, zmm20
@@ -2286,6 +2275,7 @@ flock_blake3_contiguous_256:
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
         vprord  zmm4, zmm4, 12
+        prefetcht0 [rdi+rdx+2688]
         vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
@@ -2310,6 +2300,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
         vpxord  zmm4, zmm4, zmm8
+        prefetcht0 [rdi+rdx+896]
         vpxord  zmm5, zmm5, zmm9
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
@@ -2334,6 +2325,7 @@ flock_blake3_contiguous_256:
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
         vpaddd  zmm10, zmm10, zmm15
+        prefetcht0 [rdi+rdx+2944]
         vpaddd  zmm11, zmm11, zmm12
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
@@ -2358,6 +2350,7 @@ flock_blake3_contiguous_256:
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
         vprord  zmm15, zmm15, 8
+        prefetcht0 [rdi+rdx+1152]
         vprord  zmm12, zmm12, 8
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
@@ -2382,6 +2375,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
         vpxord  zmm12, zmm12, zmm0
+        prefetcht0 [rdi+rdx+3200]
         vpxord  zmm13, zmm13, zmm1
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
@@ -2406,6 +2400,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm2, zmm2, zmm18
         vpaddd  zmm3, zmm3, zmm30
         vpaddd  zmm0, zmm0, zmm4
+        prefetcht0 [rdi+rdx+1408]
         vpaddd  zmm1, zmm1, zmm5
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
@@ -2430,6 +2425,7 @@ flock_blake3_contiguous_256:
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
         vpaddd  zmm0, zmm0, zmm22
+        prefetcht0 [rdi+rdx+3456]
         vpaddd  zmm1, zmm1, zmm25
         vpaddd  zmm2, zmm2, zmm27
         vpaddd  zmm3, zmm3, zmm24
@@ -2454,6 +2450,7 @@ flock_blake3_contiguous_256:
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
         vprord  zmm5, zmm5, 12
+        prefetcht0 [rdi+rdx+1664]
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
         vprord  zmm4, zmm4, 12
@@ -2478,6 +2475,7 @@ flock_blake3_contiguous_256:
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
+        prefetcht0 [rdi+rdx+3712]
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
@@ -2502,6 +2500,7 @@ flock_blake3_contiguous_256:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+1920]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -2526,6 +2525,7 @@ flock_blake3_contiguous_256:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+3968]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -3102,14 +3102,6 @@ flock_blake3_contiguous_512:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+3552], 0x01
         vpunpcklqdq zmm10, zmm24, zmm25
         vpunpckhqdq zmm11, zmm24, zmm25
-        prefetcht0 [rdi+rdx+128]
-        prefetcht0 [rdi+rdx+4224]
-        prefetcht0 [rdi+rdx+640]
-        prefetcht0 [rdi+rdx+4736]
-        prefetcht0 [rdi+rdx+1152]
-        prefetcht0 [rdi+rdx+5248]
-        prefetcht0 [rdi+rdx+1664]
-        prefetcht0 [rdi+rdx+5760]
         vmovdqu32 ymm24, ymmword ptr [rdi+rdx+4064]
         vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+6112], 0x01
         vmovdqu32 ymm25, ymmword ptr [rdi+rdx+4576]
@@ -3122,14 +3114,6 @@ flock_blake3_contiguous_512:
         vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+7648], 0x01
         vpunpcklqdq zmm14, zmm24, zmm25
         vpunpckhqdq zmm15, zmm24, zmm25
-        prefetcht0 [rdi+rdx+2176]
-        prefetcht0 [rdi+rdx+6272]
-        prefetcht0 [rdi+rdx+2688]
-        prefetcht0 [rdi+rdx+6784]
-        prefetcht0 [rdi+rdx+3200]
-        prefetcht0 [rdi+rdx+7296]
-        prefetcht0 [rdi+rdx+3712]
-        prefetcht0 [rdi+rdx+7808]
         vshufps zmm24, zmm8, zmm10, 136
         vshufps zmm30, zmm12, zmm14, 136
         vshufi32x4 zmm28, zmm24, zmm30, 0xdd
@@ -3167,6 +3151,7 @@ flock_blake3_contiguous_512:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+128]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -3191,6 +3176,7 @@ flock_blake3_contiguous_512:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+4224]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -3215,6 +3201,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
         vpxord  zmm15, zmm15, zmm0
+        prefetcht0 [rdi+rdx+640]
         vpxord  zmm12, zmm12, zmm1
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
@@ -3239,6 +3226,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm2, zmm2, zmm29
         vpaddd  zmm3, zmm3, zmm31
         vpaddd  zmm0, zmm0, zmm5
+        prefetcht0 [rdi+rdx+4736]
         vpaddd  zmm1, zmm1, zmm6
         vpaddd  zmm2, zmm2, zmm7
         vpaddd  zmm3, zmm3, zmm4
@@ -3263,6 +3251,7 @@ flock_blake3_contiguous_512:
         vprord  zmm7, zmm7, 7
         vprord  zmm4, zmm4, 7
         vpaddd  zmm0, zmm0, zmm18
+        prefetcht0 [rdi+rdx+1152]
         vpaddd  zmm1, zmm1, zmm19
         vpaddd  zmm2, zmm2, zmm23
         vpaddd  zmm3, zmm3, zmm20
@@ -3287,6 +3276,7 @@ flock_blake3_contiguous_512:
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
         vprord  zmm4, zmm4, 12
+        prefetcht0 [rdi+rdx+5248]
         vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
@@ -3311,6 +3301,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
         vpxord  zmm4, zmm4, zmm8
+        prefetcht0 [rdi+rdx+1664]
         vpxord  zmm5, zmm5, zmm9
         vpxord  zmm6, zmm6, zmm10
         vpxord  zmm7, zmm7, zmm11
@@ -3335,6 +3326,7 @@ flock_blake3_contiguous_512:
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
         vpaddd  zmm10, zmm10, zmm15
+        prefetcht0 [rdi+rdx+5760]
         vpaddd  zmm11, zmm11, zmm12
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
@@ -3359,6 +3351,7 @@ flock_blake3_contiguous_512:
         vpxord  zmm13, zmm13, zmm2
         vpxord  zmm14, zmm14, zmm3
         vprord  zmm15, zmm15, 8
+        prefetcht0 [rdi+rdx+2176]
         vprord  zmm12, zmm12, 8
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
@@ -3383,6 +3376,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
         vpxord  zmm12, zmm12, zmm0
+        prefetcht0 [rdi+rdx+6272]
         vpxord  zmm13, zmm13, zmm1
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
@@ -3407,6 +3401,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm2, zmm2, zmm18
         vpaddd  zmm3, zmm3, zmm30
         vpaddd  zmm0, zmm0, zmm4
+        prefetcht0 [rdi+rdx+2688]
         vpaddd  zmm1, zmm1, zmm5
         vpaddd  zmm2, zmm2, zmm6
         vpaddd  zmm3, zmm3, zmm7
@@ -3431,6 +3426,7 @@ flock_blake3_contiguous_512:
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
         vpaddd  zmm0, zmm0, zmm22
+        prefetcht0 [rdi+rdx+6784]
         vpaddd  zmm1, zmm1, zmm25
         vpaddd  zmm2, zmm2, zmm27
         vpaddd  zmm3, zmm3, zmm24
@@ -3455,6 +3451,7 @@ flock_blake3_contiguous_512:
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
         vprord  zmm5, zmm5, 12
+        prefetcht0 [rdi+rdx+3200]
         vprord  zmm6, zmm6, 12
         vprord  zmm7, zmm7, 12
         vprord  zmm4, zmm4, 12
@@ -3479,6 +3476,7 @@ flock_blake3_contiguous_512:
         vpaddd  zmm8, zmm8, zmm13
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
+        prefetcht0 [rdi+rdx+7296]
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
@@ -3503,6 +3501,7 @@ flock_blake3_contiguous_512:
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
+        prefetcht0 [rdi+rdx+3712]
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
         vpaddd  zmm11, zmm11, zmm15
@@ -3527,6 +3526,7 @@ flock_blake3_contiguous_512:
         vpxord  zmm14, zmm14, zmm2
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
+        prefetcht0 [rdi+rdx+7808]
         vprord  zmm13, zmm13, 8
         vprord  zmm14, zmm14, 8
         vprord  zmm15, zmm15, 8
@@ -4042,37 +4042,30 @@ flock_blake3_contiguous_1024:
         movzx   eax, byte ptr [rbp+0x38]
         movzx   ebx, byte ptr [rbp+0x40]
         or      eax, ebx
-        xor     edx, edx
-.p2align 5
-9:
-        movzx   ebx, byte ptr [rbp+0x48]
-        or      ebx, eax
-        add     rdx, 64
-        cmp     rdx, 1024
-        cmove   eax, ebx
         mov     dword ptr [rsp+0x88], eax
-        vmovdqu32 ymm16, ymmword ptr [rdi+rdx+-64]
-        vinserti64x4 zmm16, zmm16, ymmword ptr [rdi+rdx+4032], 0x01
-        vmovdqu32 ymm17, ymmword ptr [rdi+rdx+960]
-        vinserti64x4 zmm17, zmm17, ymmword ptr [rdi+rdx+5056], 0x01
+        mov     edx, 64
+        vmovdqu32 ymm16, ymmword ptr [rdi+0]
+        vinserti64x4 zmm16, zmm16, ymmword ptr [rdi+4096], 0x01
+        vmovdqu32 ymm17, ymmword ptr [rdi+1024]
+        vinserti64x4 zmm17, zmm17, ymmword ptr [rdi+5120], 0x01
         vpunpcklqdq zmm8, zmm16, zmm17
         vpunpckhqdq zmm9, zmm16, zmm17
-        vmovdqu32 ymm18, ymmword ptr [rdi+rdx+1984]
-        vinserti64x4 zmm18, zmm18, ymmword ptr [rdi+rdx+6080], 0x01
-        vmovdqu32 ymm19, ymmword ptr [rdi+rdx+3008]
-        vinserti64x4 zmm19, zmm19, ymmword ptr [rdi+rdx+7104], 0x01
+        vmovdqu32 ymm18, ymmword ptr [rdi+2048]
+        vinserti64x4 zmm18, zmm18, ymmword ptr [rdi+6144], 0x01
+        vmovdqu32 ymm19, ymmword ptr [rdi+3072]
+        vinserti64x4 zmm19, zmm19, ymmword ptr [rdi+7168], 0x01
         vpunpcklqdq zmm10, zmm18, zmm19
         vpunpckhqdq zmm11, zmm18, zmm19
-        vmovdqu32 ymm16, ymmword ptr [rdi+rdx+8128]
-        vinserti64x4 zmm16, zmm16, ymmword ptr [rdi+rdx+12224], 0x01
-        vmovdqu32 ymm17, ymmword ptr [rdi+rdx+9152]
-        vinserti64x4 zmm17, zmm17, ymmword ptr [rdi+rdx+13248], 0x01
+        vmovdqu32 ymm16, ymmword ptr [rdi+8192]
+        vinserti64x4 zmm16, zmm16, ymmword ptr [rdi+12288], 0x01
+        vmovdqu32 ymm17, ymmword ptr [rdi+9216]
+        vinserti64x4 zmm17, zmm17, ymmword ptr [rdi+13312], 0x01
         vpunpcklqdq zmm12, zmm16, zmm17
         vpunpckhqdq zmm13, zmm16, zmm17
-        vmovdqu32 ymm18, ymmword ptr [rdi+rdx+10176]
-        vinserti64x4 zmm18, zmm18, ymmword ptr [rdi+rdx+14272], 0x01
-        vmovdqu32 ymm19, ymmword ptr [rdi+rdx+11200]
-        vinserti64x4 zmm19, zmm19, ymmword ptr [rdi+rdx+15296], 0x01
+        vmovdqu32 ymm18, ymmword ptr [rdi+10240]
+        vinserti64x4 zmm18, zmm18, ymmword ptr [rdi+14336], 0x01
+        vmovdqu32 ymm19, ymmword ptr [rdi+11264]
+        vinserti64x4 zmm19, zmm19, ymmword ptr [rdi+15360], 0x01
         vpunpcklqdq zmm14, zmm18, zmm19
         vpunpckhqdq zmm15, zmm18, zmm19
         vshufps zmm16, zmm8, zmm10, 136
@@ -4091,47 +4084,40 @@ flock_blake3_contiguous_1024:
         vshufps zmm8, zmm13, zmm15, 221
         vshufi32x4 zmm23, zmm19, zmm8, 0xdd
         vshufi32x4 zmm19, zmm19, zmm8, 0x88
-        vmovdqu32 ymm24, ymmword ptr [rdi+rdx+-32]
-        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+4064], 0x01
-        vmovdqu32 ymm25, ymmword ptr [rdi+rdx+992]
-        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+5088], 0x01
+        vmovdqu32 ymm24, ymmword ptr [rdi+32]
+        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+4128], 0x01
+        vmovdqu32 ymm25, ymmword ptr [rdi+1056]
+        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+5152], 0x01
+        vmovdqu32 ymm26, ymmword ptr [rdi+2080]
+        vinserti64x4 zmm26, zmm26, ymmword ptr [rdi+6176], 0x01
+        vmovdqu32 ymm27, ymmword ptr [rdi+3104]
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+7200], 0x01
+        vmovdqu32 ymm28, ymmword ptr [rdi+8224]
+        vinserti64x4 zmm28, zmm28, ymmword ptr [rdi+12320], 0x01
+        vmovdqu32 ymm29, ymmword ptr [rdi+9248]
+        vinserti64x4 zmm29, zmm29, ymmword ptr [rdi+13344], 0x01
+        vmovdqu32 ymm30, ymmword ptr [rdi+10272]
+        vinserti64x4 zmm30, zmm30, ymmword ptr [rdi+14368], 0x01
+        vmovdqu32 ymm31, ymmword ptr [rdi+11296]
+        vinserti64x4 zmm31, zmm31, ymmword ptr [rdi+15392], 0x01
+.p2align 5
+9:
         vpunpcklqdq zmm8, zmm24, zmm25
+        vpaddd  zmm0, zmm0, zmm16
         vpunpckhqdq zmm9, zmm24, zmm25
-        vmovdqu32 ymm24, ymmword ptr [rdi+rdx+2016]
-        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+6112], 0x01
-        vmovdqu32 ymm25, ymmword ptr [rdi+rdx+3040]
-        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+7136], 0x01
-        vpunpcklqdq zmm10, zmm24, zmm25
-        vpunpckhqdq zmm11, zmm24, zmm25
-        // RDX already advanced by 64: hint the next compression block.
-        prefetcht0 [rdi+rdx+0]
-        prefetcht0 [rdi+rdx+8192]
-        prefetcht0 [rdi+rdx+1024]
-        prefetcht0 [rdi+rdx+9216]
-        prefetcht0 [rdi+rdx+2048]
-        prefetcht0 [rdi+rdx+10240]
-        prefetcht0 [rdi+rdx+3072]
-        prefetcht0 [rdi+rdx+11264]
-        vmovdqu32 ymm24, ymmword ptr [rdi+rdx+8160]
-        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+12256], 0x01
-        vmovdqu32 ymm25, ymmword ptr [rdi+rdx+9184]
-        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+13280], 0x01
-        vpunpcklqdq zmm12, zmm24, zmm25
-        vpunpckhqdq zmm13, zmm24, zmm25
-        vmovdqu32 ymm24, ymmword ptr [rdi+rdx+10208]
-        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+14304], 0x01
-        vmovdqu32 ymm25, ymmword ptr [rdi+rdx+11232]
-        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+15328], 0x01
-        vpunpcklqdq zmm14, zmm24, zmm25
-        vpunpckhqdq zmm15, zmm24, zmm25
-        prefetcht0 [rdi+rdx+4096]
-        prefetcht0 [rdi+rdx+12288]
-        prefetcht0 [rdi+rdx+5120]
-        prefetcht0 [rdi+rdx+13312]
-        prefetcht0 [rdi+rdx+6144]
-        prefetcht0 [rdi+rdx+14336]
-        prefetcht0 [rdi+rdx+7168]
-        prefetcht0 [rdi+rdx+15360]
+        vpaddd  zmm1, zmm1, zmm18
+        vpunpcklqdq zmm10, zmm26, zmm27
+        vpaddd  zmm2, zmm2, zmm20
+        vpunpckhqdq zmm11, zmm26, zmm27
+        vpaddd  zmm3, zmm3, zmm22
+        vpunpcklqdq zmm12, zmm28, zmm29
+        vpaddd  zmm0, zmm0, zmm4
+        vpunpckhqdq zmm13, zmm28, zmm29
+        vpaddd  zmm1, zmm1, zmm5
+        vpunpcklqdq zmm14, zmm30, zmm31
+        vpaddd  zmm2, zmm2, zmm6
+        vpunpckhqdq zmm15, zmm30, zmm31
+        vpaddd  zmm3, zmm3, zmm7
         vshufps zmm24, zmm8, zmm10, 136
         vshufps zmm30, zmm12, zmm14, 136
         vshufi32x4 zmm28, zmm24, zmm30, 0xdd
@@ -4140,49 +4126,43 @@ flock_blake3_contiguous_1024:
         vshufps zmm30, zmm12, zmm14, 221
         vshufi32x4 zmm29, zmm25, zmm30, 0xdd
         vshufi32x4 zmm25, zmm25, zmm30, 0x88
-        vshufps zmm26, zmm9, zmm11, 136
-        vshufps zmm8, zmm13, zmm15, 136
-        vshufi32x4 zmm30, zmm26, zmm8, 0xdd
-        vshufi32x4 zmm26, zmm26, zmm8, 0x88
-        vshufps zmm8, zmm9, zmm11, 221
-        vshufps zmm10, zmm13, zmm15, 221
-        vshufi32x4 zmm27, zmm8, zmm10, 0x88
-        vshufi32x4 zmm31, zmm8, zmm10, 0xdd
         vpbroadcastd zmm8, dword ptr [.Lflock_contiguous_BLAKE3_IV_0+rip]
-        vpbroadcastd zmm9, dword ptr [.Lflock_contiguous_BLAKE3_IV_1+rip]
         vpbroadcastd zmm10, dword ptr [.Lflock_contiguous_BLAKE3_IV_2+rip]
-        vpbroadcastd zmm11, dword ptr [.Lflock_contiguous_BLAKE3_IV_3+rip]
         vpbroadcastd zmm14, dword ptr [.Lflock_contiguous_BLAKE3_BLOCK_LEN+rip]
-        vpbroadcastd zmm15, dword ptr [rsp+0x22*0x4]
-        vpaddd  zmm0, zmm0, zmm16
-        vpaddd  zmm1, zmm1, zmm18
-        vpaddd  zmm2, zmm2, zmm20
-        vpaddd  zmm3, zmm3, zmm22
-        vpaddd  zmm0, zmm0, zmm4
-        vpaddd  zmm1, zmm1, zmm5
-        vpaddd  zmm2, zmm2, zmm6
-        vpaddd  zmm3, zmm3, zmm7
+        vshufps zmm26, zmm9, zmm11, 136
         vpxord  zmm14, zmm14, zmm2
-        vpxord  zmm15, zmm15, zmm3
+        vshufps zmm27, zmm13, zmm15, 136
         vprord  zmm12, zmm0, 16
-        vprord  zmm13, zmm1, 16
+        vshufi32x4 zmm30, zmm26, zmm27, 0xdd
         vprord  zmm14, zmm14, 16
-        vprord  zmm15, zmm15, 16
+        vshufi32x4 zmm26, zmm26, zmm27, 0x88
         vpaddd  zmm8, zmm8, zmm12
-        vpaddd  zmm9, zmm9, zmm13
+        prefetcht0 [rdi+rdx+64]
+        vshufps zmm9, zmm9, zmm11, 221
         vpaddd  zmm10, zmm10, zmm14
-        vpaddd  zmm11, zmm11, zmm15
+        vshufps zmm11, zmm13, zmm15, 221
         vpxord  zmm4, zmm4, zmm8
-        vpxord  zmm5, zmm5, zmm9
+        vshufi32x4 zmm27, zmm9, zmm11, 0x88
         vpxord  zmm6, zmm6, zmm10
-        vpxord  zmm7, zmm7, zmm11
+        vshufi32x4 zmm31, zmm9, zmm11, 0xdd
         vprord  zmm4, zmm4, 12
-        vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
+        vpbroadcastd zmm9, dword ptr [.Lflock_contiguous_BLAKE3_IV_1+rip]
+        vpbroadcastd zmm11, dword ptr [.Lflock_contiguous_BLAKE3_IV_3+rip]
+        vpbroadcastd zmm15, dword ptr [rsp+0x22*0x4]
+        vpxord  zmm15, zmm15, zmm3
+        vprord  zmm13, zmm1, 16
+        vprord  zmm15, zmm15, 16
+        vpaddd  zmm9, zmm9, zmm13
+        vpaddd  zmm11, zmm11, zmm15
+        vpxord  zmm5, zmm5, zmm9
+        vpxord  zmm7, zmm7, zmm11
+        vprord  zmm5, zmm5, 12
         vprord  zmm7, zmm7, 12
         vpaddd  zmm0, zmm0, zmm17
         vpaddd  zmm1, zmm1, zmm19
         vpaddd  zmm2, zmm2, zmm21
+        prefetcht0 [rdi+rdx+8256]
         vpaddd  zmm3, zmm3, zmm23
         vpaddd  zmm0, zmm0, zmm4
         vpaddd  zmm1, zmm1, zmm5
@@ -4207,6 +4187,7 @@ flock_blake3_contiguous_1024:
         vprord  zmm4, zmm4, 7
         vprord  zmm5, zmm5, 7
         vprord  zmm6, zmm6, 7
+        prefetcht0 [rdi+rdx+1088]
         vprord  zmm7, zmm7, 7
         vpaddd  zmm0, zmm0, zmm24
         vpaddd  zmm1, zmm1, zmm26
@@ -4231,6 +4212,7 @@ flock_blake3_contiguous_1024:
         vpxord  zmm5, zmm5, zmm10
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
+        prefetcht0 [rdi+rdx+9280]
         vpxord  zmm4, zmm4, zmm9
         vprord  zmm5, zmm5, 12
         vprord  zmm6, zmm6, 12
@@ -4255,6 +4237,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm10, zmm10, zmm15
         vpaddd  zmm11, zmm11, zmm12
         vpaddd  zmm8, zmm8, zmm13
+        prefetcht0 [rdi+rdx+2112]
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
         vpxord  zmm6, zmm6, zmm11
@@ -4279,6 +4262,7 @@ flock_blake3_contiguous_1024:
         vprord  zmm12, zmm12, 16
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
+        prefetcht0 [rdi+rdx+10304]
         vprord  zmm15, zmm15, 16
         vpaddd  zmm8, zmm8, zmm12
         vpaddd  zmm9, zmm9, zmm13
@@ -4303,6 +4287,7 @@ flock_blake3_contiguous_1024:
         vpxord  zmm12, zmm12, zmm0
         vpxord  zmm13, zmm13, zmm1
         vpxord  zmm14, zmm14, zmm2
+        prefetcht0 [rdi+rdx+3136]
         vpxord  zmm15, zmm15, zmm3
         vprord  zmm12, zmm12, 8
         vprord  zmm13, zmm13, 8
@@ -4327,6 +4312,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm0, zmm0, zmm5
         vpaddd  zmm1, zmm1, zmm6
         vpaddd  zmm2, zmm2, zmm7
+        prefetcht0 [rdi+rdx+11328]
         vpaddd  zmm3, zmm3, zmm4
         vpxord  zmm15, zmm15, zmm0
         vpxord  zmm12, zmm12, zmm1
@@ -4351,6 +4337,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm0, zmm0, zmm27
         vpaddd  zmm1, zmm1, zmm21
         vpaddd  zmm2, zmm2, zmm30
+        prefetcht0 [rdi+rdx+4160]
         vpaddd  zmm3, zmm3, zmm24
         vpaddd  zmm0, zmm0, zmm5
         vpaddd  zmm1, zmm1, zmm6
@@ -4375,6 +4362,7 @@ flock_blake3_contiguous_1024:
         vprord  zmm5, zmm5, 7
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
+        prefetcht0 [rdi+rdx+12352]
         vprord  zmm4, zmm4, 7
         vpaddd  zmm0, zmm0, zmm19
         vpaddd  zmm1, zmm1, zmm26
@@ -4399,6 +4387,7 @@ flock_blake3_contiguous_1024:
         vpxord  zmm4, zmm4, zmm8
         vpxord  zmm5, zmm5, zmm9
         vpxord  zmm6, zmm6, zmm10
+        prefetcht0 [rdi+rdx+5184]
         vpxord  zmm7, zmm7, zmm11
         vprord  zmm4, zmm4, 12
         vprord  zmm5, zmm5, 12
@@ -4423,6 +4412,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm8, zmm8, zmm12
         vpaddd  zmm9, zmm9, zmm13
         vpaddd  zmm10, zmm10, zmm14
+        prefetcht0 [rdi+rdx+13376]
         vpaddd  zmm11, zmm11, zmm15
         vpxord  zmm4, zmm4, zmm8
         vpxord  zmm5, zmm5, zmm9
@@ -4447,6 +4437,7 @@ flock_blake3_contiguous_1024:
         vprord  zmm15, zmm15, 16
         vprord  zmm12, zmm12, 16
         vprord  zmm13, zmm13, 16
+        prefetcht0 [rdi+rdx+6208]
         vprord  zmm14, zmm14, 16
         vpaddd  zmm10, zmm10, zmm15
         vpaddd  zmm11, zmm11, zmm12
@@ -4471,6 +4462,7 @@ flock_blake3_contiguous_1024:
         vpxord  zmm15, zmm15, zmm0
         vpxord  zmm12, zmm12, zmm1
         vpxord  zmm13, zmm13, zmm2
+        prefetcht0 [rdi+rdx+14400]
         vpxord  zmm14, zmm14, zmm3
         vprord  zmm15, zmm15, 8
         vprord  zmm12, zmm12, 8
@@ -4495,6 +4487,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm0, zmm0, zmm4
         vpaddd  zmm1, zmm1, zmm5
         vpaddd  zmm2, zmm2, zmm6
+        prefetcht0 [rdi+rdx+7232]
         vpaddd  zmm3, zmm3, zmm7
         vpxord  zmm12, zmm12, zmm0
         vpxord  zmm13, zmm13, zmm1
@@ -4519,6 +4512,7 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm0, zmm0, zmm23
         vpaddd  zmm1, zmm1, zmm25
         vpaddd  zmm2, zmm2, zmm19
+        prefetcht0 [rdi+rdx+15424]
         vpaddd  zmm3, zmm3, zmm31
         vpaddd  zmm0, zmm0, zmm4
         vpaddd  zmm1, zmm1, zmm5
@@ -4824,19 +4818,31 @@ flock_blake3_contiguous_1024:
         vprord  zmm6, zmm6, 7
         vprord  zmm7, zmm7, 7
         vprord  zmm4, zmm4, 7
+        cmp     rdx, 1024
+        je      .Lflock_last_r7_1024
         vpaddd  zmm0, zmm0, zmm27
         vpaddd  zmm1, zmm1, zmm21
         vpaddd  zmm2, zmm2, zmm17
         vpaddd  zmm3, zmm3, zmm24
+        vmovdqu32 ymm27, ymmword ptr [rdi+rdx+0]
         vpaddd  zmm0, zmm0, zmm4
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+rdx+4096], 0x01
         vpaddd  zmm1, zmm1, zmm5
+        vmovdqu32 ymm21, ymmword ptr [rdi+rdx+1024]
         vpaddd  zmm2, zmm2, zmm6
+        vinserti64x4 zmm21, zmm21, ymmword ptr [rdi+rdx+5120], 0x01
         vpaddd  zmm3, zmm3, zmm7
+        vpunpcklqdq zmm17, zmm27, zmm21
         vpxord  zmm12, zmm12, zmm0
+        vpunpckhqdq zmm24, zmm27, zmm21
         vpxord  zmm13, zmm13, zmm1
+        vmovdqu32 ymm27, ymmword ptr [rdi+rdx+2048]
         vpxord  zmm14, zmm14, zmm2
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+rdx+6144], 0x01
         vpxord  zmm15, zmm15, zmm3
+        vmovdqu32 ymm21, ymmword ptr [rdi+rdx+3072]
         vprord  zmm12, zmm12, 16
+        vinserti64x4 zmm21, zmm21, ymmword ptr [rdi+rdx+7168], 0x01
         vprord  zmm13, zmm13, 16
         vprord  zmm14, zmm14, 16
         vprord  zmm15, zmm15, 16
@@ -4856,17 +4862,29 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm1, zmm1, zmm16
         vpaddd  zmm2, zmm2, zmm25
         vpaddd  zmm3, zmm3, zmm22
+        vpunpcklqdq zmm31, zmm27, zmm21
         vpaddd  zmm0, zmm0, zmm4
+        vpunpckhqdq zmm16, zmm27, zmm21
         vpaddd  zmm1, zmm1, zmm5
+        vmovdqu32 ymm27, ymmword ptr [rdi+rdx+8192]
         vpaddd  zmm2, zmm2, zmm6
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+rdx+12288], 0x01
         vpaddd  zmm3, zmm3, zmm7
+        vmovdqu32 ymm21, ymmword ptr [rdi+rdx+9216]
         vpxord  zmm12, zmm12, zmm0
+        vinserti64x4 zmm21, zmm21, ymmword ptr [rdi+rdx+13312], 0x01
         vpxord  zmm13, zmm13, zmm1
+        vpunpcklqdq zmm25, zmm27, zmm21
         vpxord  zmm14, zmm14, zmm2
+        vpunpckhqdq zmm22, zmm27, zmm21
         vpxord  zmm15, zmm15, zmm3
+        vmovdqu32 ymm27, ymmword ptr [rdi+rdx+10240]
         vprord  zmm12, zmm12, 8
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+rdx+14336], 0x01
         vprord  zmm13, zmm13, 8
+        vmovdqu32 ymm21, ymmword ptr [rdi+rdx+11264]
         vprord  zmm14, zmm14, 8
+        vinserti64x4 zmm21, zmm21, ymmword ptr [rdi+rdx+15360], 0x01
         vprord  zmm15, zmm15, 8
         vpaddd  zmm8, zmm8, zmm12
         vpaddd  zmm9, zmm9, zmm13
@@ -4884,21 +4902,37 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm1, zmm1, zmm18
         vpaddd  zmm2, zmm2, zmm19
         vpaddd  zmm3, zmm3, zmm23
+        vpunpcklqdq zmm30, zmm27, zmm21
         vpaddd  zmm0, zmm0, zmm5
+        vpunpckhqdq zmm18, zmm27, zmm21
         vpaddd  zmm1, zmm1, zmm6
+        vshufps zmm27, zmm24, zmm16, 136
         vpaddd  zmm2, zmm2, zmm7
+        vshufps zmm21, zmm22, zmm18, 136
         vpaddd  zmm3, zmm3, zmm4
+        vshufps zmm24, zmm24, zmm16, 221
         vpxord  zmm15, zmm15, zmm0
+        vshufps zmm16, zmm22, zmm18, 221
         vpxord  zmm12, zmm12, zmm1
+        vshufi32x4 zmm18, zmm27, zmm21, 0x88
         vpxord  zmm13, zmm13, zmm2
+        vshufi32x4 zmm22, zmm27, zmm21, 0xdd
         vpxord  zmm14, zmm14, zmm3
+        vshufi32x4 zmm19, zmm24, zmm16, 0x88
         vprord  zmm15, zmm15, 16
+        vshufi32x4 zmm23, zmm24, zmm16, 0xdd
         vprord  zmm12, zmm12, 16
+        vshufps zmm27, zmm17, zmm31, 136
         vprord  zmm13, zmm13, 16
+        vshufps zmm21, zmm25, zmm30, 136
         vprord  zmm14, zmm14, 16
+        vshufps zmm24, zmm17, zmm31, 221
         vpaddd  zmm10, zmm10, zmm15
+        vshufps zmm25, zmm25, zmm30, 221
         vpaddd  zmm11, zmm11, zmm12
+        vshufi32x4 zmm16, zmm27, zmm21, 0x88
         vpaddd  zmm8, zmm8, zmm13
+        vshufi32x4 zmm17, zmm24, zmm25, 0x88
         vpaddd  zmm9, zmm9, zmm14
         vpxord  zmm5, zmm5, zmm10
         vpxord  zmm6, zmm6, zmm11
@@ -4912,23 +4946,41 @@ flock_blake3_contiguous_1024:
         vpaddd  zmm1, zmm1, zmm28
         vpaddd  zmm2, zmm2, zmm20
         vpaddd  zmm3, zmm3, zmm29
+        vshufi32x4 zmm20, zmm27, zmm21, 0xdd
         vpaddd  zmm0, zmm0, zmm5
+        vshufi32x4 zmm21, zmm24, zmm25, 0xdd
         vpaddd  zmm1, zmm1, zmm6
+        vmovdqu32 ymm24, ymmword ptr [rdi+rdx+32]
         vpaddd  zmm2, zmm2, zmm7
+        vinserti64x4 zmm24, zmm24, ymmword ptr [rdi+rdx+4128], 0x01
         vpaddd  zmm3, zmm3, zmm4
+        vmovdqu32 ymm25, ymmword ptr [rdi+rdx+1056]
         vpxord  zmm15, zmm15, zmm0
+        vinserti64x4 zmm25, zmm25, ymmword ptr [rdi+rdx+5152], 0x01
         vpxord  zmm12, zmm12, zmm1
+        vmovdqu32 ymm26, ymmword ptr [rdi+rdx+2080]
         vpxord  zmm13, zmm13, zmm2
+        vinserti64x4 zmm26, zmm26, ymmword ptr [rdi+rdx+6176], 0x01
         vpxord  zmm14, zmm14, zmm3
+        vmovdqu32 ymm27, ymmword ptr [rdi+rdx+3104]
         vprord  zmm15, zmm15, 8
+        vinserti64x4 zmm27, zmm27, ymmword ptr [rdi+rdx+7200], 0x01
         vprord  zmm12, zmm12, 8
+        vmovdqu32 ymm28, ymmword ptr [rdi+rdx+8224]
         vprord  zmm13, zmm13, 8
+        vinserti64x4 zmm28, zmm28, ymmword ptr [rdi+rdx+12320], 0x01
         vprord  zmm14, zmm14, 8
+        vmovdqu32 ymm29, ymmword ptr [rdi+rdx+9248]
         vpaddd  zmm10, zmm10, zmm15
+        vinserti64x4 zmm29, zmm29, ymmword ptr [rdi+rdx+13344], 0x01
         vpaddd  zmm11, zmm11, zmm12
+        vmovdqu32 ymm30, ymmword ptr [rdi+rdx+10272]
         vpaddd  zmm8, zmm8, zmm13
+        vinserti64x4 zmm30, zmm30, ymmword ptr [rdi+rdx+14368], 0x01
         vpaddd  zmm9, zmm9, zmm14
+        vmovdqu32 ymm31, ymmword ptr [rdi+rdx+11296]
         vpxord  zmm5, zmm5, zmm10
+        vinserti64x4 zmm31, zmm31, ymmword ptr [rdi+rdx+15392], 0x01
         vpxord  zmm6, zmm6, zmm11
         vpxord  zmm7, zmm7, zmm8
         vpxord  zmm4, zmm4, zmm9
@@ -4945,7 +4997,151 @@ flock_blake3_contiguous_1024:
         vpxord  zmm6, zmm6, zmm14
         vpxord  zmm7, zmm7, zmm15
         movzx   eax, byte ptr [rbp+0x38]
-        jne     9b
+        movzx   ebx, byte ptr [rbp+0x48]
+        or      ebx, eax
+        add     rdx, 64
+        cmp     rdx, 1024
+        cmove   eax, ebx
+        mov     dword ptr [rsp+0x88], eax
+        jmp     9b
+.p2align 5
+.Lflock_last_r7_1024:
+        vpaddd  zmm0, zmm0, zmm27
+        vpaddd  zmm1, zmm1, zmm21
+        vpaddd  zmm2, zmm2, zmm17
+        vpaddd  zmm3, zmm3, zmm24
+        prefetcht0 [rdi+16384]
+        vpaddd  zmm0, zmm0, zmm4
+        vpaddd  zmm1, zmm1, zmm5
+        vpaddd  zmm2, zmm2, zmm6
+        vpaddd  zmm3, zmm3, zmm7
+        vpxord  zmm12, zmm12, zmm0
+        vpxord  zmm13, zmm13, zmm1
+        vpxord  zmm14, zmm14, zmm2
+        prefetcht0 [rdi+24576]
+        vpxord  zmm15, zmm15, zmm3
+        vprord  zmm12, zmm12, 16
+        vprord  zmm13, zmm13, 16
+        vprord  zmm14, zmm14, 16
+        vprord  zmm15, zmm15, 16
+        vpaddd  zmm8, zmm8, zmm12
+        vpaddd  zmm9, zmm9, zmm13
+        prefetcht0 [rdi+17408]
+        vpaddd  zmm10, zmm10, zmm14
+        vpaddd  zmm11, zmm11, zmm15
+        vpxord  zmm4, zmm4, zmm8
+        vpxord  zmm5, zmm5, zmm9
+        vpxord  zmm6, zmm6, zmm10
+        vpxord  zmm7, zmm7, zmm11
+        vprord  zmm4, zmm4, 12
+        prefetcht0 [rdi+25600]
+        vprord  zmm5, zmm5, 12
+        vprord  zmm6, zmm6, 12
+        vprord  zmm7, zmm7, 12
+        vpaddd  zmm0, zmm0, zmm31
+        vpaddd  zmm1, zmm1, zmm16
+        vpaddd  zmm2, zmm2, zmm25
+        vpaddd  zmm3, zmm3, zmm22
+        prefetcht0 [rdi+18432]
+        vpaddd  zmm0, zmm0, zmm4
+        vpaddd  zmm1, zmm1, zmm5
+        vpaddd  zmm2, zmm2, zmm6
+        vpaddd  zmm3, zmm3, zmm7
+        vpxord  zmm12, zmm12, zmm0
+        vpxord  zmm13, zmm13, zmm1
+        vpxord  zmm14, zmm14, zmm2
+        prefetcht0 [rdi+26624]
+        vpxord  zmm15, zmm15, zmm3
+        vprord  zmm12, zmm12, 8
+        vprord  zmm13, zmm13, 8
+        vprord  zmm14, zmm14, 8
+        vprord  zmm15, zmm15, 8
+        vpaddd  zmm8, zmm8, zmm12
+        vpaddd  zmm9, zmm9, zmm13
+        prefetcht0 [rdi+19456]
+        vpaddd  zmm10, zmm10, zmm14
+        vpaddd  zmm11, zmm11, zmm15
+        vpxord  zmm4, zmm4, zmm8
+        vpxord  zmm5, zmm5, zmm9
+        vpxord  zmm6, zmm6, zmm10
+        vpxord  zmm7, zmm7, zmm11
+        vprord  zmm4, zmm4, 7
+        prefetcht0 [rdi+27648]
+        vprord  zmm5, zmm5, 7
+        vprord  zmm6, zmm6, 7
+        vprord  zmm7, zmm7, 7
+        vpaddd  zmm0, zmm0, zmm30
+        vpaddd  zmm1, zmm1, zmm18
+        vpaddd  zmm2, zmm2, zmm19
+        vpaddd  zmm3, zmm3, zmm23
+        prefetcht0 [rdi+20480]
+        vpaddd  zmm0, zmm0, zmm5
+        vpaddd  zmm1, zmm1, zmm6
+        vpaddd  zmm2, zmm2, zmm7
+        vpaddd  zmm3, zmm3, zmm4
+        vpxord  zmm15, zmm15, zmm0
+        vpxord  zmm12, zmm12, zmm1
+        vpxord  zmm13, zmm13, zmm2
+        prefetcht0 [rdi+28672]
+        vpxord  zmm14, zmm14, zmm3
+        vprord  zmm15, zmm15, 16
+        vprord  zmm12, zmm12, 16
+        vprord  zmm13, zmm13, 16
+        vprord  zmm14, zmm14, 16
+        vpaddd  zmm10, zmm10, zmm15
+        vpaddd  zmm11, zmm11, zmm12
+        prefetcht0 [rdi+21504]
+        vpaddd  zmm8, zmm8, zmm13
+        vpaddd  zmm9, zmm9, zmm14
+        vpxord  zmm5, zmm5, zmm10
+        vpxord  zmm6, zmm6, zmm11
+        vpxord  zmm7, zmm7, zmm8
+        vpxord  zmm4, zmm4, zmm9
+        vprord  zmm5, zmm5, 12
+        prefetcht0 [rdi+29696]
+        vprord  zmm6, zmm6, 12
+        vprord  zmm7, zmm7, 12
+        vprord  zmm4, zmm4, 12
+        vpaddd  zmm0, zmm0, zmm26
+        vpaddd  zmm1, zmm1, zmm28
+        vpaddd  zmm2, zmm2, zmm20
+        vpaddd  zmm3, zmm3, zmm29
+        prefetcht0 [rdi+22528]
+        vpaddd  zmm0, zmm0, zmm5
+        vpaddd  zmm1, zmm1, zmm6
+        vpaddd  zmm2, zmm2, zmm7
+        vpaddd  zmm3, zmm3, zmm4
+        vpxord  zmm15, zmm15, zmm0
+        vpxord  zmm12, zmm12, zmm1
+        vpxord  zmm13, zmm13, zmm2
+        prefetcht0 [rdi+30720]
+        vpxord  zmm14, zmm14, zmm3
+        vprord  zmm15, zmm15, 8
+        vprord  zmm12, zmm12, 8
+        vprord  zmm13, zmm13, 8
+        vprord  zmm14, zmm14, 8
+        vpaddd  zmm10, zmm10, zmm15
+        vpaddd  zmm11, zmm11, zmm12
+        prefetcht0 [rdi+23552]
+        vpaddd  zmm8, zmm8, zmm13
+        vpaddd  zmm9, zmm9, zmm14
+        vpxord  zmm5, zmm5, zmm10
+        vpxord  zmm6, zmm6, zmm11
+        vpxord  zmm7, zmm7, zmm8
+        vpxord  zmm4, zmm4, zmm9
+        vprord  zmm5, zmm5, 7
+        prefetcht0 [rdi+31744]
+        vprord  zmm6, zmm6, 7
+        vprord  zmm7, zmm7, 7
+        vprord  zmm4, zmm4, 7
+        vpxord  zmm0, zmm0, zmm8
+        vpxord  zmm1, zmm1, zmm9
+        vpxord  zmm2, zmm2, zmm10
+        vpxord  zmm3, zmm3, zmm11
+        vpxord  zmm4, zmm4, zmm12
+        vpxord  zmm5, zmm5, zmm13
+        vpxord  zmm6, zmm6, zmm14
+        vpxord  zmm7, zmm7, zmm15
         mov     rbx, qword ptr [rbp+0x50]
         test    r10d, r10d
         jnz     .Lflock_leaf_store_1024
