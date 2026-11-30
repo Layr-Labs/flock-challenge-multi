@@ -1460,6 +1460,9 @@ fn speculative_main(
             mark_dead();
             return;
         };
+        // Keep the single HotPool created after round-1 alive continuously
+        // through zerocheck, lincheck, open, AND publish_direct_proof (`write_win`).
+        let _hot_scope = flock_core::hot_pool::HotPoolScope::enter();
 
         // The adoption fallback must receive the seed immediately. Direct
         // publication deliberately keeps main blocked so its redundant serial
@@ -1524,6 +1527,7 @@ fn speculative_main(
                     publish_direct_proof(path, out)
                 }))
                 .is_ok_and(|result| result.is_ok());
+                drop(_hot_scope);
                 if published {
                     // Publish precedes EOF. The harness can capture the complete
                     // file whether it observes the rename or main's exit first.

@@ -4928,6 +4928,9 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
                 f();
                 crate::rstrace::evd("ab:idle", ctx.index() as u32);
             }
+            // Immediately help the concurrent round-1 C-arm `RootTileCache::fold`
+            // steal remaining tiles instead of idling until C finishes.
+            crate::lincheck::root_tile_cache::r1_c_steal_help();
             arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if spin && Some(ctx.index()) == caller {
                 // Stay on CPU until every AB thread has parked its sum, so

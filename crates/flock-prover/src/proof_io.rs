@@ -751,7 +751,7 @@ impl RawEncoding {
         let prefix = &self.prefix;
         let initial_row_stride =
             uniform_row_stride(&bundle.proof.pcs_open.ligerito.initial_proof.opened_rows);
-        (0..n).into_par_iter().with_min_len(1).for_each(|k| {
+        let write_one = |k: usize| {
             let mut sink = WindowSink {
                 base: base as *mut u8,
                 pos: 0,
@@ -763,7 +763,12 @@ impl RawEncoding {
             encode_pcs_open_flat(&mut sink, &bundle.proof.pcs_open);
             debug_assert_eq!(sink.pos, total);
             flock_core::rstrace::evd("enc:win", k as u32);
-        });
+        };
+        if flock_core::flat_par::team_enabled() && flock_core::flat_par::team_ready() {
+            flock_core::flat_par::team_map_reduce(n, write_one, || (), |_, _| ());
+        } else {
+            (0..n).into_par_iter().with_min_len(1).for_each(write_one);
+        }
         // The publish is the worker's last act: leave the ~460 kB prefix
         // buffer to process exit instead of freeing it inside the timed tail.
         std::mem::forget(self.prefix);

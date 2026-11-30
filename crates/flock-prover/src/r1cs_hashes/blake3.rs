@@ -2752,6 +2752,66 @@ enum OctaOrder<'a> {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq")))]
+impl OctaOrder<'_> {
+    #[inline]
+    fn map_kpair(&self, raw: usize) -> usize {
+        if !matches!(self, Self::Parity(_))
+            && raw < OCTAS_PER_GROUP
+            && OCTAS_PER_GROUP == 32
+            && flock_core::ntt::additive_ntt_f128::st2_half_enabled()
+        {
+            flock_core::ntt::additive_ntt_f128::st2_half_kpair(raw)
+        } else {
+            raw
+        }
+    }
+
+    #[inline]
+    fn next_pair(&mut self) -> Option<(usize, Option<usize>)> {
+        match self {
+            Self::Parity(next) => {
+                let k0 = *next;
+                if k0 >= OCTAS_PER_GROUP {
+                    return None;
+                }
+                let k1 = k0 + 2;
+                *next = k0 + 4;
+                Some((k0, (k1 < OCTAS_PER_GROUP).then_some(k1)))
+            }
+            Self::Shared(claim) => {
+                let n = claim.0.fetch_add(2, std::sync::atomic::Ordering::AcqRel);
+                if n >= OCTAS_PER_GROUP {
+                    return None;
+                }
+                let k0 = self.map_kpair(n);
+                let k1 = (n + 1 < OCTAS_PER_GROUP).then(|| self.map_kpair(n + 1));
+                Some((k0, k1))
+            }
+            Self::Epoch(claim, epoch) => {
+                use std::sync::atomic::Ordering::{AcqRel, Acquire};
+                let n = loop {
+                    let v = claim.0.load(Acquire);
+                    let cur = if v >> 32 == *epoch { v & 0xffff_ffff } else { 0 };
+                    if cur >= OCTAS_PER_GROUP {
+                        break cur;
+                    }
+                    let next = (cur + 2).min(OCTAS_PER_GROUP);
+                    if claim.0.compare_exchange_weak(v, (*epoch << 32) | next, AcqRel, Acquire).is_ok() {
+                        break cur;
+                    }
+                };
+                if n >= OCTAS_PER_GROUP {
+                    return None;
+                }
+                let k0 = self.map_kpair(n);
+                let k1 = (n + 1 < OCTAS_PER_GROUP).then(|| self.map_kpair(n + 1));
+                Some((k0, k1))
+            }
+        }
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq")))]
 impl Iterator for OctaOrder<'_> {
     type Item = usize;
 
@@ -3169,11 +3229,166 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                 // Only the sibling-paired encoder passes a target, and it
                 // runs both role calls of a group concurrently and joins
                 // them; the materialize-first fallback keeps the parity split.
-                let octas = match (epoch_claims, octa_claims.as_ref(), target) {
+                let mut octas = match (epoch_claims, octa_claims.as_ref(), target) {
                     (Some((claims, epoch)), _, Some(_)) => OctaOrder::Epoch(&claims[group], epoch),
                     (None, Some(claims), Some(_)) => OctaOrder::Shared(&claims[group]),
                     _ => OctaOrder::Parity(role),
                 };
+                let mut ran_pair16 = false;
+                #[cfg(all(
+                    target_os = "linux",
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vl",
+                    target_feature = "avx512vbmi",
+                    target_feature = "avx512vbmi2",
+                    target_feature = "avx512dq",
+                    target_feature = "gfni",
+                    target_feature = "vpclmulqdq"
+                ))]
+                if compact_tile {
+                    ran_pair16 = true;
+                    #[repr(align(64))]
+                    struct CompactOctaInput([F128; 8 * 64]);
+                    let mut input1 = core::mem::MaybeUninit::<CompactOctaInput>::uninit();
+                    let input1_base = input1.as_mut_ptr().cast::<F128>();
+                    let mut saved_prefix1 = core::mem::MaybeUninit::<[F128; 32]>::uninit();
+                    let prefix1_base = saved_prefix1.as_mut_ptr().cast::<F128>();
+                    unsafe { input1_base.write_bytes(0, 8 * window_tile_cols); }
+                    let mut ab_pend1 = core::mem::MaybeUninit::new(blake3_witgen8::AbPend::new());
+                    let win_ref = windows.as_ref();
+                    while let Some((kpair0, opt_kpair1)) = octas.next_pair() {
+                        if let Some(kpair1) = opt_kpair1 {
+                            let base0 = (2 * kpair0) * 1024 + group;
+                            let base1 = (2 * kpair1) * 1024 + group;
+                            let field_offset0 = base0 * F128_PER_BLOCK;
+                            let field_offset1 = base1 * F128_PER_BLOCK;
+                            unsafe {
+                                if tc2_on {
+                                    (*ab_pend.as_mut_ptr()).tc2_base = (ab_addr as *mut u8).add(
+                                        flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(base0)));
+                                    (*ab_pend1.as_mut_ptr()).tc2_base = (ab_addr as *mut u8).add(
+                                        flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(base1)));
+                                }
+                                let seed_ctx0 = win_ref.map(|window| blake3_witgen8::SeedWindowContext { window, input: input_base, prefix: prefix_base, kpair: kpair0, merge_prefix });
+                                let seed_ctx1 = win_ref.map(|window| blake3_witgen8::SeedWindowContext { window, input: input1_base, prefix: prefix1_base, kpair: kpair1, merge_prefix });
+                                let stage_ptr = stage.as_mut_ptr().cast::<u32>();
+                                macro_rules! make_proj {
+                                    ($base:expr, $in_p:expr, $pend_p:expr, $seed_win:expr) => {
+                                        blake3_witgen8::StreamProj {
+                                            compact_z_tile_words: window_tile_cols * 4,
+                                            seed_window: $seed_win,
+                                            cross_quarter: true,
+                                            compact_z: if target.is_some() { $in_p.cast::<u32>() } else { core::ptr::null_mut() },
+                                            elide_z: elide_z && target.is_some(),
+                                            stage: stage_ptr,
+                                            out: (ab_addr as *mut u8).add(if ab1_hole {
+                                                flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset($base)
+                                            } else {
+                                                $base * ab_block_bytes
+                                            }),
+                                            out_stride: ab_block_bytes,
+                                            out_bias: 2 * 64,
+                                            ab_pend: if ab_pend_on { $pend_p } else { core::ptr::null_mut() },
+                                            inv_table,
+                                            plan: win_plan,
+                                            one_rows_elided: true,
+                                            w30_elided: true,
+                                        }
+                                    };
+                                }
+                                let proj0 = make_proj!(base0, input_base, ab_pend.as_mut_ptr(), seed_ctx0.as_ref());
+                                let proj1 = make_proj!(base1, input1_base, ab_pend1.as_mut_ptr(), seed_ctx1.as_ref());
+                                macro_rules! emit_window_pair {
+                                    ($cols:literal) => {
+                                        blake3_witgen8::build_octa_witness_ab_stream_ranked_window_pair16::<$cols>(
+                                            init,
+                                            base0,
+                                            base1,
+                                            z_base.add(field_offset0).cast::<u32>(),
+                                            (a_addr as *mut F128).add(field_offset0).cast::<u32>(),
+                                            (b_addr as *mut F128).add(field_offset0).cast::<u32>(),
+                                            proj0,
+                                            z_base.add(field_offset1).cast::<u32>(),
+                                            (a_addr as *mut F128).add(field_offset1).cast::<u32>(),
+                                            (b_addr as *mut F128).add(field_offset1).cast::<u32>(),
+                                            proj1,
+                                            preps.get(),
+                                        )
+                                    };
+                                }
+                                match window_tile_cols {
+                                    8 => emit_window_pair!(8),
+                                    16 => emit_window_pair!(16),
+                                    32 => emit_window_pair!(32),
+                                    _ => emit_window_pair!(64),
+                                }
+                                if ab_pend_on {
+                                    blake3_witgen8::flush_ab_pend(ab_pend.as_mut_ptr());
+                                    blake3_witgen8::flush_ab_pend(ab_pend1.as_mut_ptr());
+                                }
+                                if let Some(target) = target {
+                                    target.octa_done(kpair0);
+                                    target.octa_done(kpair1);
+                                }
+                            }
+                        } else {
+                            let kpair = kpair0;
+                            let base = (2 * kpair) * 1024 + group;
+                            let field_offset = base * F128_PER_BLOCK;
+                            unsafe {
+                                if tc2_on {
+                                    (*ab_pend.as_mut_ptr()).tc2_base = (ab_addr as *mut u8).add(
+                                        flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(base)));
+                                }
+                                let seed_context = win_ref.map(|window| blake3_witgen8::SeedWindowContext { window, input: input_base, prefix: prefix_base, kpair, merge_prefix });
+                                let proj = blake3_witgen8::StreamProj {
+                                    compact_z_tile_words: window_tile_cols * 4,
+                                    seed_window: seed_context.as_ref(),
+                                    cross_quarter: true,
+                                    compact_z: if target.is_some() { input_base.cast::<u32>() } else { core::ptr::null_mut() },
+                                    elide_z: elide_z && target.is_some(),
+                                    stage: stage.as_mut_ptr().cast::<u32>(),
+                                    out: (ab_addr as *mut u8).add(if ab1_hole {
+                                        flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(base)
+                                    } else {
+                                        base * ab_block_bytes
+                                    }),
+                                    out_stride: ab_block_bytes,
+                                    out_bias: 2 * 64,
+                                    ab_pend: if ab_pend_on { ab_pend.as_mut_ptr() } else { core::ptr::null_mut() },
+                                    inv_table,
+                                    plan: win_plan,
+                                    one_rows_elided: true,
+                                    w30_elided: true,
+                                };
+                                macro_rules! emit_window {
+                                    ($cols:literal) => {
+                                        blake3_witgen8::build_octa_witness_ab_stream_ranked_window::<$cols>(
+                                            init,
+                                            base,
+                                            z_base.add(field_offset).cast::<u32>(),
+                                            (a_addr as *mut F128).add(field_offset).cast::<u32>(),
+                                            (b_addr as *mut F128).add(field_offset).cast::<u32>(),
+                                            proj,
+                                            preps.get(),
+                                        )
+                                    };
+                                }
+                                match window_tile_cols {
+                                    8 => emit_window!(8),
+                                    16 => emit_window!(16),
+                                    32 => emit_window!(32),
+                                    _ => emit_window!(64),
+                                }
+                                if ab_pend_on { blake3_witgen8::flush_ab_pend(ab_pend.as_mut_ptr()); }
+                                if let Some(target) = target { target.octa_done(kpair); }
+                            }
+                        }
+                    }
+                }
+                if !ran_pair16 {
                 for kpair in octas {
                     let base = (2 * kpair) * 1024 + group;
                     let field_offset = base * F128_PER_BLOCK;
@@ -3239,6 +3454,7 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                             target.octa_done(kpair);
                         }
                     }
+                }
                 }
                 // Only presence is consumed after the encoder joins every
                 // callback. One relaxed store per producer replaces sixteen

@@ -827,7 +827,9 @@ fn prove_fast_ligerito_from_witness_inner<Ch: Challenger>(
         );
         flock_core::rstrace::ev("pv:opened", 0);
         flock_core::gaptime::abs("open done");
-        crate::seed_pipe::tail_spin_start();
+        if !flock_core::flat_par::team_ready() {
+            crate::seed_pipe::tail_spin_start();
+        }
         flock_core::rstrace::ev("pv:spin", 0);
         (opened, side_task)
     });

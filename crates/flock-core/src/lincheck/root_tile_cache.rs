@@ -58,6 +58,30 @@ pub struct WitnessTileView {
 #[repr(align(64))]
 struct GeneratedTiles([core::mem::MaybeUninit<u8>; 4 * SHIFT_FREE_BLOCKS * 512]);
 
+static R1_C_STEAL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static R1_C_STEAL_FN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static R1_C_STEAL_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Called by finished round-1 AB workers to immediately steal remaining tiles
+/// from the concurrent round-1 C-arm `RootTileCache::fold_impl` instead of
+/// idling until C finishes.
+#[inline]
+pub(crate) fn r1_c_steal_help() {
+    use std::sync::atomic::Ordering::{Acquire, SeqCst};
+    let seq = R1_C_STEAL_SEQ.load(Acquire);
+    if seq & 1 == 0 {
+        return;
+    }
+    R1_C_STEAL_ACTIVE.fetch_add(1, SeqCst);
+    if R1_C_STEAL_SEQ.load(SeqCst) == seq {
+        // SAFETY: `RootTileCache::fold_impl` keeps the closure alive until
+        // `R1_C_STEAL_SEQ` advances to even and `R1_C_STEAL_ACTIVE` drains to 0.
+        let body = unsafe { &**(R1_C_STEAL_FN.load(Acquire) as *const &(dyn Fn() + Sync)) };
+        body();
+    }
+    R1_C_STEAL_ACTIVE.fetch_sub(1, SeqCst);
+}
+
 std::thread_local! {
     static TLS_GEN_TILES: core::cell::RefCell<Option<Box<GeneratedTiles>>> =
         const { core::cell::RefCell::new(None) };
@@ -467,7 +491,14 @@ impl RootTileCache {
         };
         let stride = fold_blocks * 1024;
         #[cfg(not(test))]
-        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride);
+        let dynamic = dynamic_tiles_enabled();
+        #[cfg(test)]
+        let dynamic = false;
+        let enable_r1_steal = cfg!(not(test)) && workers < 16 && dynamic && BATCH_WORD_TILES;
+        let extra_slots = if enable_r1_steal { 8usize } else { 0usize };
+        let total_workers = workers + extra_slots;
+        #[cfg(not(test))]
+        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(total_workers * stride);
         // The ranked prover's global recycler aligns allocations >=32 KiB to
         // 64 bytes. Core-only test binaries use System instead, so emulate that
         // alignment for the complete-reader premise rather than timing extra
@@ -475,14 +506,13 @@ impl RootTileCache {
         // separately exercises unaligned raw buffers.
         #[cfg(test)]
         let mut plane_storage =
-            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride + 63);
+            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(total_workers * stride + 63);
         #[cfg(test)]
         let plane_offset = plane_storage.as_ptr().align_offset(64);
         #[cfg(test)]
-        let mut planes = &mut plane_storage[plane_offset..plane_offset + workers * stride];
-        let mut active = vec![0u8; workers];
+        let mut planes = &mut plane_storage[plane_offset..plane_offset + total_workers * stride];
+        let mut active = vec![0u8; total_workers];
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let dynamic = dynamic_tiles_enabled();
         crate::rstrace::ev("rf:par0", workers as u32);
         let run_worker = |worker: usize, dst: &mut [core::mem::MaybeUninit<u8>], active: &mut u8| {
                 crate::rstrace::evd("rf:w0", worker as u32);
@@ -658,11 +688,60 @@ impl RootTileCache {
                 *active = u8::from(!first);
                 crate::rstrace::evd("rf:w1", worker as u32);
         };
-        planes
-            .par_chunks_mut(stride)
-            .zip(active.par_iter_mut())
-            .enumerate()
-            .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+        if enable_r1_steal {
+            use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+            struct StealGuard(u64);
+            impl Drop for StealGuard {
+                fn drop(&mut self) {
+                    R1_C_STEAL_SEQ.store(self.0 + 2, Ordering::SeqCst);
+                    while R1_C_STEAL_ACTIVE.load(Ordering::SeqCst) != 0 {
+                        core::hint::spin_loop();
+                    }
+                }
+            }
+            let (c_planes, extra_planes) = planes.split_at_mut(workers * stride);
+            let extra_addr = extra_planes.as_mut_ptr() as usize;
+            let extra_active: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+            let next_extra = AtomicUsize::new(0);
+            let steal_body = || {
+                let e = next_extra.fetch_add(1, Ordering::Relaxed);
+                if e >= extra_slots {
+                    return;
+                }
+                // SAFETY: `e` is uniquely claimed in `0..extra_slots` and
+                // `extra_planes` outlives `StealGuard`.
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        (extra_addr as *mut core::mem::MaybeUninit<u8>).add(e * stride),
+                        stride,
+                    )
+                };
+                let mut act = 0u8;
+                run_worker(workers + e, dst, &mut act);
+                extra_active[e].store(act, Ordering::Release);
+            };
+            let fat: &(dyn Fn() + Sync) = &steal_body;
+            let seq = R1_C_STEAL_SEQ.load(Ordering::Relaxed);
+            debug_assert!(seq & 1 == 0, "nested r1_c_steal");
+            R1_C_STEAL_FN.store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
+            R1_C_STEAL_SEQ.store(seq + 1, Ordering::SeqCst);
+            let _steal_guard = StealGuard(seq);
+            c_planes
+                .par_chunks_mut(stride)
+                .zip(active[..workers].par_iter_mut())
+                .enumerate()
+                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+            drop(_steal_guard);
+            for (e, slot) in extra_active[..extra_slots].iter().enumerate() {
+                active[workers + e] = slot.load(Ordering::Acquire);
+            }
+        } else {
+            planes
+                .par_chunks_mut(stride)
+                .zip(active.par_iter_mut())
+                .enumerate()
+                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+        }
         crate::rstrace::ev("rf:red0", 0);
         let active_workers: Vec<usize> = active
             .into_iter()

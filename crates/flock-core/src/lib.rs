@@ -1570,6 +1570,28 @@ pub mod hot_pool {
         }
     }
 
+    static LIVE_SPINNERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[inline]
+    pub(crate) fn live_spinners() -> usize {
+        LIVE_SPINNERS.load(Ordering::Acquire)
+    }
+
+    struct LiveSpinnerGuard;
+    impl LiveSpinnerGuard {
+        #[inline]
+        fn enter() -> Self {
+            LIVE_SPINNERS.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+    impl Drop for LiveSpinnerGuard {
+        #[inline]
+        fn drop(&mut self) {
+            LIVE_SPINNERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn spinner(run: Arc<AtomicBool>, owner: usize, backoff: usize) {
         if rayon::current_thread_index() == Some(owner) {
             return;
@@ -1577,6 +1599,7 @@ pub mod hot_pool {
         let Some(_callback) = CallbackGuard::enter() else {
             return;
         };
+        let _live = LiveSpinnerGuard::enter();
         let mut team_last = 0u64;
         for _ in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
@@ -1584,6 +1607,7 @@ pub mod hot_pool {
             }
             crate::flat_par::team_poll(&mut team_last);
             side::poll(backoff == 64);
+            crate::challenger::grind_hub_poll();
             if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
                 for _ in 0..backoff {
                     core::hint::spin_loop();

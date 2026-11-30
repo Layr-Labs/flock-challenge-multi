@@ -1879,39 +1879,60 @@ impl TeamShared {
                 t.starts[i].store(t.t0.elapsed().as_nanos() as u32, Relaxed);
             }
         }
+        if self.any_valid {
+            // In any-valid mode, any winning nonce is immediately final: skip
+            // per-chunk `slots` SeqCst barriers and exit on the first hit.
+            loop {
+                if self.best_n.0.load(Relaxed) != u64::MAX {
+                    break;
+                }
+                let c = self.next.0.fetch_add(1, Relaxed);
+                if self.best_n.0.load(Relaxed) != u64::MAX {
+                    break;
+                }
+                let start = c << self.clog;
+                let hit = blake3_pow_avx512::scan_prepared(
+                    &self.pre,
+                    start,
+                    1 << self.clog,
+                    self.fold,
+                    || self.best_n.0.load(Relaxed) != u64::MAX,
+                );
+                if let Some(n) = hit {
+                    let _ = self.best_n.0.compare_exchange(u64::MAX, n, AcqRel, Relaxed);
+                    self.best_c.0.store(c, Release);
+                    if let Some(t) = &self.trace {
+                        t.found_at
+                            .fetch_min(t.t0.elapsed().as_nanos() as u64, Relaxed);
+                    }
+                    break;
+                }
+            }
+            return;
+        }
         let slot = rayon::current_thread_index().map(|i| &self.slots[i % TEAM_SLOTS].0);
         loop {
-            if self.any_valid && self.best_c.0.load(Acquire) != u64::MAX { break; }
             if let Some(sl) = slot {
                 sl.store(0, SeqCst);
             }
             let c = self.next.0.fetch_add(1, SeqCst);
-            if self.any_valid {
-                if self.best_c.0.load(Acquire) != u64::MAX { break; }
-            } else if c > self.best_c.0.load(Acquire) {
+            if c > self.best_c.0.load(Acquire) {
                 break;
             }
             if let Some(sl) = slot {
                 sl.store(c, SeqCst);
             }
             let start = c << self.clog;
-            let hit = if self.any_valid {
-                blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
-                    self.best_c.0.load(Relaxed) != u64::MAX
-                })
-            } else {
-                blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
-                    self.best_c.0.load(Relaxed) < c
-                })
-            };
+            let hit = blake3_pow_avx512::scan_prepared(
+                &self.pre,
+                start,
+                1 << self.clog,
+                self.fold,
+                || self.best_c.0.load(Relaxed) < c,
+            );
             if let Some(n) = hit {
-                if self.any_valid {
-                    self.best_n.0.store(n, Relaxed);
-                    self.best_c.0.store(c, SeqCst);
-                } else {
-                    self.best_n.0.fetch_min(n, AcqRel);
-                    self.best_c.0.fetch_min(c, SeqCst);
-                }
+                self.best_n.0.fetch_min(n, AcqRel);
+                self.best_c.0.fetch_min(c, SeqCst);
                 if let Some(t) = &self.trace {
                     t.found_at.fetch_min(t.t0.elapsed().as_nanos() as u64, Relaxed);
                 }
@@ -1947,6 +1968,40 @@ static HUB: GrindHub = GrindHub {
     holding: TeamPad(std::sync::atomic::AtomicU64::new(0)),
     job: std::sync::RwLock::new(None),
 };
+
+/// Called by `hot_pool::spinner` on every lap so all live hot-pool workers join
+/// a published PoW grind in <1 µs without spawning competing `team_helper` jobs.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+#[inline]
+pub(crate) fn grind_hub_poll() {
+    use std::sync::atomic::Ordering::Acquire;
+    thread_local! {
+        static LAST_EPOCH: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+    let e = HUB.epoch.0.load(Acquire);
+    if e == 0 || LAST_EPOCH.with(|l| l.get()) == e {
+        return;
+    }
+    LAST_EPOCH.with(|l| l.set(e));
+    let job = HUB.job.read().unwrap_or_else(|p| p.into_inner()).clone();
+    if let Some(job) = job
+        && (!job.any_valid || job.best_n.0.load(Acquire) == u64::MAX)
+    {
+        job.work();
+    }
+}
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+)))]
+#[inline]
+pub(crate) fn grind_hub_poll() {}
 
 /// A detached helper: run this grind, then stay warm for `hold_us`,
 /// joining every grind published meanwhile (each join restarts the
@@ -2953,12 +3008,17 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
     });
     let helpers = team - 1;
     if k.detach {
-        // Publish to warm holders first, then top the team up with fresh
-        // rayon jobs for the rest.
-        let warm = if k.hold_us > 0 {
+        // Publish to live hot-pool spinners (and any warm holders) first.
+        let use_hot = crate::flat_par::team_enabled() && crate::flat_par::team_ready();
+        let warm = if use_hot || k.hold_us > 0 {
             *HUB.job.write().unwrap_or_else(|p| p.into_inner()) = Some(sh.clone());
             HUB.epoch.0.fetch_add(1, Ordering::AcqRel);
-            HUB.holding.0.load(Ordering::Acquire) as usize
+            let h = HUB.holding.0.load(Ordering::Acquire) as usize;
+            if use_hot {
+                (h + crate::hot_pool::live_spinners()).min(helpers)
+            } else {
+                h
+            }
         } else {
             0
         };
@@ -2969,12 +3029,8 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             rayon::spawn(move || team_helper(h, hold_us));
         }
         sh.work();
-        // The answer is final once no chunk below the best is in flight.
-        for sl in &sh.slots {
-            while sl.0.load(Ordering::SeqCst) != u64::MAX {
-                std::hint::spin_loop();
-            }
-        }
+        // In any-valid mode the winning nonce is final immediately; helpers
+        // hold their own Arc clone and exit on their next poll without blocking.
     } else {
         let shr = &*sh;
         rayon::in_place_scope(|s| {
@@ -2996,8 +3052,9 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             st.len(), q(0), q(8), q(16), fa as f64 / 1e3, GRIND_WARM.load(Ordering::Relaxed)
         );
     }
-    assert_ne!(sh.best_c.0.load(Ordering::Acquire),u64::MAX,"any-valid team exited without a match");
-    sh.best_n.0.load(Ordering::Relaxed)
+    let winner = sh.best_n.0.load(Ordering::Acquire);
+    assert_ne!(winner, u64::MAX, "any-valid team exited without a match");
+    winner
 }
 
 #[cfg(test)]

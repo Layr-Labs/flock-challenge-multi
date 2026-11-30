@@ -5025,6 +5025,355 @@ pub(crate) unsafe fn build_octa_witness_ab_stream_ranked_window<const COLS:usize
  build_octa_witness_ab_stream_prepared_elide::<true,COLS>(&prepared,z,a,b,proj,[true;3],ranked_static,Some(preps),None,false);
 }}
 
+/// 16-wide AVX-512 paired witness generator for two ranked window octas (`base0`, `base1`).
+/// Runs all 7 BLAKE3 rounds + 448 VBMI2 bit-packing pushes at full 512-bit ZMM width,
+/// splitting completed word pairs cleanly into two `Ring64` buffers for the unchanged
+/// `Drain8::drain_window_rows` + `SeedWindowContext::apply` consumers.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vl",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512dq",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn build_octa_witness_ab_stream_ranked_window_pair16<const COLS: usize>(
+    init: u64,
+    base0: usize,
+    base1: usize,
+    z0: *mut u32,
+    a0: *mut u32,
+    b0: *mut u32,
+    proj0: StreamProj<'_>,
+    z1: *mut u32,
+    a1: *mut u32,
+    b1: *mut u32,
+    proj1: StreamProj<'_>,
+    preps: &RankedClosedWindowPreps,
+) {
+    unsafe {
+        debug_assert!(matches!(COLS, 8 | 16 | 32 | 64));
+        debug_assert!(proj0.seed_window.is_some() && proj1.seed_window.is_some());
+        debug_assert_eq!(proj0.compact_z_tile_words, COLS * 4);
+        debug_assert_eq!(proj1.compact_z_tile_words, COLS * 4);
+        debug_assert!(proj0.elide_z && proj1.elide_z);
+        debug_assert!(proj0.cross_quarter && proj1.cross_quarter);
+
+        // Prepare 16 lanes (lanes 0..8 = octa0, lanes 8..16 = octa1) in 512-bit ZMMs.
+        let stride =
+            crate::seed_pipe::GOLDEN.wrapping_mul(crate::seed_pipe::DRAWS_PER_BLOCK as u64);
+        let first0 = init.wrapping_add((base0 as u64).wrapping_mul(stride));
+        let delta = (base1 as isize - base0 as isize) as i64 as u64;
+        let mut lo = _mm512_setr_epi64(
+            first0 as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(1, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(2, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(3, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(4, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(5, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(6, true) as u64)) as i64,
+            first0.wrapping_add(stride.wrapping_mul(compression_lane_offset(7, true) as u64)) as i64,
+        );
+        let mut hi = _mm512_add_epi64(
+            lo,
+            _mm512_set1_epi64(stride.wrapping_mul(delta) as i64),
+        );
+        let step = _mm512_set1_epi64(crate::seed_pipe::GOLDEN as i64);
+        let perm_idx = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30);
+        let mut draw = || {
+            lo = _mm512_add_epi64(lo, step);
+            hi = _mm512_add_epi64(hi, step);
+            _mm512_permutex2var_epi32(mix_u64x8(lo), perm_idx, mix_u64x8(hi))
+        };
+        let cv_v: [__m512i; 8] = [
+            draw(), draw(), draw(), draw(), draw(), draw(), draw(), draw(),
+        ];
+        let m: [__m512i; 16] = [
+            draw(), draw(), draw(), draw(), draw(), draw(), draw(), draw(),
+            draw(), draw(), draw(), draw(), draw(), draw(), draw(), draw(),
+        ];
+        let tlo = draw();
+        let thi = _mm512_setzero_si512();
+        let blen = _mm512_set1_epi32(64);
+        let flags = _mm512_set1_epi32(11);
+
+        let mut state: [__m512i; 16] = [
+            cv_v[0], cv_v[1], cv_v[2], cv_v[3], cv_v[4], cv_v[5], cv_v[6], cv_v[7],
+            _mm512_set1_epi32(BLAKE3_IV[0] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[1] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[2] as i32),
+            _mm512_set1_epi32(BLAKE3_IV[3] as i32),
+            tlo, thi, blen, flags,
+        ];
+
+        let mut ast0_buf = core::mem::MaybeUninit::<Ring64>::uninit();
+        let mut bs0_buf = core::mem::MaybeUninit::<Ring64>::uninit();
+        let mut ast1_buf = core::mem::MaybeUninit::<Ring64>::uninit();
+        let mut bs1_buf = core::mem::MaybeUninit::<Ring64>::uninit();
+        let ast0 = ast0_buf.as_mut_ptr().cast::<V8>();
+        let bs0 = bs0_buf.as_mut_ptr().cast::<V8>();
+        let ast1 = ast1_buf.as_mut_ptr().cast::<V8>();
+        let bs1 = bs1_buf.as_mut_ptr().cast::<V8>();
+
+        let ranked_fast0 = proj0.w30_elided
+            && ranked_static01_direct_enabled()
+            && ranked_b_constwin_enabled();
+        let ranked_fast1 = proj1.w30_elided
+            && ranked_static01_direct_enabled()
+            && ranked_b_constwin_enabled();
+
+        let mut drain0 = Drain8 {
+            ast: ast0,
+            bs: bs0,
+            z: z0,
+            a: a0,
+            b: b0,
+            proj: proj0,
+            elide: [true; 3],
+            ranked_static: true,
+            ranked_fast: ranked_fast0,
+            cached_z: false,
+            ranked_preps: Some(preps),
+            roots: None,
+        };
+        let mut drain1 = Drain8 {
+            ast: ast1,
+            bs: bs1,
+            z: z1,
+            a: a1,
+            b: b1,
+            proj: proj1,
+            elide: [true; 3],
+            ranked_static: true,
+            ranked_fast: ranked_fast1,
+            cached_z: false,
+            ranked_preps: Some(preps),
+            roots: None,
+        };
+
+        let maxv = _mm512_set1_epi32(u32::MAX as i32);
+        let one = _mm512_set1_epi32(1);
+        let maxv8 = dup_u32(u32::MAX);
+        let chain: [__m512i; 20] = [
+            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13],
+            m[14], m[15], tlo, thi, blen, flags,
+        ];
+        for k in 0..20usize {
+            let v = if k == 0 {
+                _mm512_or_si512(one, _mm512_slli_epi32::<1>(chain[0]))
+            } else {
+                _mm512_or_si512(_mm512_srli_epi32::<31>(chain[k - 1]), _mm512_slli_epi32::<1>(chain[k]))
+            };
+            let idx = (16 + k) & (RING_WORDS - 1);
+            store_v8(ast0.add(idx) as *mut u32, _mm512_castsi512_si256(v));
+            store_v8(ast1.add(idx) as *mut u32, _mm512_extracti64x4_epi64::<1>(v));
+        }
+        for w in RANKED_STATIC_B_PREFIX_END..16 + PROLOGUE_WORDS {
+            let idx = w & (RING_WORDS - 1);
+            store_v8(bs0.add(idx) as *mut u32, maxv8);
+            store_v8(bs1.add(idx) as *mut u32, maxv8);
+        }
+        if RING_WORDS <= PROLOGUE_WORDS + 16 {
+            drain0.drain_range_gen::<true, COLS>(16, 16, RING_WORDS - 16);
+            drain1.drain_range_gen::<true, COLS>(16, 16, RING_WORDS - 16);
+        }
+
+        struct W16<'t, const FLUSH: bool, const WINDOW_COLS: usize> {
+            pending: __m512i,
+            held: __m512i,
+            stage0: *mut V8,
+            stage1: *mut V8,
+            drain0: *mut Drain8<'t>,
+            drain1: *mut Drain8<'t>,
+        }
+        impl<'t, const FLUSH: bool, const WINDOW_COLS: usize> W16<'t, FLUSH, WINDOW_COLS> {
+            #[inline(always)]
+            unsafe fn write_word<const WORD: usize>(&mut self, v: __m512i) {
+                unsafe {
+                    let static_b = FLUSH
+                        && (WORD < RANKED_STATIC_B_PREFIX_END || WORD >= RANKED_STATIC_B_TAIL_START);
+                    if !static_b && ST1_ZP && WORD % 2 == 0 {
+                        self.held = v;
+                    } else if !static_b && ST1_ZP {
+                        let off = (WORD - 1) & (RING_WORDS - 1);
+                        let line0 = _mm512_shuffle_i64x2::<0x44>(self.held, v);
+                        let line1 = _mm512_shuffle_i64x2::<0xEE>(self.held, v);
+                        _mm512_store_si512(self.stage0.add(off).cast(), line0);
+                        _mm512_store_si512(self.stage1.add(off).cast(), line1);
+                    } else if !static_b {
+                        let off = WORD & (RING_WORDS - 1);
+                        store_v8(self.stage0.add(off) as *mut u32, _mm512_castsi512_si256(v));
+                        store_v8(self.stage1.add(off) as *mut u32, _mm512_extracti64x4_epi64::<1>(v));
+                    }
+                    if FLUSH && WORD % RING_WORDS == RING_WORDS - 1 {
+                        if WORD + 1 == RING_WORDS {
+                            (*self.drain0).drain_range_gen::<true, WINDOW_COLS>(16, 16, RING_WORDS - 16);
+                            (*self.drain1).drain_range_gen::<true, WINDOW_COLS>(16, 16, RING_WORDS - 16);
+                        } else {
+                            (*self.drain0).drain_range_gen::<true, WINDOW_COLS>(
+                                WORD + 1 - RING_WORDS,
+                                0,
+                                RING_WORDS,
+                            );
+                            (*self.drain1).drain_range_gen::<true, WINDOW_COLS>(
+                                WORD + 1 - RING_WORDS,
+                                0,
+                                RING_WORDS,
+                            );
+                        }
+                    }
+                }
+            }
+            #[inline(always)]
+            unsafe fn push<const USED: i32, const WIDTH: i32, const WORD: usize>(&mut self, v: __m512i) {
+                unsafe {
+                    if USED == 0 {
+                        if WIDTH == 32 {
+                            self.write_word::<WORD>(v);
+                            self.pending = _mm512_setzero_si512();
+                        } else {
+                            self.pending = _mm512_slli_epi32::<1>(v);
+                        }
+                    } else {
+                        let out = _mm512_shldi_epi32::<USED>(v, self.pending);
+                        self.write_word::<WORD>(out);
+                        self.pending = if WIDTH == 31 { _mm512_slli_epi32::<1>(v) } else { v };
+                    }
+                }
+            }
+            #[inline(always)]
+            unsafe fn finish(&mut self) {
+                unsafe {
+                    let pending = _mm512_srli_epi32::<15>(self.pending);
+                    self.write_word::<LAST_WORD>(pending);
+                }
+            }
+        }
+
+        let drain0_ptr = &mut drain0 as *mut Drain8;
+        let drain1_ptr = &mut drain1 as *mut Drain8;
+        let init_a = _mm512_slli_epi32::<31>(_mm512_srli_epi32::<31>(flags));
+        let init_b = _mm512_slli_epi32::<31>(one);
+        let mut wa = W16::<false, COLS> {
+            pending: init_a,
+            held: init_a,
+            stage0: ast0,
+            stage1: ast1,
+            drain0: drain0_ptr,
+            drain1: drain1_ptr,
+        };
+        let mut wb = W16::<true, COLS> {
+            pending: init_b,
+            held: init_b,
+            stage0: bs0,
+            stage1: bs1,
+            drain0: drain0_ptr,
+            drain1: drain1_ptr,
+        };
+
+        macro_rules! pushf16 {
+            ($w:ident, $pos:expr, $width:literal, $v:expr) => {{
+                $w.push::<{ ($pos % 32) as i32 }, $width, { $pos / 32 }>($v);
+            }};
+        }
+        #[inline(always)]
+        unsafe fn add_carry_parts_v16(x: __m512i, y: __m512i) -> (__m512i, __m512i, __m512i) {
+            unsafe {
+                let sum = _mm512_add_epi32(x, y);
+                (sum, _mm512_xor_si512(sum, y), _mm512_xor_si512(sum, x))
+            }
+        }
+        macro_rules! g16 {
+            ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
+             $mx:literal, $my:literal) => {{
+                let (t0, l0, r0) = add_carry_parts_v16(state[$la], state[$lb]);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C0, 31, l0);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C0, 31, r0);
+                let (a1, l1, r1) = add_carry_parts_v16(t0, m[$mx]);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C1, 31, l1);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C1, 31, r1);
+                let d1 = _mm512_ror_epi32::<16>(_mm512_xor_si512(state[$ld], a1));
+                let (c1s, l2, r2) = add_carry_parts_v16(state[$lc], d1);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C2, 31, l2);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C2, 31, r2);
+                let b1 = _mm512_ror_epi32::<12>(_mm512_xor_si512(state[$lb], c1s));
+                let (t1, l3, r3) = add_carry_parts_v16(a1, b1);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C3, 31, l3);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C3, 31, r3);
+                let (a2, l4, r4) = add_carry_parts_v16(t1, m[$my]);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C4, 31, l4);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C4, 31, r4);
+                let d2 = _mm512_ror_epi32::<8>(_mm512_xor_si512(d1, a2));
+                let (c2s, l5, r5) = add_carry_parts_v16(c1s, d2);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C5, 31, l5);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C5, 31, r5);
+                let bn = _mm512_ror_epi32::<7>(_mm512_xor_si512(b1, c2s));
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, maxv);
+                pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, maxv);
+                state[$la] = a2;
+                state[$lb] = bn;
+                state[$lc] = c2s;
+                state[$ld] = d2;
+            }};
+        }
+        macro_rules! round16 {
+            ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal,
+             $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+             $m8:literal, $m9:literal, $m10:literal, $m11:literal,
+             $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                g16!($gb, 0, 4, 8, 12, $m0, $m1);
+                g16!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                g16!($gb + 2, 2, 6, 10, 14, $m4, $m5);
+                g16!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                g16!($gb + 4, 0, 5, 10, 15, $m8, $m9);
+                g16!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                g16!($gb + 6, 2, 7, 8, 13, $m12, $m13);
+                g16!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+            }};
+        }
+        round16!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        round16!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+        round16!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+        round16!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+        round16!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+        round16!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+        round16!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+        macro_rules! oh16 {
+            ($w:literal) => {{
+                let hv = _mm512_xor_si512(state[$w + 8], cv_v[$w]);
+                pushf16!(wa, OUT_HI_BASE + 32 * $w, 32, hv);
+                pushf16!(wb, OUT_HI_BASE + 32 * $w, 32, maxv);
+            }};
+        }
+        oh16!(0); oh16!(1); oh16!(2); oh16!(3);
+        oh16!(4); oh16!(5); oh16!(6); oh16!(7);
+        wa.finish();
+        wb.finish();
+
+        drain0.drain_range_gen::<true, COLS>(U32_PER_BLOCK - RING_WORDS, 0, RING_WORDS);
+        drain1.drain_range_gen::<true, COLS>(U32_PER_BLOCK - RING_WORDS, 0, RING_WORDS);
+
+        for w in 0..8usize {
+            let lo_w = _mm512_xor_si512(state[w], state[w + 8]);
+            store_v8(ast0.add(w) as *mut u32, _mm512_castsi512_si256(cv_v[w]));
+            store_v8(ast1.add(w) as *mut u32, _mm512_extracti64x4_epi64::<1>(cv_v[w]));
+            store_v8(ast0.add(8 + w) as *mut u32, _mm512_castsi512_si256(lo_w));
+            store_v8(ast1.add(8 + w) as *mut u32, _mm512_extracti64x4_epi64::<1>(lo_w));
+        }
+        drain0.drain_range_gen::<true, COLS>(0, 0, 16);
+        drain1.drain_range_gen::<true, COLS>(0, 0, 16);
+    }
+}
+
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
 
 pub(crate) fn window_seed_projection_eligible(preps:&RankedClosedWindowPreps)->bool{

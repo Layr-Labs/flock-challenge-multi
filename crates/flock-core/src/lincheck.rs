@@ -744,7 +744,7 @@ impl LinearFoldPlan {
     target_feature = "gfni",
     target_feature = "vpclmulqdq"
 ))]
-mod root_tile_cache;
+pub(crate) mod root_tile_cache;
 
 #[cfg(all(
     target_arch = "x86_64",
