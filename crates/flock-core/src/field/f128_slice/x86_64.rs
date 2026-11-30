@@ -281,51 +281,33 @@ pub(super) unsafe fn fold16_banked(src: &[F128], dst: &mut [F128], w: &[F128; 16
         let pf_ahead = fold16_pf_ahead();
         let pf_limit = src.len().saturating_sub(64);
         let quads = dst.len() & !3;
-        let wb: [__m512i; 16] = core::array::from_fn(|b| {
-            _mm512_broadcast_i32x4(_mm_set_epi64x(w[b].hi as i64, w[b].lo as i64))
+        let wv: [__m512i; 4] = core::array::from_fn(|g| {
+            _mm512_loadu_si512(w.as_ptr().add(4 * g) as *const __m512i)
         });
-        // 4×4 transpose of 128-bit lanes: stage-1 index vectors interleave
-        // lanes {0,1} / {2,3} of two inputs; stage 2 gathers lanes {0,1} /
-        // {2,3} of the two stage-1 results.
-        let s1_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let s1_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-        let s2_lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let s2_hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
         let mut t = 0usize;
         while t < quads {
-            if pf_ahead != 0 {
-                let ahead = 16 * t + pf_ahead;
-                if ahead <= pf_limit {
-                    let p = src.as_ptr().add(ahead).cast::<i8>();
-                    let mut l = 0usize;
-                    while l < 1024 {
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(l));
-                        l += 64;
-                    }
+            let base_elem = 16 * t;
+            let do_pf = pf_ahead != 0 && base_elem + pf_ahead <= pf_limit;
+            let pf_base = src.as_ptr().wrapping_add(base_elem + pf_ahead).cast::<i8>();
+            let mut acc = [WideGhashX4::zero(); 4];
+            for s in 0..4usize {
+                if do_pf {
+                    let p = pf_base.wrapping_add(256 * s);
+                    _mm_prefetch::<_MM_HINT_T0>(p);
+                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(192));
                 }
+                let sp = src.as_ptr().add(base_elem + 16 * s) as *const __m512i;
+                let x0 = _mm512_loadu_si512(sp);
+                let x1 = _mm512_loadu_si512(sp.add(1));
+                let x2 = _mm512_loadu_si512(sp.add(2));
+                let x3 = _mm512_loadu_si512(sp.add(3));
+                acc[s].mul_acc2(x0, wv[0], x1, wv[1]);
+                acc[s].mul_acc2(x2, wv[2], x3, wv[3]);
             }
-            let mut acc = WideGhashX4::zero();
-            for g in 0..4 {
-                // v_s = banks 4g..4g+3 of slot t+s.
-                let base = 16 * t + 4 * g;
-                let a0 = _mm512_loadu_si512(src.as_ptr().add(base) as *const __m512i);
-                let a1 = _mm512_loadu_si512(src.as_ptr().add(base + 16) as *const __m512i);
-                let a2 = _mm512_loadu_si512(src.as_ptr().add(base + 32) as *const __m512i);
-                let a3 = _mm512_loadu_si512(src.as_ptr().add(base + 48) as *const __m512i);
-                let t0 = _mm512_permutex2var_epi64(a0, s1_lo, a1); // [a0.L0 a1.L0 a0.L1 a1.L1]
-                let t1 = _mm512_permutex2var_epi64(a0, s1_hi, a1); // [a0.L2 a1.L2 a0.L3 a1.L3]
-                let t2 = _mm512_permutex2var_epi64(a2, s1_lo, a3);
-                let t3 = _mm512_permutex2var_epi64(a2, s1_hi, a3);
-                let u0 = _mm512_permutex2var_epi64(t0, s2_lo, t2); // bank 4g+0 over slots 0..4
-                let u1 = _mm512_permutex2var_epi64(t0, s2_hi, t2); // bank 4g+1
-                let u2 = _mm512_permutex2var_epi64(t1, s2_lo, t3); // bank 4g+2
-                let u3 = _mm512_permutex2var_epi64(t1, s2_hi, t3); // bank 4g+3
-                acc.mul_acc(u0, wb[4 * g]);
-                acc.mul_acc(u1, wb[4 * g + 1]);
-                acc.mul_acc(u2, wb[4 * g + 2]);
-                acc.mul_acc(u3, wb[4 * g + 3]);
-            }
-            _mm512_storeu_si512(dst.as_mut_ptr().add(t) as *mut __m512i, acc.reduce_lanes());
+            let out = WideGhashX4::fold4_and_reduce(acc[0], acc[1], acc[2], acc[3]);
+            _mm512_storeu_si512(dst.as_mut_ptr().add(t) as *mut __m512i, out);
             t += 4;
         }
         while t < dst.len() {
@@ -424,77 +406,50 @@ pub(super) unsafe fn fold64_banked_nested(
         let pf_ahead = fold16_pf_ahead();
         let pf_limit = src.len().saturating_sub(64);
         let quads = dst.len() & !3;
-        let wb: [__m512i; 16] = core::array::from_fn(|b| {
-            _mm512_broadcast_i32x4(_mm_set_epi64x(w[b].hi as i64, w[b].lo as i64))
+        let wv: [__m512i; 4] = core::array::from_fn(|g| {
+            _mm512_loadu_si512(w.as_ptr().add(4 * g) as *const __m512i)
         });
         let r0_bcast = _mm512_broadcast_i32x4(_mm_set_epi64x(r0.hi as i64, r0.lo as i64));
         let r0_x64 = ghash_shift64_x4(r0_bcast);
         let r1_bcast = _mm512_broadcast_i32x4(_mm_set_epi64x(r1.hi as i64, r1.lo as i64));
         let r1_x64 = ghash_shift64_x4(r1_bcast);
 
-        let s1_lo = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let s1_hi = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
-        let s2_lo = _mm512_set_epi64(11, 10, 9, 8, 3, 2, 1, 0);
-        let s2_hi = _mm512_set_epi64(15, 14, 13, 12, 7, 6, 5, 4);
-
-        #[repr(align(64))]
-        struct AlignedM4(core::mem::MaybeUninit<[__m512i; 4]>);
-        let mut m4_buf = AlignedM4(core::mem::MaybeUninit::uninit());
-        let m4_ptr = core::hint::black_box(m4_buf.0.as_mut_ptr() as *mut __m512i);
-
         let mut t = 0usize;
         while t < quads {
-            let mut slot_idx = 0usize;
-            while slot_idx < 4 {
+            let mut m4 = [_mm512_setzero_si512(); 4];
+            for slot_idx in 0..4usize {
                 let base_elem = 64 * (t + slot_idx);
-                if pf_ahead != 0 {
-                    let ahead = base_elem + pf_ahead;
-                    if ahead <= pf_limit {
-                        let p = src.as_ptr().add(ahead).cast::<i8>();
-                        let mut l = 0usize;
-                        while l < 1024 {
-                            _mm_prefetch::<_MM_HINT_T0>(p.add(l));
-                            l += 64;
-                        }
+                let do_pf = pf_ahead != 0 && base_elem + pf_ahead <= pf_limit;
+                let pf_base = src.as_ptr().wrapping_add(base_elem + pf_ahead).cast::<i8>();
+                let mut acc = [WideGhashX4::zero(); 4];
+                for s in 0..4usize {
+                    if do_pf {
+                        let p = pf_base.wrapping_add(256 * s);
+                        _mm_prefetch::<_MM_HINT_T0>(p);
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
+                        _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(192));
                     }
+                    let sp = src.as_ptr().add(base_elem + 16 * s) as *const __m512i;
+                    let x0 = _mm512_loadu_si512(sp);
+                    let x1 = _mm512_loadu_si512(sp.add(1));
+                    let x2 = _mm512_loadu_si512(sp.add(2));
+                    let x3 = _mm512_loadu_si512(sp.add(3));
+                    acc[s].mul_acc2(x0, wv[0], x1, wv[1]);
+                    acc[s].mul_acc2(x2, wv[2], x3, wv[3]);
                 }
-                let mut acc = WideGhashX4::zero();
-                for g in 0..4 {
-                    let base = base_elem + 4 * g;
-                    let a0 = _mm512_loadu_si512(src.as_ptr().add(base) as *const __m512i);
-                    let a1 = _mm512_loadu_si512(src.as_ptr().add(base + 16) as *const __m512i);
-                    let a2 = _mm512_loadu_si512(src.as_ptr().add(base + 32) as *const __m512i);
-                    let a3 = _mm512_loadu_si512(src.as_ptr().add(base + 48) as *const __m512i);
-                    let t0 = _mm512_permutex2var_epi64(a0, s1_lo, a1);
-                    let t1 = _mm512_permutex2var_epi64(a0, s1_hi, a1);
-                    let t2 = _mm512_permutex2var_epi64(a2, s1_lo, a3);
-                    let t3 = _mm512_permutex2var_epi64(a2, s1_hi, a3);
-                    let u0 = _mm512_permutex2var_epi64(t0, s2_lo, t2);
-                    let u1 = _mm512_permutex2var_epi64(t0, s2_hi, t2);
-                    let u2 = _mm512_permutex2var_epi64(t1, s2_lo, t3);
-                    let u3 = _mm512_permutex2var_epi64(t1, s2_hi, t3);
-                    acc.mul_acc(u0, wb[4 * g]);
-                    acc.mul_acc(u1, wb[4 * g + 1]);
-                    acc.mul_acc(u2, wb[4 * g + 2]);
-                    acc.mul_acc(u3, wb[4 * g + 3]);
-                }
-                _mm512_store_si512(m4_ptr.add(slot_idx), acc.reduce_lanes());
-                slot_idx += 1;
+                m4[slot_idx] = WideGhashX4::fold4_and_reduce(acc[0], acc[1], acc[2], acc[3]);
             }
 
-            let v0 = _mm512_load_si512(m4_ptr);
-            let v1 = _mm512_load_si512(m4_ptr.add(1));
-            let even01 = _mm512_shuffle_i32x4::<0x88>(v0, v1);
-            let odd01 = _mm512_shuffle_i32x4::<0xDD>(v0, v1);
+            let even01 = _mm512_shuffle_i32x4::<0x88>(m4[0], m4[1]);
+            let odd01 = _mm512_shuffle_i32x4::<0xDD>(m4[0], m4[1]);
             let mid01 = _mm512_xor_si512(
                 even01,
                 ghash_mul_x4_split(_mm512_xor_si512(even01, odd01), r0_bcast, r0_x64),
             );
 
-            let v2 = _mm512_load_si512(m4_ptr.add(2));
-            let v3 = _mm512_load_si512(m4_ptr.add(3));
-            let even23 = _mm512_shuffle_i32x4::<0x88>(v2, v3);
-            let odd23 = _mm512_shuffle_i32x4::<0xDD>(v2, v3);
+            let even23 = _mm512_shuffle_i32x4::<0x88>(m4[2], m4[3]);
+            let odd23 = _mm512_shuffle_i32x4::<0xDD>(m4[2], m4[3]);
             let mid23 = _mm512_xor_si512(
                 even23,
                 ghash_mul_x4_split(_mm512_xor_si512(even23, odd23), r0_bcast, r0_x64),
