@@ -175,7 +175,9 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
     };
     // At most 128 leaves / 64 parents. No typed initialized scratch reference
     // exists before the assembly has written every byte the parent reads.
-    let mut scratch = core::mem::MaybeUninit::<[u8; 128 * 32]>::uninit();
+    #[repr(C, align(64))]
+    struct AlignedPlanes([u8; 128 * 32]);
+    let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();
     for (parents, leaves) in out.chunks_mut(64).zip(data.chunks(128 * N)) {
         let planes = scratch.as_mut_ptr().cast::<u8>();
         // SAFETY: compile-time AVX-512/SysV module gate; disjoint exact-size
