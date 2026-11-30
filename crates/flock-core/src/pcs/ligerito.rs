@@ -5651,7 +5651,7 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
 
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
+        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
     });
     *MAX
 }
@@ -8022,65 +8022,84 @@ fn h3_fold64_seed_pipeline(
     }
     let masks = &deps.3;
     // Claim order: fold64 tasks in order; a seed task right after the
-    // fold64 tasks of group (its last group + LAG).
-    let mut seq: Vec<u32> = Vec::with_capacity(n_prod + n_cons);
-    let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); groups];
-    for (t, &m) in masks.iter().enumerate() {
-        let last = 63 - m.leading_zeros() as usize;
-        by_group[(last + H3_PIPE_LAG).min(groups - 1)].push(t as u32);
-    }
+    static SEQ_CACHE: std::sync::OnceLock<(usize, usize, usize, Vec<u32>)> = std::sync::OnceLock::new();
     const CONS: u32 = 1 << 31;
-    for (g, cons) in by_group.iter().enumerate() {
-        seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
-        seq.extend(cons.iter().map(|&t| t | CONS));
+    let seq_entry = SEQ_CACHE.get_or_init(|| {
+        let mut seq: Vec<u32> = Vec::with_capacity(n_prod + n_cons);
+        let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); groups];
+        for (t, &m) in masks.iter().enumerate() {
+            let last = 63 - m.leading_zeros() as usize;
+            by_group[(last + H3_PIPE_LAG).min(groups - 1)].push(t as u32);
+        }
+        for (g, cons) in by_group.iter().enumerate() {
+            seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
+            seq.extend(cons.iter().map(|&t| t | CONS));
+        }
+        (n_prod, groups, n_cons, seq)
+    });
+    if seq_entry.0 != n_prod || seq_entry.1 != groups || seq_entry.2 != n_cons {
+        crate::scratch::give_f128(mat);
+        // SAFETY: `folded_f` is the full output; every task runs once.
+        let out = folded_f.as_mut_ptr() as usize;
+        (0..n_prod).into_par_iter().for_each(|u| unsafe { tasks.run(u, out as *mut F128) });
+        return Some(H3Seeded::Folded);
     }
-    let done: Vec<AtomicU32> = (0..groups).map(|_| AtomicU32::new(0)).collect();
+    let done: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
     let next = AtomicUsize::new(0);
     let fin = AtomicUsize::new(0);
     let out = folded_f.as_mut_ptr() as usize;
     let cw = mat.as_mut_ptr() as usize;
-    let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, &seq, &done, &next, &fin);
+    let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, &seq_entry.3, &done[..groups], &next, &fin);
+    std::thread_local! {
+        static STAGE: core::cell::RefCell<Vec<F128>> = const { core::cell::RefCell::new(Vec::new()) };
+    }
     (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
-        let mut buf: Option<Vec<F128>> = None;
         let mut gfni_tmp: Option<crate::scratch::LocalBuf> = None;
-        loop {
-            let s = next.fetch_add(1, Ordering::Relaxed);
-            if s >= seq.len() {
-                if let Some(t) = tail {
-                    while fin.load(Ordering::Acquire) < seq.len() && t.run_one(&mut gfni_tmp) {}
+        STAGE.with(|stage| {
+            let mut stage = stage.borrow_mut();
+            loop {
+                let s = next.fetch_add(1, Ordering::Relaxed);
+                if s >= seq.len() {
+                    break;
                 }
-                break;
-            }
-            let item = seq[s];
-            if item & CONS == 0 {
-                let u = item as usize;
-                // SAFETY: `out` is the full fold64 output; `u` is claimed once.
-                unsafe { tasks.run(u, out as *mut F128) };
-                done[u / per_group].fetch_add(1, Ordering::Release);
-            } else {
-                let t = (item & !CONS) as usize;
-                let mut m = masks[t];
-                while m != 0 {
-                    let g = m.trailing_zeros() as usize;
-                    while done[g].load(Ordering::Acquire) < per_group as u32 {
-                        core::hint::spin_loop();
+                let item = seq[s];
+                if item & CONS == 0 {
+                    let u = item as usize;
+                    // SAFETY: `out` is the full fold64 output; `u` is claimed once.
+                    unsafe { tasks.run(u, out as *mut F128) };
+                    done[u / per_group].fetch_add(1, Ordering::Release);
+                } else {
+                    let t = (item & !CONS) as usize;
+                    let mut m = masks[t];
+                    while m != 0 {
+                        let g = m.trailing_zeros() as usize;
+                        while done[g].load(Ordering::Acquire) < per_group as u32 {
+                            core::hint::spin_loop();
+                        }
+                        m &= m - 1;
                     }
-                    m &= m - 1;
-                }
-                let b = buf.get_or_insert_with(|| plan.staging());
-                // SAFETY: every message row task `t` reads is final (its
-                // groups are done); `t` is claimed once and writes only its
-                // own codeword rows; NT stores are fenced right after.
-                unsafe {
-                    if nt {
-                        plan.run::<true>(out as *const F128, cw as *mut F128, t, b);
-                        core::arch::x86_64::_mm_sfence();
-                    } else {
-                        plan.run::<false>(out as *const F128, cw as *mut F128, t, b);
+                    if stage.is_empty() {
+                        *stage = plan.staging();
+                    }
+                    let b = &mut *stage;
+                    // SAFETY: every message row task `t` reads is final (its
+                    // groups are done); `t` is claimed once and writes only its
+                    unsafe {
+                        if nt {
+                            plan.run::<true>(out as *const F128, cw as *mut F128, t, b);
+                        } else {
+                            plan.run::<false>(out as *const F128, cw as *mut F128, t, b);
+                        }
                     }
                 }
+                fin.fetch_add(1, Ordering::Release);
             }
-            fin.fetch_add(1, Ordering::Release);
+            if nt {
+                unsafe { core::arch::x86_64::_mm_sfence() };
+            }
+        });
+        if let Some(t) = tail {
+            while fin.load(Ordering::Acquire) < seq.len() && t.run_one(&mut gfni_tmp) {}
         }
     });
     for d in done.iter() {
