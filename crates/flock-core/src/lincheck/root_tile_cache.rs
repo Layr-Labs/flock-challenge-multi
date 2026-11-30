@@ -38,6 +38,7 @@ pub struct RootTileCache {
     pair_generator: Option<RootPairGenerator>,
     stage_generator: Option<unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8)>,
     fold_generator: Option<unsafe fn(u64, usize, *mut u8)>,
+    stored_fold_generator: Option<unsafe fn(*const u8, *mut u8)>,
 }
 
 pub const SHIFT_FREE_BLOCKS: usize = 13 + 3 * 56;
@@ -175,7 +176,7 @@ fn prepare(
             cross_quarter: false,
             z_elided: false,
             generator: None,
-            pair_generator: None, stage_generator: None, fold_generator: None,
+            pair_generator: None, stage_generator: None, fold_generator: None, stored_fold_generator: None,
         },
         folded,
     )
@@ -223,7 +224,7 @@ impl RootTileCache {
         let fields = tiles.checked_mul(blocks).unwrap().checked_mul(32).unwrap();
         let offset = storage.0.as_ptr().align_offset(64);
         assert!(offset <= 3 && offset.checked_add(fields).unwrap() <= storage.0.len());
-        Self { storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None }
+        Self { storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None, stored_fold_generator: None }
     }
 
     /// Exact ranked root tiles generated into consumer-local scratch.
@@ -243,7 +244,7 @@ impl RootTileCache {
         Self {
             storage: PooledStorage(Vec::new()), offset: 0, tiles: 4096,
             blocks: 176, word_major: true, fixed_roots: true,
-            cross_quarter: true, z_elided: false, generator: Some((seed, generate)), pair_generator, stage_generator: None, fold_generator: None,
+            cross_quarter: true, z_elided: false, generator: Some((seed, generate)), pair_generator, stage_generator: None, fold_generator: None, stored_fold_generator: None,
         }
     }
 
@@ -268,6 +269,17 @@ impl RootTileCache {
     pub unsafe fn set_shift_free_fold_generator(&mut self, generate: unsafe fn(u64, usize, *mut u8)) {
         assert!(self.generator.is_some() && self.cross_quarter && self.fixed_roots && self.blocks == 176);
         self.fold_generator = Some(generate);
+    }
+
+    /// Generate shift-free LINcheck rows from this proof's stored inputs.
+    ///
+    /// # Safety
+    /// Given an aligned canonical 176-group input tile, the callback must
+    /// initialize all 181 groups of the disjoint, aligned destination tile.
+    /// It must preserve the circuit's selected root bits and retain no pointers.
+    pub unsafe fn set_stored_fold_generator(&mut self, generate: unsafe fn(*const u8, *mut u8)) {
+        assert!(self.generator.is_none() && self.cross_quarter && self.fixed_roots && self.blocks == 176);
+        self.stored_fold_generator = Some(generate);
     }
 
     /// Record that the producer skipped z stores for some covered compressions.
@@ -455,10 +467,20 @@ impl RootTileCache {
         let tail1 = TAIL1.map_or(0, |m| m * word_batch * rayon::current_num_threads().max(1));
         let tiles_per_worker = self.tiles.div_ceil(rayon::current_num_threads().max(1));
         let workers = self.tiles.div_ceil(tiles_per_worker);
-        let shift_free = self.fold_generator.is_some();
-        let (fold_blocks, fold_gen) = match (self.fold_generator, self.generator) {
-            (Some(g), Some((seed, _))) => (SHIFT_FREE_BLOCKS, Some((seed, g))),
-            _ => (self.blocks, self.generator),
+        let shift_free = self.fold_generator.is_some() || self.stored_fold_generator.is_some();
+        let fold_blocks = if shift_free { SHIFT_FREE_BLOCKS } else { self.blocks };
+        let fold_gen = self.generator.map(|(seed, generate)| (seed, self.fold_generator.unwrap_or(generate)));
+        let uses_scratch = fold_gen.is_some() || self.stored_fold_generator.is_some();
+        // Source tile indices use the canonical stride. Scratch tile indices use
+        // the fold stride, which is larger for shift-free output.
+        let generate_tile = |tile: usize, out: *mut u8| unsafe {
+            if let Some((seed, generate)) = fold_gen {
+                generate(seed, tile, out);
+            } else {
+                let start = self.storage.0.as_ptr().add(self.offset).cast::<u8>();
+                self.stored_fold_generator.expect("stored tile generator")(
+                    start.add(tile * self.blocks * 512), out);
+            }
         };
         let stride = fold_blocks * 1024;
         #[cfg(not(test))]
@@ -487,7 +509,7 @@ impl RootTileCache {
                 crate::rstrace::evd("rf:w0", worker as u32);
                 // MaybeUninit bytes require no initialization; each live tile
                 // is fully overwritten by the checked generator before read.
-                let mut generated = fold_gen.map(|_| unsafe {
+                let mut generated = uses_scratch.then(|| unsafe {
                     Box::<GeneratedTiles>::new_uninit().assume_init()
                 });
                 let mut mats = [0u64; 128];
@@ -532,10 +554,10 @@ impl RootTileCache {
                         let tile = lo;
                         let count = (hi - lo).min(word_batch);
                         lo += count;
-                        let source = if let Some((seed, generate)) = fold_gen {
-                            let base = generated.as_mut().unwrap().0.as_mut_ptr().cast::<u8>();
+                        let source = if let Some(scratch) = generated.as_mut() {
+                            let base = scratch.0.as_mut_ptr().cast::<u8>();
                             for slot in 0..count {
-                                unsafe { generate(seed, tile + slot, base.add(slot * fold_blocks * 512)); }
+                                generate_tile(tile + slot, unsafe { base.add(slot * fold_blocks * 512) });
                             }
                             base.cast_const()
                         } else {
@@ -585,9 +607,9 @@ impl RootTileCache {
                     }
                     let tile = lo;
                     lo += 1;
-                    let generated_base = fold_gen.map(|(seed, generate)| {
-                        let base = generated.as_mut().unwrap().0.as_mut_ptr().cast::<u8>();
-                        unsafe { generate(seed, tile, base); }
+                    let generated_base = generated.as_mut().map(|scratch| {
+                        let base = scratch.0.as_mut_ptr().cast::<u8>();
+                        generate_tile(tile, base);
                         base
                     });
                     for t in 0..DIRECT_FOLD_TILE_STRIPES {
