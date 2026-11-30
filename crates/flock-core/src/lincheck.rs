@@ -370,7 +370,7 @@ thread_local! {
 /// Tiles left in the fold when the reconstructing thread starts warming.
 fn sl1_warm_start_tiles() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_SL1_WARM_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+        std::env::var("FLOCK_SL1_WARM_TILES").ok().and_then(|v| v.parse().ok()).unwrap_or(128)
     });
     *N
 }

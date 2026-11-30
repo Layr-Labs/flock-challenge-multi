@@ -665,6 +665,11 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
         let mut i = 0;
         while i + 8 <= lanes {
             let mut va0 = _mm512_loadu_si512(a.add(i) as *const __m512i);
+            _mm_prefetch(a.wrapping_add(i + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.wrapping_add(i + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c.wrapping_add(i + 32) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(d.wrapping_add(i + 32) as *const i8, _MM_HINT_T0);
+
             let mut vb0 = _mm512_loadu_si512(b.add(i) as *const __m512i);
             let mut vc0 = _mm512_loadu_si512(c.add(i) as *const __m512i);
             let mut vd0 = _mm512_loadu_si512(d.add(i) as *const __m512i);
@@ -712,13 +717,12 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
             }
 
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
-
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
             stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
             stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
             stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
             i += 8;
         }
@@ -2121,24 +2125,10 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vmovdqu64 zmm14, [rdi+rax+{stride}*14]",
             "vmovdqu64 zmm15, [rdi+rax+{stride}*15]",
             ".endif",
-            ".if {hint} == 1",
-            "prefetcht0 [rcx+rax+{stride}*0]",
-            ".elseif {hint} == 2",
+            ".if {hint} != 0",
             "prefetcht1 [rcx+rax+{stride}*0]",
-            ".endif",
-            ".if {hint} == 1",
-            "prefetcht0 [rcx+rax+{stride}*1]",
-            ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*1]",
-            ".endif",
-            ".if {hint} == 1",
-            "prefetcht0 [rcx+rax+{stride}*2]",
-            ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*2]",
-            ".endif",
-            ".if {hint} == 1",
-            "prefetcht0 [rcx+rax+{stride}*3]",
-            ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*3]",
             ".endif",
             "vpclmulqdq zmm22, zmm12, zmm16, 0",
@@ -5352,6 +5342,14 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
     use core::arch::x86_64::*;
     let zero=_mm512_setzero_si512();
+    let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
+    let shared=core::array::from_fn::<_,7,_>(|k|{
+        let pair=unsafe{(*prepared).pairs.as_ptr().add(k).cast::<__m128i>()};
+        unsafe{(
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair)),
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1))),
+        )}
+    });
     let mut lane=0;
     let wide=lanes&!3;
     while lane<wide {
@@ -5372,15 +5370,23 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         v[13]=_mm512_loadu_si512(ptr.add(13*64+lane).cast());
         v[14]=_mm512_loadu_si512(ptr.add(14*64+lane).cast());
         v[15]=_mm512_loadu_si512(ptr.add(15*64+lane).cast());
+        macro_rules! bfc {($u:literal,$v:literal,$t:expr,$c:expr)=>{{
+            let t=$t;
+            let c=$c;
+            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],t),_mm512_clmulepi64_epi128::<1>(v[$v],c));
+            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],t),_mm512_clmulepi64_epi128::<17>(v[$v],c));
+            let product=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
+            v[$u]=_mm512_xor_si512(v[$u],product);v[$v]=_mm512_xor_si512(v[$v],v[$u]);
+        }}}
         macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
+            let (t,c)=shared[$tw];
+            bfc!($u,$v,t,c);
+        }}}
+        macro_rules! bfm {($u:literal,$v:literal,$tw:literal)=>{{
             let pair=(*prepared).pairs.as_ptr().add($tw).cast::<__m128i>();
             let t=_mm512_broadcast_i32x4(_mm_loadu_si128(pair));
             let c=_mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1)));
-            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],t),_mm512_clmulepi64_epi128::<1>(v[$v],c));
-            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],t),_mm512_clmulepi64_epi128::<17>(v[$v],c));
-            let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
-            let product=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
-            v[$u]=_mm512_xor_si512(v[$u],product);v[$v]=_mm512_xor_si512(v[$v],v[$u]);
+            bfc!($u,$v,t,c);
         }}}
         v[8]=_mm512_xor_si512(v[8],v[0]);
         v[9]=_mm512_xor_si512(v[9],v[1]);
@@ -5407,13 +5413,13 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         bf!(12,14,6);
         bf!(13,15,6);
         v[1]=_mm512_xor_si512(v[1],v[0]);
-        bf!(2,3,8);
-        bf!(4,5,9);
-        bf!(6,7,10);
-        bf!(8,9,11);
-        bf!(10,11,12);
-        bf!(12,13,13);
-        bf!(14,15,14);
+        bfm!(2,3,8);
+        bfm!(4,5,9);
+        bfm!(6,7,10);
+        bfm!(8,9,11);
+        bfm!(10,11,12);
+        bfm!(12,13,13);
+        bfm!(14,15,14);
         _mm512_storeu_si512(ptr.add(0*64+lane).cast(),v[0]);
         _mm512_storeu_si512(ptr.add(1*64+lane).cast(),v[1]);
         _mm512_storeu_si512(ptr.add(2*64+lane).cast(),v[2]);
