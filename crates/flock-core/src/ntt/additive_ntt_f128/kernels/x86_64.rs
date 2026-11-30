@@ -662,8 +662,29 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
         let inner_a = tw_x4::<INNER_LOW, DIET>(t_inner_a);
         let inner_b = tw_x4::<INNER_LOW, DIET>(t_inner_b);
 
+        _mm_prefetch(a as *const i8, _MM_HINT_T0);
+        _mm_prefetch(b as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c as *const i8, _MM_HINT_T0);
+        _mm_prefetch(d as *const i8, _MM_HINT_T0);
+        if lanes >= 8 {
+            _mm_prefetch(a.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(d.add(4) as *const i8, _MM_HINT_T0);
+        }
+
         let mut i = 0;
         while i + 8 <= lanes {
+            if i + 16 <= lanes {
+                _mm_prefetch(a.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(a.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(i + 12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(i + 12) as *const i8, _MM_HINT_T0);
+            }
             let mut va0 = _mm512_loadu_si512(a.add(i) as *const __m512i);
             let mut vb0 = _mm512_loadu_si512(b.add(i) as *const __m512i);
             let mut vc0 = _mm512_loadu_si512(c.add(i) as *const __m512i);
@@ -712,13 +733,12 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
             }
 
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
-            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
-
             stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
             stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
             stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
             stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
             i += 8;
         }
@@ -2181,6 +2201,17 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpclmulqdq zmm23, zmm25, zmm30, 1",
             "vpternlogd zmm7, zmm23, zmm22, 0x96",
             "vpxorq zmm15, zmm15, zmm7",
+            ".if {hint} == 3",
+            "prefetcht1 [rcx+rax+{stride}*0]",
+            "prefetcht1 [rcx+rax+{stride}*1]",
+            "prefetcht1 [rcx+rax+{stride}*2]",
+            "prefetcht1 [rcx+rax+{stride}*3]",
+            ".elseif {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*0]",
+            "prefetcht0 [rcx+rax+{stride}*1]",
+            "prefetcht0 [rcx+rax+{stride}*2]",
+            "prefetcht0 [rcx+rax+{stride}*3]",
+            ".endif",
             "vpclmulqdq zmm22, zmm8, zmm16, 0",
             "vpclmulqdq zmm23, zmm8, zmm17, 1",
             "vpternlogd zmm0, zmm22, zmm23, 0x96",
@@ -2209,22 +2240,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpxorq zmm9, zmm9, zmm1",
             "vpxorq zmm10, zmm10, zmm2",
             "vpxorq zmm11, zmm11, zmm3",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*4]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*4]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*5]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*5]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*6]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*6]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*7]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*7]",
@@ -2297,22 +2328,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm23, zmm28, zmm29, 0x96",
             "vpxorq zmm4, zmm4, zmm0",
             "vpxorq zmm5, zmm5, zmm1",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*8]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*8]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*9]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*9]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*10]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*10]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*11]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*11]",
@@ -2393,22 +2424,22 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm9, zmm26, zmm27, 0x96",
             "vpxorq zmm11, zmm11, zmm9",
             "vpxorq zmm10, zmm10, zmm8",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*12]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*12]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*13]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*13]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*14]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*14]",
             ".endif",
-            ".if {hint} == 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
             "prefetcht0 [rcx+rax+{stride}*15]",
             ".elseif {hint} == 2",
             "prefetcht1 [rcx+rax+{stride}*15]",
@@ -2622,13 +2653,29 @@ unsafe fn butterfly_fused_4layer_row_impl<
             // `S16 * NN * 16` bytes is a multiple of 4 KiB (the deep sweeps: 128 KiB and 8 KiB). The
             // contiguous-row shapes keep the original order. `FLOCK_NO_NTT_ALIAS_LOAD_ORDER=1` restores
             // the original order everywhere (exact same-binary A/B).
-            if (S16 * NN) % 256 == 0 && super::super::ntt_alias_load_order_enabled() {
-                butterfly_four_fixed_registers::<S16, NN, H, 1>(
+            if S16 == 1 && NN == 64 && H == 0 {
+                butterfly_four_fixed_registers::<1, 64, 1, 0>(
                     ptr.add(r * num_ntts),
                     prepared,
                     lanes * core::mem::size_of::<F128>(),
-                    ptr.add(pf_index),
+                    ptr.add(r * num_ntts + 4),
                 );
+            } else if (S16 * NN) % 256 == 0 && super::super::ntt_alias_load_order_enabled() {
+                if H == 1 {
+                    butterfly_four_fixed_registers::<S16, NN, 3, 1>(
+                        ptr.add(r * num_ntts),
+                        prepared,
+                        lanes * core::mem::size_of::<F128>(),
+                        ptr.add(pf_index),
+                    );
+                } else {
+                    butterfly_four_fixed_registers::<S16, NN, H, 1>(
+                        ptr.add(r * num_ntts),
+                        prepared,
+                        lanes * core::mem::size_of::<F128>(),
+                        ptr.add(pf_index),
+                    );
+                }
             } else {
                 butterfly_four_fixed_registers::<S16, NN, H, 0>(
                     ptr.add(r * num_ntts),
@@ -5352,8 +5399,16 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
     use core::arch::x86_64::*;
     let zero=_mm512_setzero_si512();
+    let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
     let mut lane=0;
     let wide=lanes&!3;
+    let load_tw=|tw:usize|->(__m512i,__m512i){unsafe{
+        let pair=(*prepared).pairs.as_ptr().add(tw).cast::<__m128i>();
+        (
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair)),
+            _mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1))),
+        )
+    }};
     while lane<wide {
         let mut v=[zero;16];
         v[0]=_mm512_loadu_si512(ptr.add(0*64+lane).cast());
@@ -5372,15 +5427,15 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         v[13]=_mm512_loadu_si512(ptr.add(13*64+lane).cast());
         v[14]=_mm512_loadu_si512(ptr.add(14*64+lane).cast());
         v[15]=_mm512_loadu_si512(ptr.add(15*64+lane).cast());
-        macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
-            let pair=(*prepared).pairs.as_ptr().add($tw).cast::<__m128i>();
-            let t=_mm512_broadcast_i32x4(_mm_loadu_si128(pair));
-            let c=_mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1)));
-            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],t),_mm512_clmulepi64_epi128::<1>(v[$v],c));
-            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],t),_mm512_clmulepi64_epi128::<17>(v[$v],c));
-            let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
+        macro_rules! bf_tc {($u:literal,$v:literal,$t:expr,$c:expr)=>{{
+            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],$t),_mm512_clmulepi64_epi128::<1>(v[$v],$c));
+            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],$t),_mm512_clmulepi64_epi128::<17>(v[$v],$c));
             let product=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
             v[$u]=_mm512_xor_si512(v[$u],product);v[$v]=_mm512_xor_si512(v[$v],v[$u]);
+        }}}
+        macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
+            let (t,c)=load_tw($tw);
+            bf_tc!($u,$v,t,c);
         }}}
         v[8]=_mm512_xor_si512(v[8],v[0]);
         v[9]=_mm512_xor_si512(v[9],v[1]);
@@ -5394,18 +5449,22 @@ unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const P
         v[5]=_mm512_xor_si512(v[5],v[1]);
         v[6]=_mm512_xor_si512(v[6],v[2]);
         v[7]=_mm512_xor_si512(v[7],v[3]);
-        bf!(8,12,2);
-        bf!(9,13,2);
-        bf!(10,14,2);
-        bf!(11,15,2);
+        let (t2,c2)=load_tw(2);
+        bf_tc!(8,12,t2,c2);
+        bf_tc!(9,13,t2,c2);
+        bf_tc!(10,14,t2,c2);
+        bf_tc!(11,15,t2,c2);
         v[2]=_mm512_xor_si512(v[2],v[0]);
         v[3]=_mm512_xor_si512(v[3],v[1]);
-        bf!(4,6,4);
-        bf!(5,7,4);
-        bf!(8,10,5);
-        bf!(9,11,5);
-        bf!(12,14,6);
-        bf!(13,15,6);
+        let (t4,c4)=load_tw(4);
+        bf_tc!(4,6,t4,c4);
+        bf_tc!(5,7,t4,c4);
+        let (t5,c5)=load_tw(5);
+        bf_tc!(8,10,t5,c5);
+        bf_tc!(9,11,t5,c5);
+        let (t6,c6)=load_tw(6);
+        bf_tc!(12,14,t6,c6);
+        bf_tc!(13,15,t6,c6);
         v[1]=_mm512_xor_si512(v[1],v[0]);
         bf!(2,3,8);
         bf!(4,5,9);
@@ -5494,7 +5553,7 @@ pub(crate) unsafe fn rows_raw7_s8(ptr: *mut F128, t: &[F128; 15], hint: u8) -> b
             (0, false) => rows_raw7_s8_impl::<0, 0>(ptr, &p),
             (0, true) => rows_raw7_s8_impl::<0, 1>(ptr, &p),
             (1, false) => rows_raw7_s8_impl::<1, 0>(ptr, &p),
-            (1, true) => rows_raw7_s8_impl::<1, 1>(ptr, &p),
+            (1, true) => rows_raw7_s8_impl::<3, 1>(ptr, &p),
             (_, false) => rows_raw7_s8_impl::<2, 0>(ptr, &p),
             (_, true) => rows_raw7_s8_impl::<2, 1>(ptr, &p),
         }

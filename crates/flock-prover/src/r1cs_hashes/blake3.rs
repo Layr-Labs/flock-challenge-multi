@@ -3123,7 +3123,7 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             let ab1_hole = ab1_hole && ab_block_bytes == 29 * 64;
             let root_addr = unsafe { root_storage.as_mut_ptr().add(root_offset) } as usize;
             static TILE_COLS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let tile_cols = || std::env::var("FLOCK_WITNESS_SEED_TILE_COLS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|matches!(n,8|16|32|64)).unwrap_or(16);
+            let tile_cols = || std::env::var("FLOCK_WITNESS_SEED_TILE_COLS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|matches!(n,8|16|32|64)).unwrap_or(8);
             let window_tile_cols = if flock_core::sl2_env_live() { tile_cols() } else { *TILE_COLS.get_or_init(tile_cols) };
             let merge_prefix=flock_core::sl2_env_set!("FLOCK_WITNESS_SEED_MERGE_PREFIX");
             let window_tile_enabled=!flock_core::sl2_env_set!("FLOCK_NO_WITNESS_SEED_TILE");
