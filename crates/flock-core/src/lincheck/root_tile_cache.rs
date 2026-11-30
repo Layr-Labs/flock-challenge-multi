@@ -38,21 +38,32 @@ pub struct RootTileCache {
     pair_generator: Option<RootPairGenerator>,
     stage_generator: Option<unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8)>,
     fold_generator: Option<unsafe fn(u64, usize, *mut u8)>,
+    expand_header: Option<unsafe fn(*const u8, *mut u8)>,
+    stored_fold_generator: Option<unsafe fn(*const u8, *mut u8)>,
 }
 
 pub const SHIFT_FREE_BLOCKS: usize = 13 + 3 * 56;
 
-/// Raw read-only view of witness-produced word-major root tiles: `tiles`
-/// tiles of 176 groups x 512 bytes; group `g` of tile `t` starts at
-/// `base + (t * 176 + g) * 512`, octa `o` of that group at `+ o * 64`.
+/// The input groups occupy 14 x 512 bytes; a canonical tile has 176 groups.
+pub const INPUT_HEADER_BYTES: usize = 14 * 512;
+
+/// Read-only witness view. A stored tile starts at base + t * stored_tile_bytes().
+/// Compact views expand into a separate aligned canonical tile for dense readers.
 #[derive(Clone, Copy, Debug)]
 pub struct WitnessTileView {
     pub base: usize,
+    pub expand_header: Option<unsafe fn(*const u8, *mut u8)>,
     pub tiles: usize,
     pub cross_quarter: bool,
     pub generator: Option<(u64, unsafe fn(u64, usize, *mut u8))>,
     pub pair_generator: Option<RootPairGenerator>,
     pub stage_generator: Option<unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8)>,
+}
+
+impl WitnessTileView {
+    pub fn stored_tile_bytes(&self) -> usize {
+        if self.expand_header.is_some() { INPUT_HEADER_BYTES } else { 176 * 512 }
+    }
 }
 
 #[repr(align(64))]
@@ -175,7 +186,7 @@ fn prepare(
             cross_quarter: false,
             z_elided: false,
             generator: None,
-            pair_generator: None, stage_generator: None, fold_generator: None,
+            pair_generator: None, stage_generator: None, fold_generator: None, expand_header: None, stored_fold_generator: None,
         },
         folded,
     )
@@ -216,14 +227,33 @@ impl RootTileCache {
     /// Every producer must have joined and executed SFENCE before this call.
     /// The later RootFoldSource must use the same witness and root ordering.
     pub unsafe fn from_witness_storage(storage: Vec<F128>, compressions: usize) -> Self {
+        Self::from_storage(storage, compressions, 176 * 512)
+    }
+
+    fn from_storage(storage: Vec<F128>, compressions: usize, tile_bytes: usize) -> Self {
         let storage = PooledStorage(storage);
         assert!(compressions > 0 && compressions.is_multiple_of(64));
         let tiles = compressions / 64;
         let blocks = 176;
-        let fields = tiles.checked_mul(blocks).unwrap().checked_mul(32).unwrap();
+        let fields = tiles.checked_mul(tile_bytes / core::mem::size_of::<F128>()).unwrap();
         let offset = storage.0.as_ptr().align_offset(64);
         assert!(offset <= 3 && offset.checked_add(fields).unwrap() <= storage.0.len());
-        Self { storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None }
+        Self { storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None, expand_header: None, stored_fold_generator: None }
+    }
+
+    /// Adopt the fourteen input groups of each ranked cross-quarter tile.
+    ///
+    /// # Safety
+    /// All 4096 aligned headers must be initialized and fenced. Both callbacks
+    /// must read only one header, retain no pointers and completely initialize
+    /// the disjoint aligned output (176 dense or 181 shift-free groups).
+    pub unsafe fn from_input_headers(storage: Vec<F128>, dense: unsafe fn(*const u8, *mut u8),
+        shift_free: unsafe fn(*const u8, *mut u8)) -> Self {
+        let mut cache = Self::from_storage(storage, 1 << 18, INPUT_HEADER_BYTES);
+        cache.cross_quarter = true;
+        cache.expand_header = Some(dense);
+        cache.stored_fold_generator = Some(shift_free);
+        cache
     }
 
     /// Exact ranked root tiles generated into consumer-local scratch.
@@ -243,7 +273,7 @@ impl RootTileCache {
         Self {
             storage: PooledStorage(Vec::new()), offset: 0, tiles: 4096,
             blocks: 176, word_major: true, fixed_roots: true,
-            cross_quarter: true, z_elided: false, generator: Some((seed, generate)), pair_generator, stage_generator: None, fold_generator: None,
+            cross_quarter: true, z_elided: false, generator: Some((seed, generate)), pair_generator, stage_generator: None, fold_generator: None, expand_header: None, stored_fold_generator: None,
         }
     }
 
@@ -270,6 +300,17 @@ impl RootTileCache {
         self.fold_generator = Some(generate);
     }
 
+    /// Generate shift-free LINcheck rows from this proof's stored inputs.
+    ///
+    /// # Safety
+    /// Given an aligned canonical 176-group input tile, the callback must
+    /// initialize all 181 groups of the disjoint, aligned destination tile.
+    /// It must preserve the circuit's selected root bits and retain no pointers.
+    pub unsafe fn set_stored_fold_generator(&mut self, generate: unsafe fn(*const u8, *mut u8)) {
+        assert!(self.generator.is_none() && self.expand_header.is_none() && self.cross_quarter && self.fixed_roots && self.blocks == 176);
+        self.stored_fold_generator = Some(generate);
+    }
+
     /// Record that the producer skipped z stores for some covered compressions.
     pub fn mark_z_elided(&mut self) {
         assert!(self.fixed_roots && self.word_major);
@@ -283,6 +324,7 @@ impl RootTileCache {
     /// Word-major witness tile view (witness-born caches only).
     pub fn witness_view(&self) -> Option<WitnessTileView> {
         (self.fixed_roots && self.word_major && self.blocks == 176).then(|| WitnessTileView {
+            expand_header: self.expand_header,
             base: self.storage.0.as_ptr() as usize + self.offset * core::mem::size_of::<F128>(),
             tiles: self.tiles,
             cross_quarter: self.cross_quarter,
@@ -300,26 +342,26 @@ impl RootTileCache {
     /// Expensive diagnostic oracle: compare every cache byte, including tail
     /// padding, with canonical-witness capture at the same root geometry.
     pub fn assert_matches_witness(&self, z: &[F128], k_log: usize, plan: &LinearFoldPlan) {
-        if let Some((seed, generate)) = self.generator {
-            let mut storage = crate::scratch::take_f128(self.tiles * 176 * 32 + 3);
-            let offset = storage.as_ptr().align_offset(64);
-            assert!(offset <= 3);
-            unsafe {
-                let base = storage.as_mut_ptr().add(offset).cast::<u8>();
-                for tile in 0..self.tiles {
-                    generate(seed, tile, base.add(tile * 176 * 512));
-                }
-                let cache = Self::from_cross_quarter_witness_storage(storage, self.tiles * 64);
-                cache.assert_matches_witness(z, k_log, plan);
-            }
-            return;
-        }
+        // Materialize one canonical tile at a time for this diagnostic.
+        let mut scratch = (self.generator.is_some() || self.expand_header.is_some())
+            .then(Box::<[Block; 176]>::new_uninit);
         let splice = RootSplicePlan::new(plan, 1 << k_log).expect("root splice geometry");
         let (reference, _) = prepare(&splice, z, 1 << k_log,
             &|_| [F128::ZERO; 8], self.word_major);
         assert_eq!(self.tiles, reference.tiles);
         assert_eq!(self.blocks + usize::from(self.fixed_roots), reference.blocks);
         for tile in 0..self.tiles {
+            let actual_tile = scratch.as_mut().map(|buffer| unsafe {
+                let out = buffer.as_mut_ptr().cast::<u8>();
+                if let Some((seed, generate)) = self.generator {
+                    generate(seed, tile, out);
+                } else {
+                    let input = self.storage.0.as_ptr().add(self.offset).cast::<u8>();
+                    self.expand_header.unwrap()(input.add(tile * INPUT_HEADER_BYTES), out);
+                }
+                // Either provider initialized all 176 blocks.
+                buffer.assume_init_ref()
+            });
             for block in 0..self.blocks {
                 let source = block + usize::from(self.fixed_roots && block >= 14);
                 let mut expected = reference.block(tile * reference.blocks + source).0;
@@ -336,7 +378,8 @@ impl RootTileCache {
                         }
                     }
                 }
-                assert_eq!(self.block(tile * self.blocks + block).0, expected,
+                let actual = actual_tile.map_or_else(|| self.block(tile * self.blocks + block), |t| &t[block]);
+                assert_eq!(actual.0, expected,
                     "root cache tile {tile}, block {block}");
             }
         }
@@ -344,7 +387,7 @@ impl RootTileCache {
 
     #[inline(always)]
     fn block(&self, index: usize) -> &Block {
-        assert!(self.generator.is_none());
+        assert!(self.generator.is_none() && self.expand_header.is_none());
         assert!(index < self.tiles * self.blocks);
         // SAFETY: prepare initializes every block, and from_witness_storage
         // requires the same initialization before publication. The live
@@ -455,10 +498,20 @@ impl RootTileCache {
         let tail1 = TAIL1.map_or(0, |m| m * word_batch * rayon::current_num_threads().max(1));
         let tiles_per_worker = self.tiles.div_ceil(rayon::current_num_threads().max(1));
         let workers = self.tiles.div_ceil(tiles_per_worker);
-        let shift_free = self.fold_generator.is_some();
-        let (fold_blocks, fold_gen) = match (self.fold_generator, self.generator) {
-            (Some(g), Some((seed, _))) => (SHIFT_FREE_BLOCKS, Some((seed, g))),
-            _ => (self.blocks, self.generator),
+        let shift_free = self.fold_generator.is_some() || self.stored_fold_generator.is_some();
+        let fold_blocks = if shift_free { SHIFT_FREE_BLOCKS } else { self.blocks };
+        let fold_gen = self.generator.map(|(seed, generate)| (seed, self.fold_generator.unwrap_or(generate)));
+        let uses_scratch = fold_gen.is_some() || self.stored_fold_generator.is_some();
+        let source_tile_bytes = if self.expand_header.is_some() { INPUT_HEADER_BYTES } else { self.blocks * 512 };
+        // Input headers, dense roots and shift-free scratch have different strides.
+        let generate_tile = |tile: usize, out: *mut u8| unsafe {
+            if let Some((seed, generate)) = fold_gen {
+                generate(seed, tile, out);
+            } else {
+                let start = self.storage.0.as_ptr().add(self.offset).cast::<u8>();
+                self.stored_fold_generator.expect("stored tile generator")(
+                    start.add(tile * source_tile_bytes), out);
+            }
         };
         let stride = fold_blocks * 1024;
         #[cfg(not(test))]
@@ -487,7 +540,7 @@ impl RootTileCache {
                 crate::rstrace::evd("rf:w0", worker as u32);
                 // MaybeUninit bytes require no initialization; each live tile
                 // is fully overwritten by the checked generator before read.
-                let mut generated = fold_gen.map(|_| unsafe {
+                let mut generated = uses_scratch.then(|| unsafe {
                     Box::<GeneratedTiles>::new_uninit().assume_init()
                 });
                 let mut mats = [0u64; 128];
@@ -532,10 +585,10 @@ impl RootTileCache {
                         let tile = lo;
                         let count = (hi - lo).min(word_batch);
                         lo += count;
-                        let source = if let Some((seed, generate)) = fold_gen {
-                            let base = generated.as_mut().unwrap().0.as_mut_ptr().cast::<u8>();
+                        let source = if let Some(scratch) = generated.as_mut() {
+                            let base = scratch.0.as_mut_ptr().cast::<u8>();
                             for slot in 0..count {
-                                unsafe { generate(seed, tile + slot, base.add(slot * fold_blocks * 512)); }
+                                generate_tile(tile + slot, unsafe { base.add(slot * fold_blocks * 512) });
                             }
                             base.cast_const()
                         } else {
@@ -585,9 +638,9 @@ impl RootTileCache {
                     }
                     let tile = lo;
                     lo += 1;
-                    let generated_base = fold_gen.map(|(seed, generate)| {
-                        let base = generated.as_mut().unwrap().0.as_mut_ptr().cast::<u8>();
-                        unsafe { generate(seed, tile, base); }
+                    let generated_base = generated.as_mut().map(|scratch| {
+                        let base = scratch.0.as_mut_ptr().cast::<u8>();
+                        generate_tile(tile, base);
                         base
                     });
                     for t in 0..DIRECT_FOLD_TILE_STRIPES {

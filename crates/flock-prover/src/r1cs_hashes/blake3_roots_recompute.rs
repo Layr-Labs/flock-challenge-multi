@@ -323,9 +323,8 @@ fn roots_only_matches_production_stripes() {
                     );
                     for lane in 0..8 {
                         let reference_base = base + compression_lane_offset(lane, cross);
-                        build_octa_witness_ab_stream_ranked_closed(
-                            init,
-                            reference_base,
+                        build_octa_witness_ab_stream_ranked(
+                            OctaInputs::Closed { init, base: reference_base },
                             z.0.as_mut_ptr(),
                             a.0.as_mut_ptr(),
                             b.0.as_mut_ptr(),
@@ -1245,6 +1244,50 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
     }
 }
 
+#[inline(always)]
+unsafe fn prepare_stored_pair(tile: *const u8, pair: usize) -> Prepared16 {
+    use crate::r1cs_hashes::blake3::blake3_zregen::imp::tile_inputs;
+
+    let words = unsafe { tile_inputs(tile, 2 * pair) };
+    Prepared16 {
+        cv: words.cv,
+        message: words.message,
+        counter_lo: words.counter_lo,
+        counter_hi: words.counter_hi,
+        block_len: dup16(64),
+        flags: dup16(11),
+    }
+}
+
+pub(crate) fn stored_shift_free_enabled() -> bool {
+    shift_free_enabled() && direct_plan_valid()
+}
+
+/// # Safety
+/// Read a live aligned 14-group header and initialize all 176 canonical
+/// output groups in a separate, aligned worker tile.
+pub(crate) unsafe fn expand_input_header(header: *const u8, out: *mut u8) {
+    for pair in 0..4 {
+        unsafe {
+            let input = prepare_stored_pair(header, pair);
+            recompute_pair_tile_inline::<false>(&input, out.add(pair * 128),
+                core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut());
+        }
+    }
+}
+
+/// # Safety
+/// Read the fourteen input groups with validated block metadata and write one
+/// complete shift-free tile. Both pointers are aligned to 64 bytes and disjoint.
+pub(crate) unsafe fn generate_stored_tile_sf(tile: *const u8, out: *mut u8) {
+    for pair in 0..4 {
+        unsafe {
+            let prepared = prepare_stored_pair(tile, pair);
+            recompute_pair_tile_sf(&prepared, out.add(pair * 128));
+        }
+    }
+}
+
 /// # Safety
 pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
     #[repr(C,align(64))] struct StackAnchor([u8;64]);
@@ -1289,13 +1332,31 @@ mod shift_free_validation {
     fn shift_free_tile_matches_dense_roots() {
         assert_eq!(SF_BLOCKS, 181);
         let mut dense = Box::new(Tile([0xa5; 176 * 512]));
+        #[repr(align(64))]
+        struct Header([u8; flock_core::lincheck::INPUT_HEADER_BYTES]);
+        let mut header = Box::new(Header([0; flock_core::lincheck::INPUT_HEADER_BYTES]));
+        let mut rebuilt = Box::new(Tile([0x7e; 176 * 512]));
         let mut sf = Box::new(SfTile([0x5a; SF_BLOCKS * 512]));
+        let mut stored = Box::new(SfTile([0xc3; SF_BLOCKS * 512]));
         for seed in [0u64, 0x1234_5678_9abc_def0, u64::MAX] {
             for tile in [0usize, 1, 3, 4, 31, 127, 1024, 2047, 4095] {
                 unsafe {
                     generate_tile16_inline(seed, tile, dense.0.as_mut_ptr());
+                    let n = header.0.len();
+                    header.0.copy_from_slice(&dense.0[..n]);
+                    // Only bit zero of each low word in group 13 belongs to
+                    // the counter. Raw headers retain unrelated ring bits here.
+                    for row in header.0[13*512..].chunks_exact_mut(64) {
+                        for (i, byte) in row.iter_mut().enumerate() {
+                            *byte ^= if i < 32 && i % 4 == 0 { 0xfe } else { 0xff };
+                        }
+                    }
+                    expand_input_header(header.0.as_ptr(), rebuilt.0.as_mut_ptr());
+                    assert_eq!(rebuilt.0.as_slice(), dense.0.as_slice());
+                    generate_stored_tile_sf(header.0.as_ptr(), stored.0.as_mut_ptr());
                     generate_tile16_sf(seed, tile, sf.0.as_mut_ptr());
                 }
+                assert_eq!(stored.0.as_slice(), sf.0.as_slice(), "seed {seed:x} tile {tile}");
                 for c in 0..64 {
                     for r in 0..DIRECT_BITS {
                         let d = (bits(&dense.0, r / 64, c) >> (r % 64)) & 1;
