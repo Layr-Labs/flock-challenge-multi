@@ -2808,6 +2808,12 @@ fn gl2_octa_epoch_claims(groups: usize) -> Option<(&'static [OctaClaim], usize)>
     (epoch < 1 << 31).then_some((&claims[..], epoch))
 }
 
+/// Two-octas-per-ZMM ranked producer (compact window route). Default ON;
+/// `FLOCK_NO_OCTA2=1` restores one octa per call. Read once.
+#[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vl",target_feature="avx512vbmi",target_feature="avx512vbmi2",target_feature="gfni",target_feature="vpclmulqdq"))]
+static OCTA2_ON: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OCTA2").is_none());
+
 /// `FLOCK_NO_WITNESS_OCTA_CLAIM=1` restores the fixed parity split in the
 /// same binary. Read once per process.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
@@ -3162,6 +3168,18 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                 let ab_pend_on = cfg!(all(target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni")) && *blake3_witgen8::SB1_DEFER_ON;
                 let mut ab_pend = core::mem::MaybeUninit::new(blake3_witgen8::AbPend::new());
                 let tc2_on = ab_pend_on && ab1_hole && ab_block_bytes == 29 * 64 && blake3_witgen8::tc2_layout_active();
+                // Two-octas-per-ZMM producer (compact window route only): a
+                // second, disjoint scratch set for the paired octa.
+                #[cfg(all(target_feature="avx512vl",target_feature="avx512vbmi2"))]
+                let pair_on = compact_tile && *OCTA2_ON;
+                #[cfg(not(all(target_feature="avx512vl",target_feature="avx512vbmi2")))]
+                let pair_on = false;
+                let mut input2=core::mem::MaybeUninit::<OctaInput>::uninit();
+                let input_base2=input2.as_mut_ptr().cast::<F128>();
+                let mut saved_prefix2=core::mem::MaybeUninit::<[F128;32]>::uninit();let prefix_base2=saved_prefix2.as_mut_ptr().cast::<F128>();
+                if pair_on { unsafe{input_base2.write_bytes(0,8*window_tile_cols);} }
+                let mut stage2 = core::mem::MaybeUninit::<[AbWinLine; STAGE_LINES]>::uninit();
+                let mut ab_pend2 = core::mem::MaybeUninit::new(blake3_witgen8::AbPend::new());
                 // Group g owns r=2g and r=2g+1 across every q/k input.
                 // Each octa spans four quarters and adjacent k values. Root
                 // storage follows physical octa order, so each writer still
@@ -3174,7 +3192,60 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                     (None, Some(claims), Some(_)) => OctaOrder::Shared(&claims[group]),
                     _ => OctaOrder::Parity(role),
                 };
-                for kpair in octas {
+                let mut octas = octas;
+                while let Some(kpair) = octas.next() {
+                    #[cfg(all(target_feature="avx512vl",target_feature="avx512vbmi2"))]
+                    if pair_on && let Some(kpair2) = octas.next() {
+                        let bases = [(2 * kpair) * 1024 + group, (2 * kpair2) * 1024 + group];
+                        // SAFETY: as for the single-octa body below, for each of
+                        // the two claimed octas; their z/a/b spans, compact AB
+                        // rows, inputs, prefixes, stages and pending windows are
+                        // disjoint.
+                        unsafe {
+                            if tc2_on {
+                                (*ab_pend.as_mut_ptr()).tc2_base = (ab_addr as *mut u8).add(
+                                    flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(bases[0])));
+                                (*ab_pend2.as_mut_ptr()).tc2_base = (ab_addr as *mut u8).add(
+                                    flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(bases[1])));
+                            }
+                            let sc_a=windows.as_ref().map(|window|blake3_witgen8::SeedWindowContext{window,input:input_base,prefix:prefix_base,kpair,merge_prefix});
+                            let sc_b=windows.as_ref().map(|window|blake3_witgen8::SeedWindowContext{window,input:input_base2,prefix:prefix_base2,kpair:kpair2,merge_prefix});
+                            macro_rules! mk_proj {($base:expr,$sc:expr,$inp:expr,$stg:expr,$pend:expr)=>{blake3_witgen8::StreamProj {
+                                compact_z_tile_words: window_tile_cols*4, seed_window: $sc,
+                                cross_quarter: true,
+                                compact_z: ($inp).cast::<u32>(),
+                                elide_z: elide_z,
+                                stage: $stg,
+                                out: (ab_addr as *mut u8).add(if ab1_hole {
+                                    flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset($base)
+                                } else {
+                                    $base * ab_block_bytes
+                                }),
+                                out_stride: ab_block_bytes,
+                                out_bias: 2 * 64,
+                                ab_pend: if ab_pend_on { $pend } else { core::ptr::null_mut() },
+                                inv_table,
+                                plan: win_plan,
+                                one_rows_elided: true,
+                                w30_elided: true,
+                            }}}
+                            let proj_a = mk_proj!(bases[0], sc_a.as_ref(), input_base, stage.as_mut_ptr().cast::<u32>(), ab_pend.as_mut_ptr());
+                            let proj_b = mk_proj!(bases[1], sc_b.as_ref(), input_base2, stage2.as_mut_ptr().cast::<u32>(), ab_pend2.as_mut_ptr());
+                            let fo = [bases[0] * F128_PER_BLOCK, bases[1] * F128_PER_BLOCK];
+                            macro_rules! emit_window2 {($cols:literal)=>{blake3_witgen8::build_two_octas_witness_ab_stream_ranked_window::<$cols>(init,
+                                bases[0],z_base.add(fo[0]).cast::<u32>(),(a_addr as *mut F128).add(fo[0]).cast::<u32>(),(b_addr as *mut F128).add(fo[0]).cast::<u32>(),proj_a,
+                                bases[1],z_base.add(fo[1]).cast::<u32>(),(a_addr as *mut F128).add(fo[1]).cast::<u32>(),(b_addr as *mut F128).add(fo[1]).cast::<u32>(),proj_b,
+                                preps.get())};}
+                            match window_tile_cols {8=>emit_window2!(8),16=>emit_window2!(16),32=>emit_window2!(32),_=>emit_window2!(64)}
+                            #[cfg(target_feature = "avx512f")]
+                            if ab_pend_on { blake3_witgen8::flush_ab_pend(ab_pend.as_mut_ptr()); blake3_witgen8::flush_ab_pend(ab_pend2.as_mut_ptr()); }
+                            if let Some(target) = target {
+                                target.octa_done(kpair);
+                                target.octa_done(kpair2);
+                            }
+                        }
+                        continue;
+                    }
                     let base = (2 * kpair) * 1024 + group;
                     let field_offset = base * F128_PER_BLOCK;
                     let physical_base = group * 256 + kpair * 8;
