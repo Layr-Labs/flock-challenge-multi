@@ -7,24 +7,50 @@
 //! is 512 rows of each. In a full window block, qword `8g + j` holds byte `j`
 //! of row-group `g` for the eight compressions (byte `lane` of the qword).
 //!
-//! * **A** stream: blocks 0..=30 of every octa, 512 bytes each, octas
-//!   contiguous ([`A_OCTA_BYTES`] apart). Window 31 of A is zero and has no
-//!   block.
-//! * **B** stream: windows 2..=29 only, [`B_WINDOW_BYTES`] each, octas
-//!   contiguous ([`B_OCTA_BYTES`] apart). The BLAKE3 circuit fixes some B
-//!   bytes to `0xff` for every input ([`B_KNOWN_ONES`]); such a qword is all
-//!   ones in every octa and is not stored. Each half of a window (row-groups
-//!   `4h..4h + 4`) keeps its live qwords in ascending order in
-//!   [`B_HALF_SLOTS`] slots, zero-padded at the end.
+//! * **A** stream: blocks 0..=29 (512 bytes each) plus row-group 0 of block 30
+//!   (64 bytes; row-groups 1..=7 of window 30 and all of window 31 are zero in
+//!   every compression), octas contiguous ([`A_OCTA_BYTES`] apart).
+//! * **B** stream: windows 2..=29 only, tightly packed with no zero padding
+//!   ([`B_WIN_BYTES`] each, starting at [`B_WIN_OFF`]), octas contiguous
+//!   ([`B_OCTA_BYTES`] apart, 64-byte aligned with a 16-byte tail pad). The
+//!   BLAKE3 circuit fixes some B bytes to `0xff` for every input
+//!   ([`B_KNOWN_ONES`]); such a qword is all ones in every octa and is not
+//!   stored.
 
-/// Bytes of one octa in the A stream (31 blocks).
-pub const A_OCTA_BYTES: usize = 31 * 512;
-/// Live qword slots per half window of B.
-pub const B_HALF_SLOTS: usize = 25;
-/// Bytes of one B window (two halves).
-pub const B_WINDOW_BYTES: usize = 2 * B_HALF_SLOTS * 8;
-/// Bytes of one octa in the B stream (windows 2..=29).
-pub const B_OCTA_BYTES: usize = 28 * B_WINDOW_BYTES;
+/// Bytes of one octa in the A stream (30 full blocks + 64-byte row-group 0 of block 30).
+pub const A_OCTA_BYTES: usize = 30 * 512 + 64;
+/// Number of live qword slots stored for each B window `w` (`[w - 2]`, `w` in 2..=29).
+pub const B_WIN_SLOTS: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut w = 2;
+    while w < 30 {
+        t[w - 2] = 64 - B_KNOWN_ONES[w].count_ones() as usize;
+        w += 1;
+    }
+    t
+};
+/// Stored byte length of each B window `w` (`[w - 2]`, `w` in 2..=29).
+pub const B_WIN_BYTES: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut i = 0;
+    while i < 28 {
+        t[i] = 8 * B_WIN_SLOTS[i];
+        i += 1;
+    }
+    t
+};
+/// Byte offset of each B window `w` inside one octa (`[w - 2]`, `[28]` = total live bytes 10,864).
+pub const B_WIN_OFF: [usize; 29] = {
+    let mut t = [0usize; 29];
+    let mut i = 0;
+    while i < 28 {
+        t[i + 1] = t[i] + B_WIN_BYTES[i];
+        i += 1;
+    }
+    t
+};
+/// Bytes of one octa in the B stream (windows 2..=29 tightly packed, padded to 64B = 10,880 B).
+pub const B_OCTA_BYTES: usize = (B_WIN_OFF[28] + 63) & !63;
 
 /// Bit `8g + j` set: byte `j` of row-group `g` of B's window `w` is `0xff` in
 /// every compression (a constant-one wire of the BLAKE3 circuit). Windows 0,
@@ -85,13 +111,13 @@ pub const fn b_group(w: usize, g: usize) -> BGroup {
     // One contiguous run.
     assert!(n == 0 || (live as u32) == (((1u32 << n) - 1) << j0));
     let mut slot = 0u8;
-    let mut k = 4 * (g / 4);
+    let mut k = 0;
     while k < g {
         slot += 8 - (((B_KNOWN_ONES[w] >> (8 * k)) & 0xff) as u8).count_ones() as u8;
         k += 1;
     }
-    assert!(slot as usize + n as usize <= B_HALF_SLOTS);
-    BGroup { slot: (B_HALF_SLOTS * (g / 4)) as u8 + slot, n, j0 }
+    assert!(slot as usize + n as usize <= 50);
+    BGroup { slot, n, j0 }
 }
 
 /// `B_GROUPS[w - 2][g]` = [`b_group`]`(w, g)`.
@@ -109,10 +135,10 @@ pub const B_GROUPS: [[BGroup; 8]; 28] = {
     t
 };
 
-/// `B_SLOT_Q[w - 2][s]`: the in-half qword index `8m + j` (0..32) stored in
-/// slot `s` of the window (`s / 25` is the half), or `0xff` for a zero pad.
-pub const B_SLOT_Q: [[u8; 2 * B_HALF_SLOTS]; 28] = {
-    let mut t = [[0xffu8; 2 * B_HALF_SLOTS]; 28];
+/// `B_SLOT_Q[w - 2][s]`: the full-window qword index `8g + j` (0..64) stored in
+/// packed slot `s` (`0..B_WIN_SLOTS[w - 2]`) of window `w`, or `0xff` past the end.
+pub const B_SLOT_Q: [[u8; 50]; 28] = {
+    let mut t = [[0xffu8; 50]; 28];
     let mut w = 2;
     while w < 30 {
         let mut g = 0;
@@ -120,7 +146,7 @@ pub const B_SLOT_Q: [[u8; 2 * B_HALF_SLOTS]; 28] = {
             let d = b_group(w, g);
             let mut i = 0;
             while i < d.n {
-                t[w - 2][(d.slot + i) as usize] = (8 * (g % 4)) as u8 + d.j0 + i;
+                t[w - 2][(d.slot + i) as usize] = (8 * g) as u8 + d.j0 + i;
                 i += 1;
             }
             g += 1;
@@ -133,7 +159,7 @@ pub const B_SLOT_Q: [[u8; 2 * B_HALF_SLOTS]; 28] = {
 /// Expand one stored B window to its full 512-byte block (known-one qwords
 /// restored). Reference / diagnostics only.
 pub fn b_window_expand(w: usize, stored: &[u8]) -> [u8; 512] {
-    assert_eq!(stored.len(), B_WINDOW_BYTES);
+    assert_eq!(stored.len(), B_WIN_BYTES[w - 2]);
     let mut block = [0xffu8; 512];
     for g in 0..8 {
         let d = b_group(w, g);
@@ -146,11 +172,11 @@ pub fn b_window_expand(w: usize, stored: &[u8]) -> [u8; 512] {
     block
 }
 
-/// Store one full 512-byte B block of window `w` in its stream form. Panics
-/// if a known-one qword is not all ones. Reference / tests only.
-pub fn b_window_compact(w: usize, block: &[u8]) -> [u8; B_WINDOW_BYTES] {
+/// Store one full 512-byte B block of window `w` in its tightly packed stream
+/// form. Panics if a known-one qword is not all ones. Reference / tests only.
+pub fn b_window_compact(w: usize, block: &[u8]) -> Vec<u8> {
     assert_eq!(block.len(), 512);
-    let mut stored = [0u8; B_WINDOW_BYTES];
+    let mut stored = vec![0u8; B_WIN_BYTES[w - 2]];
     for q in 0..64 {
         if (B_KNOWN_ONES[w] >> q) & 1 == 1 {
             assert!(block[8 * q..8 * q + 8].iter().all(|b| *b == 0xff), "B window {w} qword {q} is not all ones");
@@ -172,25 +198,28 @@ mod tests {
 
     #[test]
     fn layout_is_a_bijection_on_live_qwords() {
+        assert_eq!(B_WIN_OFF[28], 10_864);
+        assert_eq!(B_OCTA_BYTES, 10_880);
         let mut live_total = 0;
         for w in 2..30 {
-            let mut seen = [false; 2 * B_HALF_SLOTS];
+            let nslots = B_WIN_SLOTS[w - 2];
+            let mut seen = vec![false; nslots];
             for g in 0..8 {
                 let d = b_group(w, g);
-                assert_eq!(d.slot as usize / B_HALF_SLOTS, g / 4, "group stays in its half");
                 for i in 0..d.n as usize {
                     let s = d.slot as usize + i;
                     assert!(!seen[s], "slot reused w={w} g={g}");
                     seen[s] = true;
-                    assert_eq!(B_SLOT_Q[w - 2][s] as usize, 8 * (g % 4) + d.j0 as usize + i);
+                    assert_eq!(B_SLOT_Q[w - 2][s] as usize, 8 * g + d.j0 as usize + i);
                     assert_eq!((B_KNOWN_ONES[w] >> (8 * g + d.j0 as usize + i)) & 1, 0);
                 }
                 live_total += d.n as usize;
             }
-            for (s, used) in seen.iter().enumerate() {
-                assert_eq!(B_SLOT_Q[w - 2][s] == 0xff, !used);
+            assert!(seen.iter().all(|u| *u));
+            for s in nslots..50 {
+                assert_eq!(B_SLOT_Q[w - 2][s], 0xff);
             }
-            assert_eq!(seen.iter().filter(|u| **u).count(), 64 - B_KNOWN_ONES[w].count_ones() as usize);
+            assert_eq!(nslots, 64 - B_KNOWN_ONES[w].count_ones() as usize);
         }
         assert_eq!(live_total, 28 * 64 - 434);
         // Round trip.
