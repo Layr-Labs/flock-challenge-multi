@@ -2233,7 +2233,26 @@ pub(crate) unsafe fn ab_pend_one<const TC2: bool>(p: *mut AbPend, j: usize) {
         let v = _mm512_load_si512((*p).v.as_ptr().add(j).cast());
         let rows = if TC2 { tc2_lane_offset(j) } else { compression_lane_offset(j, (*p).cq) };
         _mm512_stream_si512((*p).base.add(rows * (*p).stride).cast(), v);
+        // Write-bandwidth measurement: stream the same line a second time
+        // into this thread's private 16 MiB ring (never read). Doubles the
+        // stage-1 write traffic of the AB precompute; values unaffected.
+        WB_RING.with(|r| {
+            let (base, off) = r.get();
+            let base = if base == 0 {
+                let v: Vec<u8> = vec![0u8; WB_RING_BYTES + 64];
+                let b = (v.leak().as_mut_ptr() as usize + 63) & !63;
+                b
+            } else {
+                base
+            };
+            _mm512_stream_si512((base + off) as *mut __m512i, v);
+            r.set((base, (off + 64) & (WB_RING_BYTES - 1)));
+        });
     }
+}
+const WB_RING_BYTES: usize = 16 << 20;
+thread_local! {
+    static WB_RING: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
 }
 /// Stream every pending line (end of an octa); a no-op when nothing is pending.
 #[cfg(target_feature = "avx512f")]

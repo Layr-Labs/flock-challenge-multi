@@ -5636,7 +5636,7 @@ impl AdditiveNttF128 {
                     }
                     crate::rstrace::evd("dp:claim", i as u32);
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-                    if dsteal != 0 && i + 2 * n_pairs >= n_subs {
+                    if dsteal != 0 && i + 3 * n_pairs >= n_subs {
                         use std::sync::atomic::Ordering;
                         let w = &dsteal_words[slot];
                         let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
