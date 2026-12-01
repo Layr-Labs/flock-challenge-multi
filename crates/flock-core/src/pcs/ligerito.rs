@@ -4017,7 +4017,7 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
     t2: F128,
     t3: F128,
 ) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_low_lhs, ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     unsafe {
         let ta = _mm512_broadcast_i32x4(_mm_set_epi64x(t0.hi as i64, t0.lo as i64));
@@ -4026,14 +4026,24 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
         let td = _mm512_broadcast_i32x4(_mm_set_epi64x(t3.hi as i64, t3.lo as i64));
         let tv = _mm512_mask_blend_epi64(0xF0, ta, tb);
         let tw = _mm512_mask_blend_epi64(0xF0, tc, td);
-        let tv_x64 = ghash_shift64_x4(tv);
-        let tw_x64 = ghash_shift64_x4(tw);
+        let low = (t0.hi | t1.hi | t2.hi | t3.hi) == 0;
+        let (tv_x64, tw_x64) = if low {
+            (tv, tw)
+        } else {
+            (ghash_shift64_x4(tv), ghash_shift64_x4(tw))
+        };
         let v0 = _mm512_loadu_si512(p as *const __m512i);
         let v1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
         let s0 = _mm512_xor_si512(v0, _mm512_shuffle_i64x2::<0xB1>(v0, v0));
         let s1 = _mm512_xor_si512(v1, _mm512_shuffle_i64x2::<0xB1>(v1, v1));
-        let m0 = ghash_mul_x4_split(s0, tv, tv_x64);
-        let m1 = ghash_mul_x4_split(s1, tw, tw_x64);
+        let (m0, m1) = if low {
+            (ghash_mul_x4_low_lhs(tv, s0), ghash_mul_x4_low_lhs(tw, s1))
+        } else {
+            (
+                ghash_mul_x4_split(s0, tv, tv_x64),
+                ghash_mul_x4_split(s1, tw, tw_x64),
+            )
+        };
         _mm512_storeu_si512(
             p as *mut __m512i,
             _mm512_mask_blend_epi64(0x33, _mm512_xor_si512(v0, m0), s0),
@@ -4049,19 +4059,29 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
 #[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn transpose_butterfly_blocks_bsh2_pair(p: *mut F128, t0: F128, t1: F128) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_low_lhs, ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     unsafe {
         let tb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(t0.hi as i64, t0.lo as i64));
         let tb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(t1.hi as i64, t1.lo as i64));
-        let tb0_x64 = ghash_shift64_x4(tb0);
-        let tb1_x64 = ghash_shift64_x4(tb1);
+        let low = (t0.hi | t1.hi) == 0;
+        let (tb0_x64, tb1_x64) = if low {
+            (tb0, tb1)
+        } else {
+            (ghash_shift64_x4(tb0), ghash_shift64_x4(tb1))
+        };
         let v0 = _mm512_loadu_si512(p as *const __m512i);
         let v1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
         let s0 = _mm512_xor_si512(v0, _mm512_shuffle_i64x2::<0x4E>(v0, v0));
         let s1 = _mm512_xor_si512(v1, _mm512_shuffle_i64x2::<0x4E>(v1, v1));
-        let m0 = ghash_mul_x4_split(s0, tb0, tb0_x64);
-        let m1 = ghash_mul_x4_split(s1, tb1, tb1_x64);
+        let (m0, m1) = if low {
+            (ghash_mul_x4_low_lhs(tb0, s0), ghash_mul_x4_low_lhs(tb1, s1))
+        } else {
+            (
+                ghash_mul_x4_split(s0, tb0, tb0_x64),
+                ghash_mul_x4_split(s1, tb1, tb1_x64),
+            )
+        };
         _mm512_storeu_si512(
             p as *mut __m512i,
             _mm512_mask_blend_epi64(0x0F, _mm512_xor_si512(v0, m0), s0),
@@ -17858,6 +17878,5 @@ mod tests {
         }
     }
 }
-
 
 
