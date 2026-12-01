@@ -1187,7 +1187,7 @@ struct Z3TeqEntry {
 static Z3_TEQ: std::sync::Mutex<Vec<Z3TeqEntry>> = std::sync::Mutex::new(Vec::new());
 
 const Z3_TEQ_MIN_LEN: usize = 5;
-const Z3_TEQ_MAX_LEN: usize = 19;
+const Z3_TEQ_MAX_LEN: usize = 20;
 
 pub(crate) fn z3_teq_prebuild(r: &[F128]) {
     if !z3_teq_enabled() {
@@ -1678,12 +1678,26 @@ fn build_r2_eq_bake_checked(
         } else {
             etop.par_iter().map(|e| scaled(*e)).collect()
         };
+    // Octa-major round two: the odd window of a 16-row set is folded with
+    // matrices scaled by the line-parity weight ratio r/(1+r), r = r_lo[2].
+    let one_plus = F128::ONE + r_lo[2];
+    let a_odd: Vec<kernels::x86_64::R2FoldMats> = if one_plus == F128::ZERO {
+        Vec::new()
+    } else {
+        let rho = r_lo[2] * one_plus.inv();
+        (0..4).map(|g| scaled(rho * s[g])).collect()
+    };
+    // Octa-major round two: B's structurally all-ones bytes are not stored
+    // (`octa_layout`); their fold under each set, once.
+    let b_kappa = kernels::x86_64::octa_r2_b_kappa(&cols, &etop);
     Some(kernels::x86_64::R2EqBake {
         a_mats,
         b_mats,
         b_scale: etop,
         lane: lv,
         canonical_elide: false,
+        a_odd,
+        b_kappa,
     })
 }
 
@@ -2113,7 +2127,7 @@ pub fn uni_skip_round_pair_lookahead_nomat_packed_padded(
         padding,
         None,
         None,
-        false,
+        false, None,
     )
     .0
 }
@@ -2130,6 +2144,7 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
     eq_override: Option<&SplitEqGhash>,
     canon: Option<&[F128]>,
     want_r4: bool,
+    octa: Option<(&[u8], &[u8])>,
 ) -> ((F128, F128, Round3Lookahead), Option<Round4Lookahead>) {
     use rayon::prelude::*;
     crate::rstrace::ev("r2:in", 0);
@@ -2543,6 +2558,89 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_R2_DELTA_IDLE").is_none());
     let mut early_d: Option<(F128, F128, [F128; 6])> = None;
     let mut early_d4: Option<Round4Lookahead> = None;
+    // Octa-major packed streams (`Round1AbInner::set_octa_packed`): one leaf
+    // advances the eight incumbent chunks an octa range spans, lane by lane,
+    // and returns their eq_hi-weighted vector sums in the incumbent's layout.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
+    let octa_leaf = octa.map(|(oa, ob)| {
+        let bk = bake_arg.expect("octa-major packed rows need the baked round-two route");
+        let lw = r4_lv.as_ref().expect("octa-major packed rows need the round-four lookahead");
+        assert!(r2_vec && fast_r2, "octa-major packed rows need the vector-sum baked route");
+        assert!(
+            lw.lv4[0] == lw.lv4[2] && lw.lv4[1] == lw.lv4[3],
+            "octa-major round-four sets need pair-symmetric lane weights"
+        );
+        // Every lane weight carries the same line-parity factor, which
+        // `bk.a_odd` bakes into the odd window's matrices.
+        assert!(
+            bk.a_odd.len() == 4
+                && lw.lv4_odd == [F128::ZERO, lw.lv4[0], F128::ZERO, lw.lv4[1]]
+                && bk.lane[2] * lw.lv4[0] == bk.lane[0] * lw.lv4[1]
+                && bk.lane[3] * lw.lv4[0] == bk.lane[1] * lw.lv4[1],
+            "octa-major round two needs parity-factored lane weights"
+        );
+        assert_eq!(n_out, 1usize << 26, "octa-major packed rows are the ranked 2^18-compression shape");
+        assert_eq!(oa.len(), n_out * n_chunks);
+        assert_eq!(ob.len(), n_out * n_chunks);
+        // Compressions per incumbent chunk; lanes sit on compression bits 10, 16, 17.
+        let cpc = lo_size / 128;
+        assert!(lo_size.is_multiple_of(128) && cpc.is_power_of_two() && cpc <= 1024);
+        assert_eq!(hi_size * cpc, 1usize << 18);
+        let per_k = 1024 / cpc;
+        move |g: usize| -> R2Sums {
+            crate::rstrace::item_start();
+            let (kpair, t) = (g / per_k, g % per_k);
+            let stream = kpair * 1024 + t * cpc;
+            let c0 = 2048 * kpair + t * cpc;
+            let w: [F128; 8] =
+                core::array::from_fn(|lane| eq_hi[(c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc]);
+            // SAFETY: the leaf's octa range lies inside both block streams.
+            let (red, red4) = unsafe {
+                kernels::x86_64::round2_octa_blocks_r4_red_x86(
+                    oa.as_ptr().add(stream * crate::zerocheck::octa_layout::A_OCTA_BYTES),
+                    ob.as_ptr().add(stream * crate::zerocheck::octa_layout::B_OCTA_BYTES),
+                    lo_size,
+                    bk,
+                    &w,
+                )
+            };
+            let mut v = r2vec_zero();
+            v[..8].copy_from_slice(&red);
+            v[8..].copy_from_slice(&red4);
+            crate::rstrace::item_end();
+            (F128::ZERO, F128::ZERO, [F128::ZERO; 6], [F128::ZERO; 18], v)
+        }
+    });
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    )))]
+    let octa_leaf: Option<fn(usize) -> R2Sums> = {
+        assert!(octa.is_none(), "octa-major packed rows need the native AVX-512 route");
+        None
+    };
+    let (hi_size, leaf) = (
+        if octa_leaf.is_some() { hi_size / 8 } else { hi_size },
+        |i: usize| -> R2Sums {
+            match octa_leaf.as_ref() {
+                Some(f) => f(i),
+                None => leaf(i),
+            }
+        },
+    );
     let (mut sum1_even, mut sum_inf_even, mut agg, mut r4_flat, vsum) =
         if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
             if *GL1_DIDLE && canon_elided.is_some() {
@@ -6518,7 +6616,7 @@ mod tests {
             let (mut a, mut b) = ranked_canonical_witness(&mut rng, n_rows);
             let rows = canonical_rows_direct(&a, &mlv, n_rows / 256);
             let (full, full4) = uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
-                &a, &b, m, K_SKIP, &table, &mlv, &padding, None, None, true,
+                &a, &b, m, K_SKIP, &table, &mlv, &padding, None, None, true, None,
             );
             for blk in 0..n_rows / 256 {
                 let row = |r: usize| (blk * 256 + r) * 8;
@@ -6528,7 +6626,7 @@ mod tests {
                 b[row(240)..row(256)].fill(0);
             }
             let (rest, rest4) = uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
-                &a, &b, m, K_SKIP, &table, &mlv, &padding, None, None, true,
+                &a, &b, m, K_SKIP, &table, &mlv, &padding, None, None, true, None,
             );
             let (d_g1, d_ginf, d_c) = round2_canonical_window_deltas(&table, &mlv, &rows);
             {
@@ -6584,12 +6682,12 @@ mod tests {
                     let eq = SplitEqGhash::with_n_hi(&mlv[1..], n_hi);
                     assert!((1usize << eq.n_lo) >= 32 && eq.n_lo < mlv.len());
                     let (incumbent, inc4) = uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
-                        &a, &b, m, K_SKIP, &table, &mlv, &padding, Some(&eq), None, true,
+                        &a, &b, m, K_SKIP, &table, &mlv, &padding, Some(&eq), None, true, None,
                     );
                     let hits = kernels::x86_64::R2_CANON_ELIDE_HITS
                         .load(std::sync::atomic::Ordering::Relaxed);
                     let (elided, eli4) = uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
-                        &a, &b, m, K_SKIP, &table, &mlv, &padding, Some(&eq), Some(&rows), true,
+                        &a, &b, m, K_SKIP, &table, &mlv, &padding, Some(&eq), Some(&rows), true, None,
                     );
                     let ref4 = three_var::round4_lookahead_ref(&a, &b, &table, &mlv, &padding, K_SKIP);
                     assert_eq!(inc4, Some(ref4), "r4 incumbent route blocks_log={blocks_log} n_hi={n_hi}");
@@ -6675,7 +6773,7 @@ mod tests {
                 let mut b_out = vec![F128::ZERO; n_out];
                 let msg = three_var::fold3_from_packed_and_round_pair_lookahead_casc(
                     &a, &b, m, K_SKIP, &table, &padding, &mut a_out, &mut b_out, rho, &r_next5,
-                    Some((&eq.lo[..], &eq.hi[..])), false, true, casc, None, None, false, false,
+                    Some((&eq.lo[..], &eq.hi[..])), false, true, casc, None, None, false, false, None,
                 );
                 (msg, a_out, b_out)
             };
@@ -6688,7 +6786,7 @@ mod tests {
                 let mut b7 = vec![F128::ZERO; n_out];
                 let msg7 = three_var::fold3_from_packed_and_round_pair_lookahead_casc(
                     &a, &b, m, K_SKIP, &table, &padding, &mut a7, &mut b7, rho, &r_next5,
-                    Some((&eq.lo[..], &eq.hi[..])), false, true, true, None, None, true, false,
+                    Some((&eq.lo[..], &eq.hi[..])), false, true, true, None, None, true, false, None,
                 );
                 assert_eq!(msg7, got, "b7 messages {case}");
                 assert!(a7 == a_oct, "b7 a table {case}");
