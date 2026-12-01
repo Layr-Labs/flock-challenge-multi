@@ -411,6 +411,36 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     b7: bool,
     a31: bool,
 ) -> (F128, F128, Round3Lookahead, Option<Round4Lookahead>) {
+    // PROBE 4 (critical-path test, not an optimization): spin 25% of this pass's wall time.
+    let probe_t0 = std::time::Instant::now();
+    let r = fold3_casc_probe_inner(a_packed, b_packed, m, k_skip, table, padding, a_out, b_out, rho, r_next5, eq_override, out_lm, b_canonical, casc, pre_wtab, pre_wtab_casc, b7, a31);
+    let d = probe_t0.elapsed() / 4;
+    let t1 = std::time::Instant::now();
+    while t1.elapsed() < d { core::hint::spin_loop(); }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fold3_casc_probe_inner(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    table: &UniSkipFoldTable,
+    padding: &PaddingSpec,
+    a_out: &mut [F128],
+    b_out: &mut [F128],
+    rho: [F128; 3],
+    r_next5: &[F128],
+    eq_override: Option<(&[F128], &[F128])>,
+    out_lm: bool,
+    b_canonical: bool,
+    casc: bool,
+    pre_wtab: Option<&[F128]>,
+    pre_wtab_casc: Option<&[F128]>,
+    b7: bool,
+    a31: bool,
+) -> (F128, F128, Round3Lookahead, Option<Round4Lookahead>) {
     use rayon::prelude::*;
     assert_eq!(k_skip, 6);
     assert_eq!(table.n_chunks, 8);
@@ -746,3 +776,4 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     });
     (r_next5[0] * sum1, sum_inf, la, la7)
 }
+// probe 4 r345 wall-time
