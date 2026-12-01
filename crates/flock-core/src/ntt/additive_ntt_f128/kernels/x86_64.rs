@@ -622,6 +622,40 @@ unsafe fn butterfly_fused_2layer_publish_nt_cold<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_2layer_publish_nt_prepared_impl<
+    const OUTER_LOW: bool,
+    const INNER_LOW: bool,
+    const ALIGNED_ZMM: bool,
+>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |p: &[F128; 2]| -> TwX4 {
+            (
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().cast())),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().add(1).cast())),
+            )
+        };
+        let outer = load_pair(&tw[0]);
+        let inner_a = load_pair(&tw[1]);
+        let inner_b = load_pair(&tw[2]);
+        butterfly_fused_2layer_publish_nt_core::<OUTER_LOW, INNER_LOW, true, ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+        );
+    }
+}
+
 /// # Safety
 /// Same contract as [`butterfly_fused_2layer_publish_nt_gen`].
 #[allow(clippy::too_many_arguments)]
@@ -644,6 +678,38 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
     t_inner_a: F128,
     t_inner_b: F128,
 ) {
+    unsafe {
+        debug_assert!(!OUTER_LOW || t_outer.hi == 0);
+        debug_assert!(!INNER_LOW || (t_inner_a.hi == 0 && t_inner_b.hi == 0));
+        let outer = tw_x4::<OUTER_LOW, DIET>(t_outer);
+        let inner_a = tw_x4::<INNER_LOW, DIET>(t_inner_a);
+        let inner_b = tw_x4::<INNER_LOW, DIET>(t_inner_b);
+        butterfly_fused_2layer_publish_nt_core::<OUTER_LOW, INNER_LOW, DIET, ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn butterfly_fused_2layer_publish_nt_core<
+    const OUTER_LOW: bool,
+    const INNER_LOW: bool,
+    const DIET: bool,
+    const ALIGNED_ZMM: bool,
+>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    outer: TwX4,
+    inner_a: TwX4,
+    inner_b: TwX4,
+) {
     use core::arch::x86_64::*;
 
     // SAFETY: the caller guarantees four readable scratch rows, four disjoint
@@ -652,15 +718,10 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_impl<
         let zt = lanes & !0xff;
         let lanes = lanes & 0xff;
         debug_assert!(lanes == 60 || lanes == 64);
-        debug_assert!(!OUTER_LOW || t_outer.hi == 0);
-        debug_assert!(!INNER_LOW || (t_inner_a.hi == 0 && t_inner_b.hi == 0));
         let a = src;
         let b = src.add(src_step);
         let c = src.add(2 * src_step);
         let d = src.add(3 * src_step);
-        let outer = tw_x4::<OUTER_LOW, DIET>(t_outer);
-        let inner_a = tw_x4::<INNER_LOW, DIET>(t_inner_a);
-        let inner_b = tw_x4::<INNER_LOW, DIET>(t_inner_b);
 
         _mm_prefetch(a as *const i8, _MM_HINT_T0);
         _mm_prefetch(b as *const i8, _MM_HINT_T0);
@@ -6071,97 +6132,119 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 #[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
 unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
     use core::arch::x86_64::*;
-    let zero=_mm512_setzero_si512();
     let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
     let mut lane=0;
     let wide=lanes&!3;
-    let load_tw=|tw:usize|->(__m512i,__m512i){unsafe{
+    let load_tw=|tw:usize|->(__m512i,__m512i){
         let pair=(*prepared).pairs.as_ptr().add(tw).cast::<__m128i>();
         (
             _mm512_broadcast_i32x4(_mm_loadu_si128(pair)),
             _mm512_broadcast_i32x4(_mm_loadu_si128(pair.add(1))),
         )
-    }};
+    };
+    let (t2,c2)=load_tw(2);
     while lane<wide {
-        let mut v=[zero;16];
-        v[0]=_mm512_loadu_si512(ptr.add(0*64+lane).cast());
-        v[1]=_mm512_loadu_si512(ptr.add(1*64+lane).cast());
-        v[2]=_mm512_loadu_si512(ptr.add(2*64+lane).cast());
-        v[3]=_mm512_loadu_si512(ptr.add(3*64+lane).cast());
-        v[4]=_mm512_loadu_si512(ptr.add(4*64+lane).cast());
-        v[5]=_mm512_loadu_si512(ptr.add(5*64+lane).cast());
-        v[6]=_mm512_loadu_si512(ptr.add(6*64+lane).cast());
-        v[7]=_mm512_loadu_si512(ptr.add(7*64+lane).cast());
-        v[8]=_mm512_loadu_si512(ptr.add(8*64+lane).cast());
-        v[9]=_mm512_loadu_si512(ptr.add(9*64+lane).cast());
-        v[10]=_mm512_loadu_si512(ptr.add(10*64+lane).cast());
-        v[11]=_mm512_loadu_si512(ptr.add(11*64+lane).cast());
-        v[12]=_mm512_loadu_si512(ptr.add(12*64+lane).cast());
-        v[13]=_mm512_loadu_si512(ptr.add(13*64+lane).cast());
-        v[14]=_mm512_loadu_si512(ptr.add(14*64+lane).cast());
-        v[15]=_mm512_loadu_si512(ptr.add(15*64+lane).cast());
-        macro_rules! bf_tc {($u:literal,$v:literal,$t:expr,$c:expr)=>{{
-            let lo=_mm512_xor_si512(_mm512_clmulepi64_epi128::<0>(v[$v],$t),_mm512_clmulepi64_epi128::<1>(v[$v],$c));
-            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>(v[$v],$t),_mm512_clmulepi64_epi128::<17>(v[$v],$c));
-            let product=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
-            v[$u]=_mm512_xor_si512(v[$u],product);v[$v]=_mm512_xor_si512(v[$v],v[$u]);
+        let v0=_mm512_loadu_si512(ptr.add(0*64+lane).cast());
+        let mut v1=_mm512_loadu_si512(ptr.add(1*64+lane).cast());
+        let mut v2=_mm512_loadu_si512(ptr.add(2*64+lane).cast());
+        let mut v3=_mm512_loadu_si512(ptr.add(3*64+lane).cast());
+        let mut v4=_mm512_loadu_si512(ptr.add(4*64+lane).cast());
+        let mut v5=_mm512_loadu_si512(ptr.add(5*64+lane).cast());
+        let mut v6=_mm512_loadu_si512(ptr.add(6*64+lane).cast());
+        let mut v7=_mm512_loadu_si512(ptr.add(7*64+lane).cast());
+        let mut v8=_mm512_loadu_si512(ptr.add(8*64+lane).cast());
+        let mut v9=_mm512_loadu_si512(ptr.add(9*64+lane).cast());
+        let mut v10=_mm512_loadu_si512(ptr.add(10*64+lane).cast());
+        let mut v11=_mm512_loadu_si512(ptr.add(11*64+lane).cast());
+        let mut v12=_mm512_loadu_si512(ptr.add(12*64+lane).cast());
+        let mut v13=_mm512_loadu_si512(ptr.add(13*64+lane).cast());
+        let mut v14=_mm512_loadu_si512(ptr.add(14*64+lane).cast());
+        let mut v15=_mm512_loadu_si512(ptr.add(15*64+lane).cast());
+        macro_rules! bf_tc {($u:expr,$w:expr,$t:expr,$c:expr)=>{{
+            let lo=_mm512_ternarylogic_epi64::<0x96>($u,_mm512_clmulepi64_epi128::<0>($w,$t),_mm512_clmulepi64_epi128::<1>($w,$c));
+            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>($w,$t),_mm512_clmulepi64_epi128::<17>($w,$c));
+            $u=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
+            $w=_mm512_xor_si512($w,$u);
         }}}
-        macro_rules! bf {($u:literal,$v:literal,$tw:literal)=>{{
+        macro_rules! bf_lazy {($u:expr,$w:expr,$t:expr,$c:expr)=>{{
+            let lo=_mm512_ternarylogic_epi64::<0x96>($u,_mm512_clmulepi64_epi128::<0>($w,$t),_mm512_clmulepi64_epi128::<1>($w,$c));
+            let hi=_mm512_xor_si512(_mm512_clmulepi64_epi128::<16>($w,$t),_mm512_clmulepi64_epi128::<17>($w,$c));
+            $u=lo;
+            $w=_mm512_xor_si512($w,lo);
+            hi
+        }}}
+        macro_rules! bf_merge_fold {($u:expr,$prev_hi:expr,$w:expr,$t:expr,$c:expr)=>{{
+            let lo=_mm512_ternarylogic_epi64::<0x96>($u,_mm512_clmulepi64_epi128::<0>($w,$t),_mm512_clmulepi64_epi128::<1>($w,$c));
+            let hi=_mm512_ternarylogic_epi64::<0x96>($prev_hi,_mm512_clmulepi64_epi128::<16>($w,$t),_mm512_clmulepi64_epi128::<17>($w,$c));
+            $u=_mm512_ternarylogic_epi64::<0x96>(lo,_mm512_bslli_epi128::<8>(hi),_mm512_clmulepi64_epi128::<1>(hi,poly));
+            $w=_mm512_xor_si512($w,$u);
+        }}}
+        macro_rules! bf_merge_lazy {($u:expr,$prev_hi:expr,$w:expr,$t:expr,$c:expr)=>{{
+            let lo=_mm512_ternarylogic_epi64::<0x96>($u,_mm512_clmulepi64_epi128::<0>($w,$t),_mm512_clmulepi64_epi128::<1>($w,$c));
+            let hi=_mm512_ternarylogic_epi64::<0x96>($prev_hi,_mm512_clmulepi64_epi128::<16>($w,$t),_mm512_clmulepi64_epi128::<17>($w,$c));
+            $u=lo;
+            $w=_mm512_xor_si512($w,lo);
+            hi
+        }}}
+        macro_rules! bf {($u:expr,$w:expr,$tw:literal)=>{{
             let (t,c)=load_tw($tw);
-            bf_tc!($u,$v,t,c);
+            bf_tc!($u,$w,t,c);
         }}}
-        v[8]=_mm512_xor_si512(v[8],v[0]);
-        v[9]=_mm512_xor_si512(v[9],v[1]);
-        v[10]=_mm512_xor_si512(v[10],v[2]);
-        v[11]=_mm512_xor_si512(v[11],v[3]);
-        v[12]=_mm512_xor_si512(v[12],v[4]);
-        v[13]=_mm512_xor_si512(v[13],v[5]);
-        v[14]=_mm512_xor_si512(v[14],v[6]);
-        v[15]=_mm512_xor_si512(v[15],v[7]);
-        v[4]=_mm512_xor_si512(v[4],v[0]);
-        v[5]=_mm512_xor_si512(v[5],v[1]);
-        v[6]=_mm512_xor_si512(v[6],v[2]);
-        v[7]=_mm512_xor_si512(v[7],v[3]);
-        let (t2,c2)=load_tw(2);
-        bf_tc!(8,12,t2,c2);
-        bf_tc!(9,13,t2,c2);
-        bf_tc!(10,14,t2,c2);
-        bf_tc!(11,15,t2,c2);
-        v[2]=_mm512_xor_si512(v[2],v[0]);
-        v[3]=_mm512_xor_si512(v[3],v[1]);
+        macro_rules! bf_mf {($u:expr,$hi:expr,$w:expr,$tw:literal)=>{{
+            let (t,c)=load_tw($tw);
+            bf_merge_fold!($u,$hi,$w,t,c);
+        }}}
+        v8=_mm512_xor_si512(v8,v0);
+        v9=_mm512_xor_si512(v9,v1);
+        v10=_mm512_xor_si512(v10,v2);
+        v11=_mm512_xor_si512(v11,v3);
+        v12=_mm512_xor_si512(v12,v4);
+        v13=_mm512_xor_si512(v13,v5);
+        v14=_mm512_xor_si512(v14,v6);
+        v15=_mm512_xor_si512(v15,v7);
+        v4=_mm512_xor_si512(v4,v0);
+        v5=_mm512_xor_si512(v5,v1);
+        v6=_mm512_xor_si512(v6,v2);
+        v7=_mm512_xor_si512(v7,v3);
+        let h8_12=bf_lazy!(v8,v12,t2,c2);
+        let h9_13=bf_lazy!(v9,v13,t2,c2);
+        bf_tc!(v10,v14,t2,c2);
+        bf_tc!(v11,v15,t2,c2);
+        v2=_mm512_xor_si512(v2,v0);
+        v3=_mm512_xor_si512(v3,v1);
         let (t4,c4)=load_tw(4);
-        bf_tc!(4,6,t4,c4);
-        bf_tc!(5,7,t4,c4);
+        let h4_6=bf_lazy!(v4,v6,t4,c4);
+        bf_tc!(v5,v7,t4,c4);
         let (t5,c5)=load_tw(5);
-        bf_tc!(8,10,t5,c5);
-        bf_tc!(9,11,t5,c5);
+        let h8_10=bf_merge_lazy!(v8,h8_12,v10,t5,c5);
+        bf_merge_fold!(v9,h9_13,v11,t5,c5);
         let (t6,c6)=load_tw(6);
-        bf_tc!(12,14,t6,c6);
-        bf_tc!(13,15,t6,c6);
-        v[1]=_mm512_xor_si512(v[1],v[0]);
-        bf!(2,3,8);
-        bf!(4,5,9);
-        bf!(6,7,10);
-        bf!(8,9,11);
-        bf!(10,11,12);
-        bf!(12,13,13);
-        bf!(14,15,14);
-        _mm512_storeu_si512(ptr.add(0*64+lane).cast(),v[0]);
-        _mm512_storeu_si512(ptr.add(1*64+lane).cast(),v[1]);
-        _mm512_storeu_si512(ptr.add(2*64+lane).cast(),v[2]);
-        _mm512_storeu_si512(ptr.add(3*64+lane).cast(),v[3]);
-        _mm512_storeu_si512(ptr.add(4*64+lane).cast(),v[4]);
-        _mm512_storeu_si512(ptr.add(5*64+lane).cast(),v[5]);
-        _mm512_storeu_si512(ptr.add(6*64+lane).cast(),v[6]);
-        _mm512_storeu_si512(ptr.add(7*64+lane).cast(),v[7]);
-        _mm512_storeu_si512(ptr.add(8*64+lane).cast(),v[8]);
-        _mm512_storeu_si512(ptr.add(9*64+lane).cast(),v[9]);
-        _mm512_storeu_si512(ptr.add(10*64+lane).cast(),v[10]);
-        _mm512_storeu_si512(ptr.add(11*64+lane).cast(),v[11]);
-        _mm512_storeu_si512(ptr.add(12*64+lane).cast(),v[12]);
-        _mm512_storeu_si512(ptr.add(13*64+lane).cast(),v[13]);
-        _mm512_storeu_si512(ptr.add(14*64+lane).cast(),v[14]);
-        _mm512_storeu_si512(ptr.add(15*64+lane).cast(),v[15]);
+        let h12_14=bf_merge_lazy!(v12,h8_12,v14,t6,c6);
+        bf_merge_fold!(v13,h9_13,v15,t6,c6);
+        v1=_mm512_xor_si512(v1,v0);
+        bf!(v2,v3,8);
+        bf_mf!(v4,h4_6,v5,9);
+        bf_mf!(v6,h4_6,v7,10);
+        bf_mf!(v8,h8_10,v9,11);
+        bf_mf!(v10,h8_10,v11,12);
+        bf_mf!(v12,h12_14,v13,13);
+        bf_mf!(v14,h12_14,v15,14);
+        _mm512_storeu_si512(ptr.add(0*64+lane).cast(),v0);
+        _mm512_storeu_si512(ptr.add(1*64+lane).cast(),v1);
+        _mm512_storeu_si512(ptr.add(2*64+lane).cast(),v2);
+        _mm512_storeu_si512(ptr.add(3*64+lane).cast(),v3);
+        _mm512_storeu_si512(ptr.add(4*64+lane).cast(),v4);
+        _mm512_storeu_si512(ptr.add(5*64+lane).cast(),v5);
+        _mm512_storeu_si512(ptr.add(6*64+lane).cast(),v6);
+        _mm512_storeu_si512(ptr.add(7*64+lane).cast(),v7);
+        _mm512_storeu_si512(ptr.add(8*64+lane).cast(),v8);
+        _mm512_storeu_si512(ptr.add(9*64+lane).cast(),v9);
+        _mm512_storeu_si512(ptr.add(10*64+lane).cast(),v10);
+        _mm512_storeu_si512(ptr.add(11*64+lane).cast(),v11);
+        _mm512_storeu_si512(ptr.add(12*64+lane).cast(),v12);
+        _mm512_storeu_si512(ptr.add(13*64+lane).cast(),v13);
+        _mm512_storeu_si512(ptr.add(14*64+lane).cast(),v14);
+        _mm512_storeu_si512(ptr.add(15*64+lane).cast(),v15);
         lane+=4;
     }
     if wide<lanes {zero_chain_contiguous_scalar_tail(ptr,wide,lanes,prepared);}

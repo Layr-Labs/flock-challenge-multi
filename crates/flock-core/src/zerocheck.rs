@@ -541,7 +541,7 @@ fn w30_elide_debug() -> bool {
 /// full blocks per octa, or (`b_side`) B's 28 stored windows with their
 /// constant-one qwords restored. Windows the stream does not hold stay zero.
 fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
-    use octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WINDOW_BYTES, b_window_expand};
+    use octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_BYTES, B_WIN_OFF, b_window_expand};
     use rayon::prelude::*;
     assert_eq!(stream.len(), (1usize << 18) * 2048);
     let mut out = vec![0u8; stream.len()];
@@ -550,10 +550,14 @@ fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
         let (kpair, group) = (idx >> 10, idx & 1023);
         for w in if b_side { 2..30 } else { 0..31 } {
             let block: [u8; 512] = if b_side {
-                let o = idx * B_OCTA_BYTES + (w - 2) * B_WINDOW_BYTES;
-                b_window_expand(w, &stream[o..o + B_WINDOW_BYTES])
-            } else {
+                let o = idx * B_OCTA_BYTES + B_WIN_OFF[w - 2];
+                b_window_expand(w, &stream[o..o + B_WIN_BYTES[w - 2]])
+            } else if w < 30 {
                 stream[idx * A_OCTA_BYTES + w * 512..idx * A_OCTA_BYTES + (w + 1) * 512].try_into().unwrap()
+            } else {
+                let mut b = [0u8; 512];
+                b[..64].copy_from_slice(&stream[idx * A_OCTA_BYTES + 30 * 512..idx * A_OCTA_BYTES + 30 * 512 + 64]);
+                b
             };
             for lane in 0..8 {
                 let comp = 2048 * kpair + group + 65536 * (lane / 2) + 1024 * (lane % 2);

@@ -567,7 +567,21 @@ fn wait_spinners_up() {
         }
         core::hint::spin_loop();
     }
+    // Every spinner has STARTED, but a core that slept through the serial tail of the warm-up needs a few
+    // milliseconds of running before it is back at full speed (measured: when the seed arrives within 1 ms of
+    // readiness, 14 of the 16 workers do a third of their normal work in the first millisecond of the proof;
+    // 5 ms later all 16 run at full speed from the first event). Keep spinning with them for that long before
+    // readiness is announced. UNTIMED: the ready file has not been written yet; nothing in the proof changes.
+    let settle = std::time::Instant::now() + READY_SETTLE;
+    while std::time::Instant::now() < settle {
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    }
 }
+
+/// How long the hot-wait owner keeps spinning after the last spinner has started before readiness is announced.
+const READY_SETTLE: std::time::Duration = std::time::Duration::from_millis(6);
 
 /// Release the pre-seed spinners. Called once the witness phase is done (and
 /// unconditionally after every body that started them).
