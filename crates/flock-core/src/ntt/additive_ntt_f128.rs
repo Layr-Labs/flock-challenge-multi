@@ -521,10 +521,13 @@ fn v2_dsteal_mode() -> u8 {
     static M: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
         if std::env::var_os("FLOCK_NO_V2_DSTEAL").is_some() {
             0
-        } else if std::env::var_os("FLOCK_V2_DSTEAL_ALL").is_some() {
-            2
-        } else {
+        } else if std::env::var_os("FLOCK_V2_DSTEAL_PRODUCERS").is_some() {
             1
+        } else {
+            // Mode 2 by default: the SMT-sibling hash workers also steal
+            // butterfly blocks of the open tail sub-groups once their rings
+            // drain. `FLOCK_V2_DSTEAL_PRODUCERS=1` restores producer-only.
+            2
         }
     });
     *M
