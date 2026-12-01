@@ -1376,6 +1376,29 @@ pub(super) unsafe fn project<const COMPACT_COLS:usize>(
     rw: usize,
     t: &Tables,
 ) {
+    // PROBE 3 (critical-path test, not an optimization): spin 25% of the projection's own time.
+    #[cfg(target_arch = "x86_64")]
+    let probe_t0 = core::arch::x86_64::_rdtsc();
+    unsafe { project_probe_body::<COMPACT_COLS>(proj, blk, rows, ar, br, rw, t) };
+    #[cfg(target_arch = "x86_64")]
+    {
+        let t1 = core::arch::x86_64::_rdtsc();
+        let extra = t1.wrapping_sub(probe_t0) / 4;
+        while core::arch::x86_64::_rdtsc().wrapping_sub(t1) < extra {
+            core::hint::spin_loop();
+        }
+    }
+}
+#[inline(always)]
+unsafe fn project_probe_body<const COMPACT_COLS:usize>(
+    proj: &StreamProj<'_>,
+    blk: usize,
+    rows: RankedRows<COMPACT_COLS>,
+    ar: *const V8,
+    br: *const V8,
+    rw: usize,
+    t: &Tables,
+) {
     unsafe {
         // Kill switch resolved here, outside the outlined row seam: a runtime
         // flag inside row_product_vector_abi measurably slowed the projection.
