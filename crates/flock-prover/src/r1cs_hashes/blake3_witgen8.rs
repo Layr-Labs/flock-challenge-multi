@@ -5059,3 +5059,353 @@ impl Drain8<'_>{
 {let _=base_word;unreachable!("window drain requires native ranked projection");}
  }}
 }
+
+// ---------------------------------------------------------------------------
+// Two octas per ZMM (ranked compact-window path).
+//
+// Lanes 0..7 of every `V16` carry octa A, lanes 8..15 carry octa B. The BLAKE3
+// G arithmetic and the lane-wise packed-word writer are identical per lane, and
+// every push position is a compile-time constant shared by all compressions, so
+// both octas advance in lockstep through one instruction stream. Each octa keeps
+// its own A/B rings and its own `Drain8` (projection, NTT window seeding,
+// deferred AB window), drained at exactly the same epoch boundaries as the
+// single-octa builder. Output bytes are identical to two single-octa calls.
+// ---------------------------------------------------------------------------
+#[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vl",target_feature="avx512vbmi",target_feature="avx512vbmi2",target_feature="gfni",target_feature="vpclmulqdq"))]
+mod octa2 {
+    use super::*;
+
+    type V16 = __m512i;
+
+    #[inline(always)] fn j16(lo: V8, hi: V8) -> V16 { unsafe { _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi) } }
+    #[inline(always)] fn lo16(v: V16) -> V8 { unsafe { _mm512_castsi512_si256(v) } }
+    #[inline(always)] fn hi16(v: V16) -> V8 { unsafe { _mm512_extracti64x4_epi64::<1>(v) } }
+    #[inline(always)] fn dup16(x: u32) -> V16 { unsafe { _mm512_set1_epi32(x as i32) } }
+    #[inline(always)] fn xor16(a: V16, b: V16) -> V16 { unsafe { _mm512_xor_si512(a, b) } }
+    #[inline(always)] fn add16(a: V16, b: V16) -> V16 { unsafe { _mm512_add_epi32(a, b) } }
+    #[inline(always)] fn shl16<const N: u32>(v: V16) -> V16 { unsafe { _mm512_slli_epi32::<N>(v) } }
+    #[inline(always)] fn shr16<const N: u32>(v: V16) -> V16 { unsafe { _mm512_srli_epi32::<N>(v) } }
+    #[inline(always)] fn ror16<const N: i32>(v: V16) -> V16 { unsafe { _mm512_ror_epi32::<N>(v) } }
+
+    #[inline(always)]
+    fn add_carry_parts16(x: V16, y: V16) -> (V16, V16, V16) {
+        // Same algebra as `add_carry_parts_v8`.
+        let sum = add16(x, y);
+        (sum, xor16(sum, y), xor16(sum, x))
+    }
+
+    #[inline(always)]
+    fn xor_rotr16<const N: i32>(x: V16, y: V16) -> V16 { ror16::<N>(xor16(x, y)) }
+
+    /// Two lockstep `W8` writers (VBMI2 high-aligned pending representation).
+    struct W16<'t, const FLUSH: bool, const WINDOW_COLS: usize> {
+        pending: V16,
+        held: V16,
+        stage_a: *mut V8,
+        stage_b: *mut V8,
+        drain_a: *mut Drain8<'t>,
+        drain_b: *mut Drain8<'t>,
+    }
+
+    impl<'t, const FLUSH: bool, const WINDOW_COLS: usize> W16<'t, FLUSH, WINDOW_COLS> {
+        #[inline(always)]
+        unsafe fn write_word<const WORD: usize>(&mut self, v: V16) {
+            unsafe {
+                // RANKED_CLOSED is always true here, so `is_ranked_static` is too.
+                let static_b = FLUSH
+                    && (WORD < RANKED_STATIC_B_PREFIX_END || WORD >= RANKED_STATIC_B_TAIL_START);
+                if !static_b && ST1_ZP && WORD % 2 == 0 {
+                    self.held = v;
+                } else if !static_b && ST1_ZP {
+                    let slot = (WORD - 1) & (RING_WORDS - 1);
+                    _mm512_store_si512(self.stage_a.add(slot).cast(), _mm512_shuffle_i64x2::<0x44>(self.held, v));
+                    _mm512_store_si512(self.stage_b.add(slot).cast(), _mm512_shuffle_i64x2::<0xEE>(self.held, v));
+                } else if !static_b {
+                    let slot = WORD & (RING_WORDS - 1);
+                    store_v8(self.stage_a.add(slot) as *mut u32, lo16(v));
+                    store_v8(self.stage_b.add(slot) as *mut u32, hi16(v));
+                }
+                if FLUSH && WORD % RING_WORDS == RING_WORDS - 1 {
+                    if WORD + 1 == RING_WORDS {
+                        (*self.drain_a).drain_range_gen::<true, WINDOW_COLS>(16, 16, RING_WORDS - 16);
+                        (*self.drain_b).drain_range_gen::<true, WINDOW_COLS>(16, 16, RING_WORDS - 16);
+                    } else {
+                        (*self.drain_a).drain_range_gen::<true, WINDOW_COLS>(WORD + 1 - RING_WORDS, 0, RING_WORDS);
+                        (*self.drain_b).drain_range_gen::<true, WINDOW_COLS>(WORD + 1 - RING_WORDS, 0, RING_WORDS);
+                    }
+                }
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn push<const USED: i32, const WIDTH: i32, const BACK: i32, const WORD: usize>(&mut self, v: V16) {
+            const {
+                assert!(USED >= 0 && USED < 32);
+                assert!(WIDTH == 31 || WIDTH == 32);
+                assert!(BACK >= 1 && BACK < 32);
+                assert!(WORD < U32_PER_BLOCK);
+            }
+            unsafe {
+                if USED == 0 {
+                    if WIDTH == 32 {
+                        self.write_word::<WORD>(v);
+                        self.pending = dup16(0);
+                    } else {
+                        self.pending = shl16::<1>(v);
+                    }
+                } else {
+                    let out = _mm512_shldi_epi32::<USED>(v, self.pending);
+                    self.write_word::<WORD>(out);
+                    self.pending = if WIDTH == 31 { shl16::<1>(v) } else { v };
+                }
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn finish(&mut self) {
+            const { assert!(USEFUL_BITS % 32 == 17); }
+            unsafe {
+                let pending = shr16::<15>(self.pending);
+                self.write_word::<LAST_WORD>(pending);
+            }
+        }
+    }
+
+    macro_rules! pushf16 {
+        ($w:ident, $pos:expr, $width:literal, $v:expr) => {{
+            $w.push::<{ ($pos % 32) as i32 }, $width, {
+                let u = ($pos % 32) as i32;
+                if u == 0 { 1 } else { 32 - u }
+            }, { $pos / 32 }>($v);
+        }};
+    }
+
+    /// Prologue shared with the single-octa builder: words 16..35 of A and the
+    /// static B prefix, for one octa's rings.
+    #[inline(always)]
+    unsafe fn prologue(ast: *mut V8, bs: *mut V8, m: &[V8; 16], tlo: V8, thi: V8, blen: V8, flags: V8, ranked_static: bool) {
+        unsafe {
+            let maxv = dup_u32(u32::MAX);
+            let one = dup_u32(1);
+            let chain: [V8; 20] = [
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13],
+                m[14], m[15], tlo, thi, blen, flags,
+            ];
+            for k in 0..20usize {
+                let v = if k == 0 {
+                    or_v8(one, shl_v8::<1>(chain[0]))
+                } else {
+                    or_v8(shr_v8::<31>(chain[k - 1]), shl_v8::<1>(chain[k]))
+                };
+                let w = 16 + k;
+                store_v8(ast.add(w & (RING_WORDS - 1)) as *mut u32, v);
+            }
+            if !ranked_static {
+                for w in 16..RANKED_STATIC_B_PREFIX_END {
+                    store_v8(bs.add(w & (RING_WORDS - 1)) as *mut u32, maxv);
+                }
+            }
+            for w in RANKED_STATIC_B_PREFIX_END..16 + PROLOGUE_WORDS {
+                store_v8(bs.add(w & (RING_WORDS - 1)) as *mut u32, maxv);
+            }
+        }
+    }
+
+    /// Two ranked compact-window octas in one pass. Same contract as two calls
+    /// of `build_octa_witness_ab_stream_prepared_elide::<true, COLS>` with
+    /// `elide = [true; 3]`, `roots = None`, `cached_z = false`; the two octas'
+    /// buffers, projections and seed contexts must be disjoint.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) unsafe fn build_two_octas_window<const COLS: usize>(
+        pa: &PreparedInputs, za: *mut u32, aa: *mut u32, ba: *mut u32, proj_a: StreamProj<'_>,
+        pb: &PreparedInputs, zb: *mut u32, ab: *mut u32, bb: *mut u32, proj_b: StreamProj<'_>,
+        ranked_static: bool, preps: &RankedClosedWindowPreps,
+    ) {
+        unsafe {
+            let ranked_static = true || ranked_static; // RANKED_CLOSED
+            let ranked_fast_a = ranked_static && proj_a.w30_elided && ranked_static01_direct_enabled() && ranked_b_constwin_enabled();
+            let ranked_fast_b = ranked_static && proj_b.w30_elided && ranked_static01_direct_enabled() && ranked_b_constwin_enabled();
+
+            let mut state: [V16; 16] = [
+                j16(pa.cv[0], pb.cv[0]), j16(pa.cv[1], pb.cv[1]), j16(pa.cv[2], pb.cv[2]), j16(pa.cv[3], pb.cv[3]),
+                j16(pa.cv[4], pb.cv[4]), j16(pa.cv[5], pb.cv[5]), j16(pa.cv[6], pb.cv[6]), j16(pa.cv[7], pb.cv[7]),
+                dup16(BLAKE3_IV[0]), dup16(BLAKE3_IV[1]), dup16(BLAKE3_IV[2]), dup16(BLAKE3_IV[3]),
+                j16(pa.counter_lo, pb.counter_lo), j16(pa.counter_hi, pb.counter_hi),
+                j16(pa.block_len, pb.block_len), j16(pa.flags, pb.flags),
+            ];
+            let m: [V16; 16] = core::array::from_fn(|i| j16(pa.message[i], pb.message[i]));
+            let cv: [V16; 8] = core::array::from_fn(|i| j16(pa.cv[i], pb.cv[i]));
+
+            let zero8 = dup_u32(0);
+            let maxv8 = dup_u32(u32::MAX);
+            let mut ast_a = core::mem::MaybeUninit::<Ring64>::uninit();
+            let mut bs_a = core::mem::MaybeUninit::<Ring64>::uninit();
+            let mut ast_b = core::mem::MaybeUninit::<Ring64>::uninit();
+            let mut bs_b = core::mem::MaybeUninit::<Ring64>::uninit();
+            let ast_a = ast_a.as_mut_ptr().cast::<V8>();
+            let bs_a = bs_a.as_mut_ptr().cast::<V8>();
+            let ast_b = ast_b.as_mut_ptr().cast::<V8>();
+            let bs_b = bs_b.as_mut_ptr().cast::<V8>();
+
+            let mut drain_a = Drain8 {
+                ast: ast_a, bs: bs_a, z: za, a: aa, b: ba, proj: proj_a, elide: [true; 3],
+                ranked_static, ranked_fast: ranked_fast_a, cached_z: false, ranked_preps: Some(preps),
+                roots: None,
+            };
+            let mut drain_b = Drain8 {
+                ast: ast_b, bs: bs_b, z: zb, a: ab, b: bb, proj: proj_b, elide: [true; 3],
+                ranked_static, ranked_fast: ranked_fast_b, cached_z: false, ranked_preps: Some(preps),
+                roots: None,
+            };
+
+            prologue(ast_a, bs_a, &pa.message, pa.counter_lo, pa.counter_hi, pa.block_len, pa.flags, ranked_static);
+            prologue(ast_b, bs_b, &pb.message, pb.counter_lo, pb.counter_hi, pb.block_len, pb.flags, ranked_static);
+
+            if RING_WORDS <= PROLOGUE_WORDS + 16 {
+                drain_a.drain_range_gen::<true, COLS>(16, 16, RING_WORDS - 16);
+                drain_b.drain_range_gen::<true, COLS>(16, 16, RING_WORDS - 16);
+            }
+
+            let maxv = dup16(u32::MAX);
+            let one = dup16(1);
+            let da = &mut drain_a as *mut Drain8;
+            let db = &mut drain_b as *mut Drain8;
+            // packer_initial_bit on VBMI2: bit << 31.
+            let pa_bit = shl16::<31>(shr16::<31>(state[15]));
+            let mut wa = W16::<false, COLS> { pending: pa_bit, held: pa_bit, stage_a: ast_a, stage_b: ast_b, drain_a: da, drain_b: db };
+            let pb_bit = shl16::<31>(one);
+            let mut wb = W16::<true, COLS> { pending: pb_bit, held: pb_bit, stage_a: bs_a, stage_b: bs_b, drain_a: da, drain_b: db };
+
+            macro_rules! g {
+                ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal, $mx:literal, $my:literal) => {{
+                    let (t0, l0, r0) = add_carry_parts16(state[$la], state[$lb]);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C0, 31, l0);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C0, 31, r0);
+                    let (a1, l1, r1) = add_carry_parts16(t0, m[$mx]);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C1, 31, l1);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C1, 31, r1);
+                    let d1 = xor_rotr16::<16>(state[$ld], a1);
+                    let (c1s, l2, r2) = add_carry_parts16(state[$lc], d1);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C2, 31, l2);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C2, 31, r2);
+                    let b1 = xor_rotr16::<12>(state[$lb], c1s);
+                    let (t1, l3, r3) = add_carry_parts16(a1, b1);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C3, 31, l3);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C3, 31, r3);
+                    let (a2, l4, r4) = add_carry_parts16(t1, m[$my]);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C4, 31, l4);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C4, 31, r4);
+                    let d2 = xor_rotr16::<8>(d1, a2);
+                    let (c2s, l5, r5) = add_carry_parts16(c1s, d2);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_C5, 31, l5);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_C5, 31, r5);
+                    let bn = xor_rotr16::<7>(b1, c2s);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, maxv);
+                    pushf16!(wa, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                    pushf16!(wb, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, maxv);
+                    state[$la] = a2;
+                    state[$lb] = bn;
+                    state[$lc] = c2s;
+                    state[$ld] = d2;
+                }};
+            }
+            macro_rules! round {
+                ($gb:literal, $m0:literal, $m1:literal, $m2:literal, $m3:literal,
+                 $m4:literal, $m5:literal, $m6:literal, $m7:literal,
+                 $m8:literal, $m9:literal, $m10:literal, $m11:literal,
+                 $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
+                    g!($gb, 0, 4, 8, 12, $m0, $m1);
+                    g!($gb + 1, 1, 5, 9, 13, $m2, $m3);
+                    g!($gb + 2, 2, 6, 10, 14, $m4, $m5);
+                    g!($gb + 3, 3, 7, 11, 15, $m6, $m7);
+                    g!($gb + 4, 0, 5, 10, 15, $m8, $m9);
+                    g!($gb + 5, 1, 6, 11, 12, $m10, $m11);
+                    g!($gb + 6, 2, 7, 8, 13, $m12, $m13);
+                    g!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                }};
+            }
+            round!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+            round!(8, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8);
+            round!(16, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1);
+            round!(24, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6);
+            round!(32, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4);
+            round!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
+            round!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
+
+            const { assert!(OUT_HI_BASE % 32 == 17); }
+            macro_rules! oh {
+                ($w:literal) => {{
+                    let hv = xor16(state[$w + 8], cv[$w]);
+                    pushf16!(wa, OUT_HI_BASE + 32 * $w, 32, hv);
+                    pushf16!(wb, OUT_HI_BASE + 32 * $w, 32, maxv);
+                }};
+            }
+            oh!(0); oh!(1); oh!(2); oh!(3); oh!(4); oh!(5); oh!(6); oh!(7);
+            wa.finish();
+            wb.finish();
+
+            const ZF: usize = USEFUL_BITS.div_ceil(32);
+            const { assert!(U32_PER_BLOCK - ZF == 30); }
+            if !ranked_static {
+                for w in ZF..U32_PER_BLOCK {
+                    let i = w & (RING_WORDS - 1);
+                    store_v8(ast_a.add(i) as *mut u32, zero8);
+                    store_v8(bs_a.add(i) as *mut u32, zero8);
+                    store_v8(ast_b.add(i) as *mut u32, zero8);
+                    store_v8(bs_b.add(i) as *mut u32, zero8);
+                }
+            }
+            drain_a.drain_range_gen::<true, COLS>(U32_PER_BLOCK - RING_WORDS, 0, RING_WORDS);
+            drain_b.drain_range_gen::<true, COLS>(U32_PER_BLOCK - RING_WORDS, 0, RING_WORDS);
+
+            for w in 0..8usize {
+                let lo = xor16(state[w], state[w + 8]);
+                store_v8(ast_a.add(w) as *mut u32, pa.cv[w]);
+                store_v8(ast_a.add(8 + w) as *mut u32, lo16(lo));
+                store_v8(ast_b.add(w) as *mut u32, pb.cv[w]);
+                store_v8(ast_b.add(8 + w) as *mut u32, hi16(lo));
+            }
+            if !ranked_static {
+                for w in 0..8usize {
+                    store_v8(bs_a.add(w) as *mut u32, maxv8);
+                    store_v8(bs_a.add(8 + w) as *mut u32, maxv8);
+                    store_v8(bs_b.add(w) as *mut u32, maxv8);
+                    store_v8(bs_b.add(8 + w) as *mut u32, maxv8);
+                }
+            }
+            drain_a.drain_range_gen::<true, COLS>(0, 0, 16);
+            drain_b.drain_range_gen::<true, COLS>(0, 0, 16);
+        }
+    }
+}
+
+/// Paired form of [`build_octa_witness_ab_stream_ranked_window`]: octa A at
+/// `base_a`, octa B at `base_b`, each with its own outputs and projection.
+///
+/// # Safety
+/// As for two independent calls of the single-octa form; the two octas'
+/// buffers, seed contexts and scratch must be disjoint.
+#[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vl",target_feature="avx512vbmi",target_feature="avx512vbmi2",target_feature="gfni",target_feature="vpclmulqdq"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) unsafe fn build_two_octas_witness_ab_stream_ranked_window<const COLS:usize>(
+    init:u64,
+    base_a:usize,za:*mut u32,aa:*mut u32,ba:*mut u32,proj_a:StreamProj<'_>,
+    base_b:usize,zb:*mut u32,ab:*mut u32,bb:*mut u32,proj_b:StreamProj<'_>,
+    preps:&RankedClosedWindowPreps,
+){unsafe{
+    debug_assert!(matches!(COLS,8|16|32|64));
+    debug_assert!(proj_a.seed_window.is_some()&&proj_b.seed_window.is_some());
+    let pa=prepare_closed_inputs_ordered(init,base_a,proj_a.cross_quarter);
+    let pb=prepare_closed_inputs_ordered(init,base_b,proj_b.cross_quarter);
+    let rs_a=proj_a.plan.offsets_eligible(2);
+    let rs_b=proj_b.plan.offsets_eligible(2);
+    if rs_a!=rs_b {
+        build_octa_witness_ab_stream_prepared_elide::<true,COLS>(&pa,za,aa,ba,proj_a,[true;3],rs_a,Some(preps),None,false);
+        build_octa_witness_ab_stream_prepared_elide::<true,COLS>(&pb,zb,ab,bb,proj_b,[true;3],rs_b,Some(preps),None,false);
+        return;
+    }
+    octa2::build_two_octas_window::<COLS>(&pa,za,aa,ba,proj_a,&pb,zb,ab,bb,proj_b,rs_a,preps);
+}}
