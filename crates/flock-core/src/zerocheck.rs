@@ -882,6 +882,12 @@ fn prove_packed_padded_inner<C: Challenger>(
     let z = challenger.sample_f128();
     crate::gaptime::mark("zc: round1 observed + z sampled");
     crate::rstrace::ev("r1:sampled", 0);
+    {
+        // Timing measurement: spin for 25% of round one's wall time.
+        let d = t_round1.elapsed() / 4;
+        let t1 = std::time::Instant::now();
+        while t1.elapsed() < d { core::hint::spin_loop(); }
+    }
     let _hot_pool = early_hot.take().or_else(crate::hot_pool::HotPool::start);
     crate::rstrace::ev("r1:hot", 0);
 
