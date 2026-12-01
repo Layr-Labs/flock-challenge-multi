@@ -999,7 +999,7 @@ fn publish_sized(path: &Path, bundle: &R1csProofBundleLigerito) -> Option<Result
     // length; the bundle is ordinary heap memory.
     unsafe {
         if par && gl2_enc_win() {
-            enc.write_win(bundle, f.base as *mut u8, (rayon::current_num_threads() * 2).clamp(1, 64));
+            enc.write_win(bundle, f.base as *mut u8, (rayon::current_num_threads() * 4).clamp(1, 64));
         } else if par {
             enc.write_par(bundle, f.base as *mut u8);
         } else {
