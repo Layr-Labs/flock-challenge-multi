@@ -1660,13 +1660,19 @@ fn build_r2_eq_bake_checked(
     // the hot pool's spinning team (fork/join-bound under rayon). Same values.
     static GL1_BAKE: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_BAKE_TEAM").is_none());
-    let b_mats: Vec<kernels::x86_64::R2FoldMats> =
+    let (b_mats, b_kappa): (Vec<kernels::x86_64::R2FoldMats>, Vec<[F128; 8]>) =
         if *GL1_BAKE && crate::flat_par::team_enabled() && crate::flat_par::team_ready() && etop.len() >= 16 {
             let n = etop.len();
             let mut v: Vec<core::mem::MaybeUninit<kernels::x86_64::R2FoldMats>> = Vec::with_capacity(n);
-            // SAFETY: every slot is written exactly once below before the cast.
-            unsafe { v.set_len(n) };
+            let mut kb: Vec<core::mem::MaybeUninit<[F128; 8]>> = Vec::with_capacity(8 * n);
+            // SAFETY: every slot in both vecs is written exactly once below before the cast.
+            unsafe {
+                v.set_len(n);
+                kb.set_len(8 * n);
+            }
             let vp = v.as_mut_ptr() as usize;
+            let kbp = kb.as_mut_ptr() as usize;
+            let kappa_base = kernels::x86_64::octa_r2_b_kappa_base(&cols);
             const PER: usize = 4;
             let nb = n.div_ceil(PER);
             let n_a = if rho_odd.is_some() { 8 } else { 4 };
@@ -1686,21 +1692,34 @@ fn build_r2_eq_bake_checked(
                         return;
                     }
                     for j in i * PER..((i + 1) * PER).min(n) {
-                        // SAFETY: item `i` owns slots [i*PER, (i+1)*PER).
+                        // SAFETY: item `i` owns slots [i*PER, (i+1)*PER) in `v` and
+                        // [8*j, 8*j + 8) in `kb`.
                         unsafe {
                             (vp as *mut core::mem::MaybeUninit<kernels::x86_64::R2FoldMats>)
                                 .add(j)
-                                .write(core::mem::MaybeUninit::new(scaled(etop[j])))
-                        };
+                                .write(core::mem::MaybeUninit::new(scaled(etop[j])));
+                            let dst = &mut *((kbp as *mut core::mem::MaybeUninit<[F128; 8]>)
+                                .add(8 * j)
+                                .cast::<[core::mem::MaybeUninit<[F128; 8]>; 8]>());
+                            kernels::x86_64::octa_r2_b_kappa_fill_set(&kappa_base, j, etop[j], dst);
+                        }
                     }
                 },
                 || (),
                 |_, _| (),
             );
-            // SAFETY: all `n` slots initialized; MaybeUninit<T> has T's layout.
-            unsafe { core::mem::transmute::<_, Vec<kernels::x86_64::R2FoldMats>>(v) }
+            // SAFETY: all slots initialized; MaybeUninit<T> has T's layout.
+            unsafe {
+                (
+                    core::mem::transmute::<_, Vec<kernels::x86_64::R2FoldMats>>(v),
+                    core::mem::transmute::<_, Vec<[F128; 8]>>(kb),
+                )
+            }
         } else {
-            etop.par_iter().map(|e| scaled(*e)).collect()
+            (
+                etop.par_iter().map(|e| scaled(*e)).collect(),
+                kernels::x86_64::octa_r2_b_kappa(&cols, &etop),
+            )
         };
     let (a_mats, a_odd): ([kernels::x86_64::R2FoldMats; 4], Vec<kernels::x86_64::R2FoldMats>) = if a_on_team {
         // SAFETY: the team wrote slots 0..4, and 4..8 exactly when `rho_odd` is set.
@@ -1714,9 +1733,6 @@ fn build_r2_eq_bake_checked(
         let o = match rho_odd { Some(rho) => (0..4).map(|g| scaled(rho * s[g])).collect(), None => Vec::new() };
         (a, o)
     };
-    // Octa-major round two: B's structurally all-ones bytes are not stored
-    // (`octa_layout`); their fold under each set, once.
-    let b_kappa = kernels::x86_64::octa_r2_b_kappa(&cols, &etop);
     Some(kernels::x86_64::R2EqBake {
         a_mats,
         b_mats,
