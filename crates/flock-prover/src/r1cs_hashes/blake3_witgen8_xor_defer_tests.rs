@@ -116,7 +116,7 @@ unsafe fn run_sequence<const COLS: usize>(cq: bool, cached: bool, rw: usize) {
                     }
                 }
                 let proj = StreamProj {
-                    compact_z_tile_words: COLS * 4,
+                    octa_ab: false, octa_b_stage: core::ptr::null_mut(), compact_z_tile_words: COLS * 4,
                     seed_window: None,
                     cross_quarter: cq,
                     compact_z: if COLS == 0 {
