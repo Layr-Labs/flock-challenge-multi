@@ -2923,10 +2923,16 @@ impl AdditiveNttF128 {
         } else {
             // Returns whether the codeword rows were stored page-blocked
             // (see `ranked_blocked_row`); the caller records it for the open.
-            self.forward_transform_interleaved_parallel_from_layer_impl_n(
+            let timed_t0 = std::time::Instant::now();
+            let r = self.forward_transform_interleaved_parallel_from_layer_impl_n(
                 codeword, 64, 3, None, Some(on_range_done), Some(input), None, None,
                 !page_blocked_disabled(),
-            )
+            );
+            // Timing measurement: spin for 25% of the fused commit's wall time.
+            let d = timed_t0.elapsed() / 4;
+            let t1 = std::time::Instant::now();
+            while t1.elapsed() < d { core::hint::spin_loop(); }
+            r
         }
     }
 
