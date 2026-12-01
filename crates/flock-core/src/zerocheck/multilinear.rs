@@ -296,31 +296,51 @@ pub fn lagrange_weights_naive(k_skip: usize, z: F128) -> Vec<F128> {
     lagrange_weights_on_nodes(k_skip, z, 0)
 }
 
-/// Cached `1 / ∏_{j ≠ i} (s_i + s_j)` for one φ_8 node set, indexed by
-/// `k_skip`. The denominators depend only on the nodes, so a node set's
-/// inverses are computed once per process and shared by every fold point.
-/// `node_base` is the node set's first index into `PHI_8_TABLE` (`0` for the
-/// S domain, `2^k_skip` for Λ).
-fn lagrange_denominator_inv(k_skip: usize, node_base: usize) -> &'static [F128] {
-    static CACHE: [[std::sync::OnceLock<Vec<F128>>; 9]; 2] =
-        [const { [const { std::sync::OnceLock::new() }; 9] }; 2];
-    let domain = usize::from(node_base != 0);
-    CACHE[domain][k_skip].get_or_init(|| {
-        let ell = 1usize << k_skip;
-        let mut out = vec![F128::ZERO; ell];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let si = PHI_8_TABLE[node_base + i];
-            let mut den = F128::ONE;
-            for j in 0..ell {
-                if j == i {
-                    continue;
-                }
-                den *= si + PHI_8_TABLE[node_base + j];
-            }
-            *slot = den.inv();
-        }
-        out
+/// Translating a binary subspace permutes its nonzero differences. Every
+/// Lagrange denominator on either coset is therefore the same product.
+fn lagrange_common_inverse(k_skip: usize) -> F128 {
+    static CACHE: [std::sync::OnceLock<F128>; 9] = [const { std::sync::OnceLock::new() }; 9];
+    *CACHE[k_skip].get_or_init(|| {
+        PHI_8_TABLE[1..(1 << k_skip)]
+            .iter()
+            .copied()
+            .fold(F128::ONE, |acc, v| acc * v)
+            .inv()
     })
+}
+
+/// Pair (s, s+1) has product (z+s)(z+s+1) = z(z+1) + s(s+1).
+/// Save the normalized prefix and the pair product in the two output slots.
+/// In reverse order, the product of all *other* pairs times (z+s) gives
+/// the odd node's weight. Adding that outside product gives the even one.
+fn lagrange_pair_weights(k_skip: usize, base: usize, z: F128, z_pair: F128, out: &mut [F128]) {
+    debug_assert_eq!(out.len(), 1 << k_skip);
+    if out.len() == 1 {
+        out[0] = F128::ONE;
+        return;
+    }
+    static NODE_PAIRS: std::sync::LazyLock<[F128; 128]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let s = PHI_8_TABLE[2 * i];
+            s * (s + F128::ONE)
+        })
+    });
+    let offsets = &NODE_PAIRS[base / 2..(base + out.len()) / 2];
+    let mut prefix = lagrange_common_inverse(k_skip);
+    for (slots, &offset) in out.chunks_exact_mut(2).zip(offsets) {
+        let pair = z_pair + offset;
+        slots[0] = prefix;
+        slots[1] = pair;
+        prefix *= pair;
+    }
+    let mut suffix = F128::ONE;
+    for (i, slots) in out.chunks_exact_mut(2).enumerate().rev() {
+        let outside = slots[0] * suffix;
+        suffix *= slots[1];
+        let odd = outside * (z + PHI_8_TABLE[base + 2 * i]);
+        slots[0] = outside + odd;
+        slots[1] = odd;
+    }
 }
 
 /// `FLOCK_NO_LAGRANGE_BATCH_INV=1` restores the per-node numerator product
@@ -335,41 +355,14 @@ fn lagrange_batch_inv_off() -> bool {
 
 /// Lagrange weights at `z` over the φ_8 node set starting at `node_base`.
 ///
-/// `L_i(z) = ∏_{j ≠ i} (z + s_j) / ∏_{j ≠ i} (s_i + s_j)`. The numerators are
-/// all cofactors of the same product `P(z) = ∏_j (z + s_j)`, so one batch
-/// inversion of the `z + s_i` terms yields every cofactor as `P · (z + s_i)⁻¹`,
-/// and the denominators come from the cached node-set table. When `z` lands
-/// exactly on a node the cofactor form is unavailable and the per-node
-/// products are used instead.
+/// The default cofactor construction works even at an interpolation node:
+/// no challenge-dependent quantity is inverted.
 fn lagrange_weights_on_nodes(k_skip: usize, z: F128, node_base: usize) -> Vec<F128> {
     let ell = 1usize << k_skip;
     let mut weights = vec![F128::ZERO; ell];
-
     if !lagrange_batch_inv_off() {
-        let mut terms = vec![F128::ZERO; ell];
-        let mut on_node = false;
-        for (i, slot) in terms.iter_mut().enumerate() {
-            let t = z + PHI_8_TABLE[node_base + i];
-            on_node |= t.is_zero();
-            *slot = t;
-        }
-        if !on_node {
-            let den_inv = lagrange_denominator_inv(k_skip, node_base);
-            // Montgomery batch inverse: prefix[i] = ∏_{j < i} terms[j].
-            let mut prefix = vec![F128::ZERO; ell];
-            let mut acc = F128::ONE;
-            for (i, slot) in prefix.iter_mut().enumerate() {
-                *slot = acc;
-                acc *= terms[i];
-            }
-            let total = acc;
-            let mut suffix = total.inv();
-            for i in (0..ell).rev() {
-                weights[i] = total * (prefix[i] * suffix) * den_inv[i];
-                suffix *= terms[i];
-            }
-            return weights;
-        }
+        lagrange_pair_weights(k_skip, node_base, z, z * (z + F128::ONE), &mut weights);
+        return weights;
     }
 
     for i in 0..ell {
@@ -421,12 +414,8 @@ pub fn interpolate_at_z_on_lambda(values: &[F128], k_skip: usize, z: F128) -> F1
 /// Fused interpolation on `Λ` (`interpolate_at_z_on_lambda`) and construction
 /// of [`UniSkipFoldTable`] on `S` at the same fold challenge `z`.
 ///
-/// Both domains (`Λ` at `node_base = 2^k_skip` and `S` at `node_base = 0`)
-/// evaluate `2^k_skip` Lagrange weights at `z`, each requiring a Montgomery
-/// batch inversion of its `2^k_skip` node-difference terms `z + φ_8(j)`.
-/// Batching all `2 · 2^k_skip` terms into a single prefix-product sweep replaces
-/// two `F128::inv()` calls with one while keeping every cofactor product and
-/// the `UniSkipFoldTable` allocation identical.
+/// At the ranked width both domains share z(z+1), their normalization, and
+/// one stack buffer. Finish the Λ dot product before overwriting it for S.
 pub fn interpolate_lambda_and_fold_table(
     values_on_lambda: &[F128],
     k_skip: usize,
@@ -438,55 +427,15 @@ pub fn interpolate_lambda_and_fold_table(
     assert_eq!(ell % 8, 0, "k_skip must be ≥ 3 (need ell divisible by 8)");
 
     if !lagrange_batch_inv_off() && ell == 64 {
-        let mut terms_s = [F128::ZERO; 64];
-        let mut terms_l = [F128::ZERO; 64];
-        let mut on_node = false;
-        for i in 0..64 {
-            let ts = z + PHI_8_TABLE[i];
-            let tl = z + PHI_8_TABLE[64 + i];
-            on_node |= ts.is_zero() | tl.is_zero();
-            terms_s[i] = ts;
-            terms_l[i] = tl;
-        }
-        if !on_node {
-            let den_s = lagrange_denominator_inv(k_skip, 0);
-            let den_l = lagrange_denominator_inv(k_skip, 64);
-
-            let mut prefix_s = [F128::ZERO; 64];
-            let mut acc_s = F128::ONE;
-            for i in 0..64 {
-                prefix_s[i] = acc_s;
-                acc_s *= terms_s[i];
-            }
-            let total_s = acc_s;
-
-            let mut prefix_l = [F128::ZERO; 64];
-            let mut acc_l = F128::ONE;
-            for i in 0..64 {
-                prefix_l[i] = acc_l;
-                acc_l *= terms_l[i];
-            }
-            let total_l = acc_l;
-
-            let inv_both = (total_s * total_l).inv();
-            let mut suffix_s = inv_both * total_l;
-            let mut suffix_l = inv_both * total_s;
-
-            let mut c_eval = F128::ZERO;
-            for i in (0..64).rev() {
-                let w_l = total_l * (prefix_l[i] * suffix_l) * den_l[i];
-                suffix_l *= terms_l[i];
-                c_eval += w_l * values_on_lambda[i];
-            }
-
-            let mut weights_s = [F128::ZERO; 64];
-            for i in (0..64).rev() {
-                weights_s[i] = total_s * (prefix_s[i] * suffix_s) * den_s[i];
-                suffix_s *= terms_s[i];
-            }
-
-            return (c_eval, UniSkipFoldTable::from_weights(8, &weights_s));
-        }
+        let mut weights = [F128::ZERO; 64];
+        let z_pair = z * (z + F128::ONE);
+        lagrange_pair_weights(k_skip, ell, z, z_pair, &mut weights);
+        let c_eval = values_on_lambda
+            .iter()
+            .zip(&weights)
+            .fold(F128::ZERO, |acc, (&v, &w)| acc + v * w);
+        lagrange_pair_weights(k_skip, 0, z, z_pair, &mut weights);
+        return (c_eval, UniSkipFoldTable::from_weights(8, &weights));
     }
 
     let c_eval = interpolate_at_z_on_lambda(values_on_lambda, k_skip, z);
@@ -735,8 +684,8 @@ fn r2_gfni_mats(table: &UniSkipFoldTable) -> Option<[u64; 128]> {
 ///
 ///   `data[j * 256 + v] = Σ_{b : bit b of v set} weights[8j + b]`
 ///
-/// where `weights = lagrange_weights_naive(k_skip, z)`. Built incrementally by
-/// XOR-composition over the set bits of `v` (one XOR per non-power-of-2 entry).
+/// where `weights = lagrange_weights_naive(k_skip, z)`. Low and high
+/// nibble sums compose each entry in byte-index order.
 ///
 /// Per-row fold then becomes one table lookup + XOR per byte (n_chunks lookups
 /// total instead of `ell` Lagrange multiplications).
@@ -756,22 +705,15 @@ impl UniSkipFoldTable {
     }
 
     pub(crate) fn from_weights(n_chunks: usize, weights: &[F128]) -> Self {
+        use crate::pcs::ring_switch::subset_sums_4;
+
         assert_eq!(weights.len(), n_chunks * 8);
-        let mut data = vec![F128::ZERO; n_chunks * 256];
-        for j in 0..n_chunks {
-            let basis = &weights[8 * j..8 * j + 8];
-            // v = 0: zero (already initialized).
-            for b in 0..8 {
-                data[j * 256 + (1 << b)] = basis[b];
-            }
-            // Non-powers-of-2: composed by XOR of (v ^ lo_bit) and lo_bit entries.
-            for v in 3usize..256 {
-                if (v & (v - 1)) == 0 {
-                    continue; // skip powers of 2 (already written)
-                }
-                let lo_bit = v.isolate_lowest_one();
-                let parent = v ^ lo_bit;
-                data[j * 256 + v] = data[j * 256 + parent] + data[j * 256 + lo_bit];
+        let mut data = Vec::with_capacity(n_chunks * 256);
+        for basis in weights.chunks_exact(8) {
+            let low = subset_sums_4([basis[0], basis[1], basis[2], basis[3]]);
+            let high = subset_sums_4([basis[4], basis[5], basis[6], basis[7]]);
+            for h in high {
+                data.extend(low.iter().map(|&l| h + l));
             }
         }
         Self { n_chunks, data }

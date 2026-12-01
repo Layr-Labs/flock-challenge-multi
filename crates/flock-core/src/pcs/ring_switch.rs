@@ -374,7 +374,7 @@ fn deferred_split_n_lo(n: usize) -> usize {
 /// `sums[mask]` = `Σ_{k=0..4 : bit_k(mask) = 1} elems[k]` for `mask ∈ 0..16`.
 /// Cost: 15 F128 additions (8 + 4 + 2 + 1) via the standard doubling pattern.
 #[inline(always)]
-fn subset_sums_4(elems: [F128; 4]) -> [F128; 16] {
+pub(crate) fn subset_sums_4(elems: [F128; 4]) -> [F128; 16] {
     let mut sums = [F128::ZERO; 16];
     // After processing elem[i], sums[0..2^(i+1)] are populated with the
     // subset sums over elems[0..=i].
