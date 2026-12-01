@@ -4532,6 +4532,11 @@ pub(crate) unsafe fn gfni_fold64_rows_masked_tr_bcast4_y<const YS: bool>(
 #[repr(C, align(64))]
 struct FoldCache([F128; 64]);
 
+/// [`FoldCache`] plus one spare F128, so the round-two kernel's +8-byte
+/// Karatsuba reload of the last group stays inside the object.
+#[repr(C, align(64))]
+struct FoldCacheK([F128; 64], F128);
+
 #[repr(C, align(64))]
 struct R4SplitBuf([F128; 32]);
 
@@ -7156,14 +7161,14 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
     unsafe {
         let mut acc = [WideGhashX4::zero(); 8];
         let mut acc4 = [WideGhashX4::zero(); 10];
-        let mut fa_store = core::mem::MaybeUninit::<FoldCache>::uninit();
-        let mut fb_store = core::mem::MaybeUninit::<FoldCache>::uninit();
+        let mut fa_store = core::mem::MaybeUninit::<FoldCacheK>::uninit();
+        let mut fb_store = core::mem::MaybeUninit::<FoldCacheK>::uninit();
         let fa_work = (*fa_store.as_mut_ptr()).0.as_mut_ptr();
         let fb_work = (*fb_store.as_mut_ptr()).0.as_mut_ptr();
         // A distinct first-quarter cache survives until the last quarter.
         // PAIR=false leaves these unused and removes them at compile time.
-        let mut fa_first_store = core::mem::MaybeUninit::<FoldCache>::uninit();
-        let mut fb_first_store = core::mem::MaybeUninit::<FoldCache>::uninit();
+        let mut fa_first_store = core::mem::MaybeUninit::<FoldCacheK>::uninit();
+        let mut fb_first_store = core::mem::MaybeUninit::<FoldCacheK>::uninit();
         let fa_first = core::ptr::addr_of_mut!((*fa_first_store.as_mut_ptr()).0).cast::<F128>();
         let fb_first = core::ptr::addr_of_mut!((*fb_first_store.as_mut_ptr()).0).cast::<F128>();
         let mut fa = fa_work;
@@ -7238,135 +7243,102 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
             }};
         }
 
-        macro_rules! ld_group {
-            ($g:expr) => {{
-                let g_off = 4 * ($g as usize);
-                (
-                    _mm512_loadu_si512(fa.add(g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fa.add(16 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fa.add(32 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fa.add(48 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fb.add(g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fb.add(16 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fb.add(32 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512(fb.add(48 + g_off).cast::<__m512i>()),
+        // Karatsuba products (lane r2k): every `acc[i]` here receives only
+        // F128 products, so each one is accumulated as lo += x0·y0,
+        // hi += x1·y1, mid += (x0+x1)·(y0+y1), and `mid += lo + hi` is applied
+        // once before the lane reduction (characteristic two, exact). Three
+        // carry-less multiplies per product instead of four; the folds
+        // x0+x1 come from a +8-byte reload of the same cache line (load port)
+        // and are linear, so a combined operand's fold is the XOR of folds.
+        macro_rules! kfold {
+            ($p:expr) => {{
+                let p = $p;
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.cast::<__m512i>()),
+                    _mm512_loadu_si512(p.cast::<u8>().add(8).cast::<__m512i>()),
                 )
-            }};
-        }
-
-        macro_rules! accum1 {
-            ($g0:expr, $grp:expr) => {{
-                pf_quarter!($g0, $grp);
-                let (a0w, a1w, a2w, a3w, b0, b1, b2, b3) = ld_group!($grp);
-                acc[0].mul_acc(a1w, b1);
-                acc[1].mul_acc(_mm512_xor_si512(a0w, a1w), _mm512_xor_si512(b0, b1));
-                acc[2].mul_acc(a3w, b3);
-                acc[3].mul_acc(_mm512_xor_si512(a2w, a3w), _mm512_xor_si512(b2, b3));
-                acc[4].mul_acc(a2w, b2);
-                let e_aw = _mm512_xor_si512(a0w, a2w);
-                let e_b = _mm512_xor_si512(b0, b2);
-                let o_aw = _mm512_xor_si512(a1w, a3w);
-                let o_b = _mm512_xor_si512(b1, b3);
-                acc[5].mul_acc(e_aw, e_b);
-                acc[6].mul_acc(o_aw, o_b);
-                acc[7].mul_acc(_mm512_xor_si512(e_aw, o_aw), _mm512_xor_si512(e_b, o_b));
-            }};
-        }
-
-        macro_rules! accum2 {
-            ($g0:expr, $grp0:expr, $grp1:expr) => {{
-                pf_quarter!($g0, $grp0);
-                let (a0w, a1w, a2w, a3w, b0, b1, b2, b3) = ld_group!($grp0);
-                pf_quarter!($g0, $grp1);
-                let (c0w, c1w, c2w, c3w, d0, d1, d2, d3) = ld_group!($grp1);
-                acc[0].mul_acc2(a1w, b1, c1w, d1);
-                acc[1].mul_acc2(
-                    _mm512_xor_si512(a0w, a1w),
-                    _mm512_xor_si512(b0, b1),
-                    _mm512_xor_si512(c0w, c1w),
-                    _mm512_xor_si512(d0, d1),
-                );
-                acc[2].mul_acc2(a3w, b3, c3w, d3);
-                acc[3].mul_acc2(
-                    _mm512_xor_si512(a2w, a3w),
-                    _mm512_xor_si512(b2, b3),
-                    _mm512_xor_si512(c2w, c3w),
-                    _mm512_xor_si512(d2, d3),
-                );
-                acc[4].mul_acc2(a2w, b2, c2w, d2);
-                let e_aw = _mm512_xor_si512(a0w, a2w);
-                let e_b = _mm512_xor_si512(b0, b2);
-                let o_aw = _mm512_xor_si512(a1w, a3w);
-                let o_b = _mm512_xor_si512(b1, b3);
-                let e_cw = _mm512_xor_si512(c0w, c2w);
-                let e_d = _mm512_xor_si512(d0, d2);
-                let o_cw = _mm512_xor_si512(c1w, c3w);
-                let o_d = _mm512_xor_si512(d1, d3);
-                acc[5].mul_acc2(e_aw, e_b, e_cw, e_d);
-                acc[6].mul_acc2(o_aw, o_b, o_cw, o_d);
-                acc[7].mul_acc2(
-                    _mm512_xor_si512(e_aw, o_aw),
-                    _mm512_xor_si512(e_b, o_b),
-                    _mm512_xor_si512(e_cw, o_cw),
-                    _mm512_xor_si512(e_d, o_d),
-                );
             }};
         }
 
         macro_rules! ld_group2 {
             ($fa:expr, $fb:expr, $g:expr) => {{
                 let g_off = 4 * ($g as usize);
+                let (pa, pb) = ($fa.add(g_off), $fb.add(g_off));
                 (
-                    _mm512_loadu_si512($fa.add(g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fa.add(16 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fa.add(32 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fa.add(48 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fb.add(g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fb.add(16 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fb.add(32 + g_off).cast::<__m512i>()),
-                    _mm512_loadu_si512($fb.add(48 + g_off).cast::<__m512i>()),
+                    [
+                        _mm512_loadu_si512(pa.cast::<__m512i>()),
+                        _mm512_loadu_si512(pa.add(16).cast::<__m512i>()),
+                        _mm512_loadu_si512(pa.add(32).cast::<__m512i>()),
+                        _mm512_loadu_si512(pa.add(48).cast::<__m512i>()),
+                    ],
+                    [
+                        _mm512_loadu_si512(pb.cast::<__m512i>()),
+                        _mm512_loadu_si512(pb.add(16).cast::<__m512i>()),
+                        _mm512_loadu_si512(pb.add(32).cast::<__m512i>()),
+                        _mm512_loadu_si512(pb.add(48).cast::<__m512i>()),
+                    ],
+                    [kfold!(pa), kfold!(pa.add(16)), kfold!(pa.add(32)), kfold!(pa.add(48))],
+                    [kfold!(pb), kfold!(pb.add(16)), kfold!(pb.add(32)), kfold!(pb.add(48))],
                 )
             }};
         }
 
-        // MERGE: one `accum2` body over a group of each of two caches (the
-        // first quarter's group 1 and the last quarter's group 2, the two
-        // groups `accum1` handles alone), instead of two `accum1` passes.
+        macro_rules! ld_group {
+            ($g:expr) => {{ ld_group2!(fa, fb, $g) }};
+        }
+
+        // The eight round-two products of one group: operands (x, fold x).
+        macro_rules! prods {
+            ($a:expr, $b:expr, $fa_:expr, $fb_:expr) => {{
+                let (a, b, f, g) = ($a, $b, $fa_, $fb_);
+                let e_a = _mm512_xor_si512(a[0], a[2]); let e_b = _mm512_xor_si512(b[0], b[2]);
+                let o_a = _mm512_xor_si512(a[1], a[3]); let o_b = _mm512_xor_si512(b[1], b[3]);
+                let ef_a = _mm512_xor_si512(f[0], f[2]); let ef_b = _mm512_xor_si512(g[0], g[2]);
+                let of_a = _mm512_xor_si512(f[1], f[3]); let of_b = _mm512_xor_si512(g[1], g[3]);
+                [
+                    (a[1], f[1], b[1], g[1]),
+                    (_mm512_xor_si512(a[0], a[1]), _mm512_xor_si512(f[0], f[1]), _mm512_xor_si512(b[0], b[1]), _mm512_xor_si512(g[0], g[1])),
+                    (a[3], f[3], b[3], g[3]),
+                    (_mm512_xor_si512(a[2], a[3]), _mm512_xor_si512(f[2], f[3]), _mm512_xor_si512(b[2], b[3]), _mm512_xor_si512(g[2], g[3])),
+                    (a[2], f[2], b[2], g[2]),
+                    (e_a, ef_a, e_b, ef_b),
+                    (o_a, of_a, o_b, of_b),
+                    (_mm512_xor_si512(e_a, o_a), _mm512_xor_si512(ef_a, of_a), _mm512_xor_si512(e_b, o_b), _mm512_xor_si512(ef_b, of_b)),
+                ]
+            }};
+        }
+
+        macro_rules! accum1 {
+            ($g0:expr, $grp:expr) => {{
+                pf_quarter!($g0, $grp);
+                let (a, b, f, g) = ld_group!($grp);
+                let p = prods!(a, b, f, g);
+                for i in 0..8 {
+                    let (x, fx, y, fy) = p[i];
+                    acc[i].mul_acc_kara(x, fx, y, fy);
+                }
+            }};
+        }
+
         macro_rules! accum2x {
             ($fa:expr, $fb:expr, $grp0:expr, $fc:expr, $fd:expr, $grp1:expr) => {{
-                let (a0w, a1w, a2w, a3w, b0, b1, b2, b3) = ld_group2!($fa, $fb, $grp0);
-                let (c0w, c1w, c2w, c3w, d0, d1, d2, d3) = ld_group2!($fc, $fd, $grp1);
-                acc[0].mul_acc2(a1w, b1, c1w, d1);
-                acc[1].mul_acc2(
-                    _mm512_xor_si512(a0w, a1w),
-                    _mm512_xor_si512(b0, b1),
-                    _mm512_xor_si512(c0w, c1w),
-                    _mm512_xor_si512(d0, d1),
-                );
-                acc[2].mul_acc2(a3w, b3, c3w, d3);
-                acc[3].mul_acc2(
-                    _mm512_xor_si512(a2w, a3w),
-                    _mm512_xor_si512(b2, b3),
-                    _mm512_xor_si512(c2w, c3w),
-                    _mm512_xor_si512(d2, d3),
-                );
-                acc[4].mul_acc2(a2w, b2, c2w, d2);
-                let e_aw = _mm512_xor_si512(a0w, a2w);
-                let e_b = _mm512_xor_si512(b0, b2);
-                let o_aw = _mm512_xor_si512(a1w, a3w);
-                let o_b = _mm512_xor_si512(b1, b3);
-                let e_cw = _mm512_xor_si512(c0w, c2w);
-                let e_d = _mm512_xor_si512(d0, d2);
-                let o_cw = _mm512_xor_si512(c1w, c3w);
-                let o_d = _mm512_xor_si512(d1, d3);
-                acc[5].mul_acc2(e_aw, e_b, e_cw, e_d);
-                acc[6].mul_acc2(o_aw, o_b, o_cw, o_d);
-                acc[7].mul_acc2(
-                    _mm512_xor_si512(e_aw, o_aw),
-                    _mm512_xor_si512(e_b, o_b),
-                    _mm512_xor_si512(e_cw, o_cw),
-                    _mm512_xor_si512(e_d, o_d),
-                );
+                let (a, b, f, g) = ld_group2!($fa, $fb, $grp0);
+                let (c, d, h, k) = ld_group2!($fc, $fd, $grp1);
+                let p = prods!(a, b, f, g);
+                let q = prods!(c, d, h, k);
+                for i in 0..8 {
+                    let (x0, fx0, y0, fy0) = p[i];
+                    let (x1, fx1, y1, fy1) = q[i];
+                    acc[i].mul_acc2_kara(x0, fx0, y0, fy0, x1, fx1, y1, fy1);
+                }
+            }};
+        }
+
+        macro_rules! accum2 {
+            ($g0:expr, $grp0:expr, $grp1:expr) => {{
+                pf_quarter!($g0, $grp0);
+                pf_quarter!($g0, $grp1);
+                accum2x!(fa, fb, $grp0, fa, fb, $grp1);
             }};
         }
 
@@ -7451,6 +7423,7 @@ unsafe fn round2_lookahead_chunk_baked_elide_r4_impl<const PAIR: bool, const YA:
             x_lo += 128;
         }
 
+        for a in acc.iter_mut() { a.kara_finish(); }
         let red: [__m512i; 8] = if SPLIT {
             core::array::from_fn(|i| { let v = acc[i].reduce_lanes(); _mm512_shuffle_i64x2::<0xD8>(v, v) })
         } else { core::array::from_fn(|i| acc[i].reduce_lanes()) };

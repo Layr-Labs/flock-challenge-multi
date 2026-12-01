@@ -458,6 +458,50 @@ impl WideGhashX4 {
         self.mid = _mm512_ternarylogic_epi64::<0x96>(self.mid, c01_1, c10_1);
     }
 
+    /// Karatsuba accumulation: `fx`/`fy` carry `x0 + x1` / `y0 + y1` in each
+    /// lane's low qword. Leaves `mid` holding the sum of (x0+x1)(y0+y1); call
+    /// [`Self::kara_finish`] once, after the last product, and only when
+    /// every product in this accumulator went through the `_kara` methods.
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    pub unsafe fn mul_acc_kara(&mut self, x: __m512i, fx: __m512i, y: __m512i, fy: __m512i) {
+        self.lo = _mm512_xor_si512(self.lo, _mm512_clmulepi64_epi128::<0x00>(x, y));
+        self.hi = _mm512_xor_si512(self.hi, _mm512_clmulepi64_epi128::<0x11>(x, y));
+        self.mid = _mm512_xor_si512(self.mid, _mm512_clmulepi64_epi128::<0x00>(fx, fy));
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn mul_acc2_kara(
+        &mut self,
+        x0: __m512i, fx0: __m512i, y0: __m512i, fy0: __m512i,
+        x1: __m512i, fx1: __m512i, y1: __m512i, fy1: __m512i,
+    ) {
+        self.lo = _mm512_ternarylogic_epi64::<0x96>(
+            self.lo,
+            _mm512_clmulepi64_epi128::<0x00>(x0, y0),
+            _mm512_clmulepi64_epi128::<0x00>(x1, y1),
+        );
+        self.hi = _mm512_ternarylogic_epi64::<0x96>(
+            self.hi,
+            _mm512_clmulepi64_epi128::<0x11>(x0, y0),
+            _mm512_clmulepi64_epi128::<0x11>(x1, y1),
+        );
+        self.mid = _mm512_ternarylogic_epi64::<0x96>(
+            self.mid,
+            _mm512_clmulepi64_epi128::<0x00>(fx0, fy0),
+            _mm512_clmulepi64_epi128::<0x00>(fx1, fy1),
+        );
+    }
+
+    /// Turn a Karatsuba-accumulated `mid` into the schoolbook middle term.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn kara_finish(&mut self) {
+        self.mid = _mm512_ternarylogic_epi64::<0x96>(self.mid, self.lo, self.hi);
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn mul_acc_one(&mut self, x: __m512i) {
