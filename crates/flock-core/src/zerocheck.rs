@@ -535,6 +535,33 @@ fn w30_elide_debug() -> bool {
     *ON
 }
 
+/// Diagnostic only: canonical packed rows (2 KiB per compression, 64 bytes
+/// per window) rebuilt from an octa-major block stream; windows outside
+/// `live` stay zero. See `Round1AbInner::set_octa_packed` for the layout.
+fn octa_blocks_to_canonical(blocks: &[u8], live: core::ops::Range<usize>) -> Vec<u8> {
+    use rayon::prelude::*;
+    assert_eq!(blocks.len(), (1usize << 18) * 2048);
+    let mut out = vec![0u8; blocks.len()];
+    let base = out.as_mut_ptr() as usize;
+    (0..1usize << 15).into_par_iter().for_each(|idx| {
+        let (kpair, group) = (idx >> 10, idx & 1023);
+        for w in live.clone() {
+            let block = &blocks[(idx * 32 + w) * 512..(idx * 32 + w + 1) * 512];
+            for lane in 0..8 {
+                let comp = 2048 * kpair + group + 65536 * (lane / 2) + 1024 * (lane % 2);
+                // SAFETY: every (octa, lane) pair is a distinct compression.
+                let line = unsafe {
+                    core::slice::from_raw_parts_mut((base as *mut u8).add(comp * 2048 + 64 * w), 64)
+                };
+                for q in 0..64 {
+                    line[q] = block[8 * q + lane];
+                }
+            }
+        }
+    });
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_packed_padded_inner<C: Challenger>(
     a_packed: &[u8],
@@ -558,6 +585,27 @@ fn prove_packed_padded_inner<C: Challenger>(
     assert_eq!(a_packed.len(), expected_bytes);
     assert_eq!(b_packed.len(), expected_bytes);
     assert_eq!(c_packed.len(), expected_bytes);
+    // Octa-major packed streams (`Round1AbInner::set_octa_packed`): round two
+    // and the rounds 3+4+5 pass read the blocks natively; nothing else reads
+    // the packed rows on the ranked path.
+    let octa_blocks: Option<(&[u8], &[u8])> = precomputed_ab
+        .as_ref()
+        .filter(|ab| ab.octa_packed())
+        .map(|_| (a_packed, b_packed));
+    // Diagnostic toggles (slow, never set by the ranked worker's cleared
+    // environment): rebuild canonical rows and run the incumbent reader for
+    // round two (`FLOCK_OCTA_R2_CANON=1`) and/or rounds 3+4+5
+    // (`FLOCK_OCTA_R345_CANON=1`), to bisect a mismatch between the layouts.
+    let octa_r2_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R2_CANON").is_some();
+    let octa_r345_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R345_CANON").is_some();
+    let octa_canon = octa_blocks.filter(|_| octa_r2_canon || octa_r345_canon).map(|(oa, ob)| {
+        assert_eq!(m, 32, "octa-major packed rows are the ranked 2^18-compression shape");
+        (octa_blocks_to_canonical(oa, 0..31), octa_blocks_to_canonical(ob, 2..30))
+    });
+    let (a_packed, b_packed) = match octa_canon.as_ref() {
+        Some((a, b)) => (&a[..], &b[..]),
+        None => (a_packed, b_packed),
+    };
     let n_mlv = m - k_skip;
 
     challenger.observe_label(b"flock-zerocheck-v0");
@@ -644,6 +692,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             // Fold4/quad fallback consumers require dense AB. In particular,
             // disabling identity-C must not expose the producer's omitted
             // one-row windows as though they had been initialized.
+            assert!(octa_blocks.is_none() || (octa_r2_canon && octa_r345_canon), "octa-major packed rows reached a canonical-row reader; set FLOCK_NO_OCTA_AB=1 with this configuration");
             ab_inner.restore_full_if_ranked_one_rows_elided(a_packed, b_packed, inv_table);
         }
         if let Some((c_identity_z, roots)) = c_identity_z {
@@ -964,6 +1013,7 @@ fn prove_packed_padded_inner<C: Challenger>(
         && !three_var_off();
     let mut la4: Option<multilinear::Round4Lookahead> = None;
     crate::rstrace::ev("r2:call", 0);
+    assert!(use_nomat || octa_blocks.is_none() || octa_r2_canon, "octa-major packed rows reached a canonical-row reader; set FLOCK_NO_OCTA_AB=1 with this configuration");
     let (mut a_mlv, mut b_mlv, msg_1, msg_inf, lookahead) = if use_nomat {
         let ((m1, mi, la), r4) = uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
             a_packed,
@@ -976,6 +1026,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             packed_eq.as_ref(),
             r2_canon_rows.as_deref(),
             want_3var,
+            octa_blocks.filter(|_| !octa_r2_canon),
         );
         la4 = r4;
         (Vec::new(), Vec::new(), m1, mi, Some(la))
@@ -1338,6 +1389,7 @@ fn prove_packed_padded_inner<C: Challenger>(
                     pre_wtab_casc,
                     b7,
                     a31,
+                    octa_blocks.filter(|_| !octa_r345_canon),
                 );
             assert_eq!(la7_next.is_some(), c3_r345, "deeper cascade route did not run");
             if b7 {
@@ -1356,6 +1408,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             // With c3_r345 the tables are octet-layout; level 1 reads them as such.
             (m1, mi, lm_out && !c3_r345)
         } else if level == 0 && use_nomat {
+            assert!(octa_blocks.is_none() || octa_r345_canon, "octa-major packed rows reached a canonical-row reader; set FLOCK_NO_OCTA_AB=1 with this configuration");
             // Rounds 3+4 straight from the packed witness (see above); the
             // outputs land in freshly taken N/4 buffers, and the old (empty)
             // pair is dropped. Also yields the round-five lookahead.
