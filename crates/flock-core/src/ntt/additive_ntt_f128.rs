@@ -3956,7 +3956,7 @@ impl AdditiveNttF128 {
         lanes4_tail: usize,
         stage_perm: bool,
         tw4: &[kernels::FourBlock],
-        tw2: &[[[F128; 3]; 16]],
+        tw2: &[[[[F128; 2]; 3]; 16]],
         blocked: bool,
     ) {
         debug_assert_eq!(row_len, 64);
@@ -4039,7 +4039,7 @@ impl AdditiveNttF128 {
         r: usize,
         lanes2: usize,
         stage_perm: bool,
-        tw2: &[[[F128; 3]; 16]],
+        tw2: &[[[[F128; 2]; 3]; 16]],
         blocked: bool,
     ) {
         debug_assert_eq!(row_len, 64);
@@ -4108,7 +4108,7 @@ impl AdditiveNttF128 {
         r: usize,
         lanes2: usize,
         stage_perm: bool,
-        tw2_block: &[[F128; 3]; 16],
+        tw2_block: &[[[F128; 2]; 3]; 16],
         blocked: bool,
     ) {
         if !kernels::publish_nt_hot_enabled() {
@@ -4125,7 +4125,7 @@ impl AdditiveNttF128 {
         // final consumer of its four staging rows, and the 16 quads partition
         // this block's 64 logical rows.
         unsafe {
-            for (m, &[t_outer, t_inner_a, t_inner_b]) in tw2_block.iter().enumerate() {
+            for (m, tw_pairs) in tw2_block.iter().enumerate() {
                 let k = 4 * m;
                 let p = region.add(seed_top_stage_row(k, stage_perm) * row_len);
                 let step = g2_stride * row_len;
@@ -4135,7 +4135,7 @@ impl AdditiveNttF128 {
                             * row_len,
                     )
                 };
-                kernels::butterfly_fused_2layer_publish_nt_hot::<ALIGNED_ZMM>(
+                kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<ALIGNED_ZMM>(
                     p,
                     step,
                     dst(k),
@@ -4143,9 +4143,7 @@ impl AdditiveNttF128 {
                     dst(k + 2),
                     dst(k + 3),
                     lanes2,
-                    t_outer,
-                    t_inner_a,
-                    t_inner_b,
+                    tw_pairs,
                 );
             }
         }
@@ -4170,7 +4168,7 @@ impl AdditiveNttF128 {
         r: usize,
         lanes2: usize,
         stage_perm: bool,
-        tw2_block: &[[F128; 3]; 16],
+        tw2_block: &[[[F128; 2]; 3]; 16],
         blocked: bool,
     ) {
         let g2_stride: usize = if stage_perm { 16 } else { 1 };
@@ -4178,7 +4176,8 @@ impl AdditiveNttF128 {
         // final consumer of its four staging rows, and the 16 quads partition
         // this block's 64 logical rows.
         unsafe {
-            for (m, &[t_outer, t_inner_a, t_inner_b]) in tw2_block.iter().enumerate() {
+            for (m, tw_pairs) in tw2_block.iter().enumerate() {
+                let [t_outer, t_inner_a, t_inner_b] = [tw_pairs[0][0], tw_pairs[1][0], tw_pairs[2][0]];
                 let k = 4 * m;
                 let p = region.add(seed_top_stage_row(k, stage_perm) * row_len);
                 let step = g2_stride * row_len;
@@ -4272,15 +4271,15 @@ impl AdditiveNttF128 {
             })
             .collect();
 
-        let tw2: Vec<[[F128; 3]; 16]> = (0..8)
+        let x64 = F128 { lo: 0, hi: 1 };
+        let tw2: Vec<[[[F128; 2]; 3]; 16]> = (0..8)
             .map(|block| {
                 core::array::from_fn(|m| {
                     let outer_block = block * 16 + m;
-                    [
-                        self.twiddle(LAYER + 4, outer_block),
-                        self.twiddle(LAYER + 5, 2 * outer_block),
-                        self.twiddle(LAYER + 5, 2 * outer_block + 1),
-                    ]
+                    let t0 = self.twiddle(LAYER + 4, outer_block);
+                    let t1 = self.twiddle(LAYER + 5, 2 * outer_block);
+                    let t2 = self.twiddle(LAYER + 5, 2 * outer_block + 1);
+                    [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
                 })
             })
             .collect();
@@ -4598,7 +4597,8 @@ impl AdditiveNttF128 {
                             tw,
                         );
                     }
-                    for (m, &[t_outer, t_inner_a, t_inner_b]) in tw2[block].iter().enumerate() {
+                    for (m, tw_pairs) in tw2[block].iter().enumerate() {
+                        let [t_outer, t_inner_a, t_inner_b] = [tw_pairs[0][0], tw_pairs[1][0], tw_pairs[2][0]];
                         let p = region.add(perm(4 * m) * row_len);
                         let step = g2_stride * row_len;
                         let a = std::slice::from_raw_parts_mut(p, lanes2);

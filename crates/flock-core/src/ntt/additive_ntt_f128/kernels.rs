@@ -266,6 +266,50 @@ pub(super) fn publish_nt_hot_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 #[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+unsafe fn butterfly_fused_2layer_publish_nt_hot_cold<const ALIGNED_ZMM: bool>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+    outer_low: bool,
+    inner_low: bool,
+) {
+    unsafe {
+        match (outer_low, inner_low) {
+            (false, true) => {
+                x86_64::butterfly_fused_2layer_publish_nt_impl::<false, true, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                )
+            }
+            (true, false) => {
+                x86_64::butterfly_fused_2layer_publish_nt_impl::<true, false, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                )
+            }
+            (true, true) => {
+                x86_64::butterfly_fused_2layer_publish_nt_impl::<true, true, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                )
+            }
+            (false, false) => core::hint::unreachable_unchecked(),
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot<const ALIGNED_ZMM: bool>(
     src: *const F128,
@@ -284,30 +328,95 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot<const ALIGNED_ZMM: bo
     debug_assert!(!ALIGNED_ZMM || dst_a as usize % 64 == 0);
     let outer_low = t_outer.hi == 0;
     let inner_low = t_inner_a.hi == 0 && t_inner_b.hi == 0;
-    // SAFETY: forwarded caller contract; the flags are exactly the
-    // zero-high-limb preconditions of the selected specializations.
+    // SAFETY: forwarded caller contract; 127/128 quads take (false, false),
+    // so outlining the 3 cold arms cuts seed_top_publish2_block L1I ~3x.
+    unsafe {
+        if !outer_low && !inner_low {
+            x86_64::butterfly_fused_2layer_publish_nt_impl::<false, false, true, ALIGNED_ZMM>(
+                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+            );
+        } else {
+            butterfly_fused_2layer_publish_nt_hot_cold::<ALIGNED_ZMM>(
+                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                outer_low, inner_low,
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+unsafe fn butterfly_fused_2layer_publish_nt_hot_prepared_cold<const ALIGNED_ZMM: bool>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+    outer_low: bool,
+    inner_low: bool,
+) {
     unsafe {
         match (outer_low, inner_low) {
-            (false, false) => {
-                x86_64::butterfly_fused_2layer_publish_nt_impl::<false, false, true, ALIGNED_ZMM>(
-                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
-                )
-            }
             (false, true) => {
-                x86_64::butterfly_fused_2layer_publish_nt_impl::<false, true, true, ALIGNED_ZMM>(
-                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<false, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
                 )
             }
             (true, false) => {
-                x86_64::butterfly_fused_2layer_publish_nt_impl::<true, false, true, ALIGNED_ZMM>(
-                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<true, false, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
                 )
             }
             (true, true) => {
-                x86_64::butterfly_fused_2layer_publish_nt_impl::<true, true, true, ALIGNED_ZMM>(
-                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<true, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
                 )
             }
+            (false, false) => core::hint::unreachable_unchecked(),
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot_prepared<const ALIGNED_ZMM: bool>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+) {
+    debug_assert!(publish_nt_hot_enabled());
+    debug_assert!(lanes & 0xff == 60 || lanes == 64);
+    debug_assert!(!ALIGNED_ZMM || dst_a as usize % 64 == 0);
+    let outer_low = tw[0][0].hi == 0;
+    let inner_low = tw[1][0].hi == 0 && tw[2][0].hi == 0;
+    unsafe {
+        if !outer_low && !inner_low {
+            x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<false, false, ALIGNED_ZMM>(
+                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
+            );
+        } else {
+            butterfly_fused_2layer_publish_nt_hot_prepared_cold::<ALIGNED_ZMM>(
+                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw, outer_low, inner_low,
+            );
         }
     }
 }
