@@ -329,7 +329,7 @@ fn roots_only_matches_production_stripes() {
                             z.0.as_mut_ptr(),
                             a.0.as_mut_ptr(),
                             b.0.as_mut_ptr(),
-                            StreamProj { compact_z_tile_words:0, seed_window:None, ab_pend: core::ptr::null_mut(),
+                            StreamProj { octa_ab: false, octa_b_stage: core::ptr::null_mut(), compact_z_tile_words:0, seed_window:None, ab_pend: core::ptr::null_mut(),
                                 stage: stage.0.as_mut_ptr(),
                                 out: ab.0.as_mut_ptr(),
                                 out_stride: 29 * 64,
@@ -519,12 +519,239 @@ unsafe fn prepare16_legacy(init: u64, base: usize) -> Prepared16 {
 mod prepare16_fused;
 
 #[inline(always)]
-unsafe fn prepare16(init:u64,base:usize)->Prepared16 {
+unsafe fn prepare16_raw(init:u64,base:usize)->Prepared16 {
     #[cfg(target_feature="avx512dq")]
     {unsafe {prepare16_fused::prepare(init,base)}}
     #[cfg(not(target_feature="avx512dq"))]
     {unsafe {prepare16_legacy(init,base)}}
 }
+
+/// Paired tile inputs, memoised across the regeneration sites of one prove.
+///
+/// The root tiles are regenerated from the seed at three places (the round-one
+/// C arm, the lincheck fold and the opening fold), and every regeneration of a
+/// 16-compression pair starts with the same 25 SplitMix draws (50 64-bit
+/// finalisers, all multiplies on port 0, next to a GFNI fold that already
+/// saturates that port). The draws are a pure function of `(init, base)`, so
+/// the first site stores them and the later sites load them: 1.6 KiB per pair,
+/// 26 MiB for the ranked shape, against 380 MiB for the tiles themselves.
+///
+/// Every slot carries its own key and a sequence counter; a reader that does
+/// not see a stable slot with its own key computes the draws as before, so a
+/// stale, foreign or concurrently rewritten slot can only cost time.
+/// `FLOCK_NO_PREP16_CACHE=1` restores the uncached path in the same binary;
+/// `FLOCK_PREP16_CHECK=1` recomputes every hit and asserts equality.
+mod prep16_cache {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    /// 4096 tiles of 4 pairs.
+    pub(super) const SLOTS: usize = 16384;
+    /// 8 chaining-value draws, 16 message draws, 1 counter draw.
+    const VECS: usize = 25;
+
+    /// The table lives in `.bss`, not on the heap: a 26 MiB heap block
+    /// allocated mid-run would shift where the prover's own large buffers
+    /// land, and those are sensitive to their relative placement. One spare
+    /// slot keeps the next-slot prefetch inside the object.
+    #[repr(C, align(4096))]
+    struct Table(core::cell::UnsafeCell<[u8; (SLOTS + 1) * VECS * 64]>);
+    // SAFETY: only accessed under the per-slot sequence protocol below.
+    unsafe impl Sync for Table {}
+    static TABLE: Table = Table(core::cell::UnsafeCell::new([0u8; (SLOTS + 1) * VECS * 64]));
+    static SEQ: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    static KEY: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    pub(super) struct Cache {
+        data: *mut V16,
+        seq: &'static [AtomicU32; SLOTS],
+        key: &'static [AtomicU64; SLOTS],
+        check: bool,
+    }
+    // SAFETY: `data` points at `TABLE`, see above.
+    unsafe impl Sync for Cache {}
+    unsafe impl Send for Cache {}
+
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn get() -> Option<&'static Cache> {
+        static C: std::sync::LazyLock<Option<Cache>> = std::sync::LazyLock::new(|| {
+            // Opt-in: on the ranked 8488C the memo's first-site stores land
+            // in round one's C arm, which is round one's critical arm.
+            // `FLOCK_PREP16_CACHE=1` turns it on (yukonautominer 81a91062).
+            if std::env::var_os("FLOCK_PREP16_CACHE").is_none() {
+                return None;
+            }
+            Some(Cache {
+                data: TABLE.0.get().cast::<V16>(),
+                seq: &SEQ,
+                key: &KEY,
+                check: std::env::var_os("FLOCK_PREP16_CHECK").is_some(),
+            })
+        });
+        C.as_ref()
+    }
+
+    /// Slot of a pair base, if `base` has the tile generators' form
+    /// `physical / 256 + ((physical % 256) / 8) * 2048` with `physical` a
+    /// multiple of 16 below 2^18. The map is injective on that set.
+    #[inline(always)]
+    pub(super) fn slot_of(base: usize) -> Option<usize> {
+        let (q, r) = (base % 2048, base / 2048);
+        if q < 1024 && r < 32 && r % 2 == 0 {
+            Some(q * 16 + r / 2)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn build(v: &[V16; VECS]) -> Prepared16 {
+        unsafe {
+            Prepared16 {
+                cv: [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]],
+                message: [
+                    v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17], v[18],
+                    v[19], v[20], v[21], v[22], v[23],
+                ],
+                counter_lo: v[24],
+                counter_hi: _mm512_setzero_si512(),
+                block_len: _mm512_set1_epi32(64),
+                flags: _mm512_set1_epi32(11),
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_hit(got: &[V16; VECS], init: u64, base: usize) {
+        unsafe {
+            let want = prepare16_raw(init, base);
+            let w: [V16; VECS] = core::array::from_fn(|i| {
+                if i < 8 {
+                    want.cv[i]
+                } else if i < 24 {
+                    want.message[i - 8]
+                } else {
+                    want.counter_lo
+                }
+            });
+            for i in 0..VECS {
+                assert_eq!(
+                    _mm512_cmpneq_epi32_mask(got[i], w[i]),
+                    0,
+                    "prep16 cache hit differs: init={init:x} base={base} vec={i}"
+                );
+            }
+            let tail_ok = _mm512_test_epi32_mask(want.counter_hi, want.counter_hi) == 0
+                && _mm512_cmpneq_epi32_mask(want.block_len, _mm512_set1_epi32(64)) == 0
+                && _mm512_cmpneq_epi32_mask(want.flags, _mm512_set1_epi32(11)) == 0;
+            assert!(tail_ok, "prep16 constants changed");
+            let h = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if h % (SLOTS as u64) == 0 {
+                eprintln!("[prep16] checked hits={h} misses={}", MISSES.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    impl Cache {
+        /// # Safety
+        /// `slot < SLOTS` and `slot == slot_of(base)`.
+        #[inline(always)]
+        pub(super) unsafe fn fetch(&self, init: u64, slot: usize, base: usize) -> Prepared16 {
+            unsafe {
+                let seq = self.seq.get_unchecked(slot);
+                let key = self.key.get_unchecked(slot);
+                let p = self.data.add(slot * VECS);
+                let s1 = seq.load(Ordering::Acquire);
+                if s1 != 0 && s1 & 1 == 0 && key.load(Ordering::Acquire) == init {
+                    // Every site walks the pairs of a tile, and mostly the
+                    // tiles, in slot order; a pair's own work (BLAKE3, publish
+                    // and fold) is long enough to cover the next slot's
+                    // 25 lines.
+                    let nx = p.add(VECS).cast::<i8>();
+                    let mut l = 0;
+                    while l < VECS {
+                        _mm_prefetch(nx.add(64 * l), _MM_HINT_T0);
+                        l += 1;
+                    }
+                    let v: [V16; VECS] =
+                        core::array::from_fn(|i| core::ptr::read_volatile(p.add(i)));
+                    core::sync::atomic::fence(Ordering::Acquire);
+                    if seq.load(Ordering::Acquire) == s1 {
+                        if self.check {
+                            check_hit(&v, init, base);
+                        }
+                        return build(&v);
+                    }
+                }
+                let fresh = prepare16_raw(init, base);
+                if self.check {
+                    MISSES.fetch_add(1, Ordering::Relaxed);
+                }
+                let s = seq.load(Ordering::Relaxed);
+                if s & 1 == 0
+                    && seq
+                        .compare_exchange(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    key.store(init, Ordering::Release);
+                    // Streaming stores: the slot is next read by a later
+                    // phase, after gigabytes of other traffic, so keeping it
+                    // in cache would only cost a read-for-ownership now and a
+                    // dirty eviction later. The fence orders them before the
+                    // sequence store that publishes the slot.
+                    for i in 0..8 {
+                        _mm512_stream_si512(p.add(i).cast(), fresh.cv[i]);
+                    }
+                    for i in 0..16 {
+                        _mm512_stream_si512(p.add(8 + i).cast(), fresh.message[i]);
+                    }
+                    _mm512_stream_si512(p.add(24).cast(), fresh.counter_lo);
+                    _mm_sfence();
+                    // 2, 4, 6, ...: never 0 (the never-written state) again.
+                    let done = if s.wrapping_add(2) == 0 { 2 } else { s.wrapping_add(2) };
+                    seq.store(done, Ordering::Release);
+                }
+                fresh
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn prepare16(init: u64, base: usize) -> Prepared16 {
+    unsafe { prepare16_raw(init, base) }
+}
+
+/// [`prepare16`] through the memo table. Used by the shift-free tile
+/// generator only (round-one C arm, then the lincheck fold): the opening's
+/// generators are bound by carry-less multiplies on another port and measured
+/// slower with loads in place of the draws.
+#[inline(always)]
+unsafe fn prepare16_cached(init: u64, base: usize) -> Prepared16 {
+    unsafe {
+        if let Some(c) = prep16_cache::get() {
+            if let Some(slot) = prep16_cache::slot_of(base) {
+                return c.fetch(init, slot, base);
+            }
+        }
+        prepare16_raw(init, base)
+    }
+}
+
+// The slot map covers exactly the bases the tile generators produce.
+const _: () = {
+    let mut physical = 0usize;
+    while physical < 262144 {
+        let base = physical / 256 + ((physical % 256) / 8) * 2048;
+        let (q, r) = (base % 2048, base / 2048);
+        assert!(q < 1024 && r < 32 && r % 2 == 0);
+        assert!(q * 16 + r / 2 == physical / 16);
+        physical += 16;
+    }
+};
 
 #[derive(Clone, Copy)]
 enum DirectAction {
@@ -1149,6 +1376,9 @@ struct SfConsts {
     idx0: [u8; 64],
     idx1: [u8; 64],
     tr8: [u64; 8],
+    /// `idx0` / `idx1` re-based onto `[lo half | hi half]` (one 256-bit half
+    /// of each source side by side); the two coincide, see the const check.
+    idx_half: [u8; 64],
 }
 
 #[cfg(all(
@@ -1182,6 +1412,39 @@ static SF_CONSTS: SfConsts = SfConsts {
         a
     },
     tr8: [0x8040_2010_0804_0201u64; 8],
+    idx_half: {
+        let mut a = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            let byte = i / 8;
+            let lane = 7 - (i % 8);
+            a[i] = (if byte < 4 { lane * 4 + byte } else { 32 + lane * 4 + (byte - 4) }) as u8;
+            i += 1;
+        }
+        a
+    },
+};
+
+// The half-lane publish is the two-source permute exactly when `idx0` reads
+// only bytes 0..32 and `idx1` only bytes 32..64 of each source, at the same
+// in-half offsets. Checked at compile time against the original tables.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+const _: () = {
+    let mut i = 0;
+    while i < 64 {
+        let (a, b, h) = (SF_CONSTS.idx0[i], SF_CONSTS.idx1[i], SF_CONSTS.idx_half[i]);
+        // bit 6 selects the second source in the two-source permute
+        assert!(a & 63 < 32 && b & 63 >= 32);
+        assert!(a >> 6 == b >> 6 && (a & 63) + 32 == (b & 63));
+        assert!(h == (a & 31) + 32 * (a >> 6));
+        i += 1;
+    }
 };
 
 #[inline(always)]
@@ -1220,7 +1483,10 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
             target_feature = "avx512vbmi",
             target_feature = "gfni"
         ))]
-        let sf_consts_ptr = core::ptr::addr_of!(SF_CONSTS).cast::<u8>();
+        let (sf_ix, sf_tr): (V16, V16) = (
+            _mm512_load_si512(core::ptr::addr_of!(SF_CONSTS.idx_half).cast()),
+            _mm512_load_si512(core::ptr::addr_of!(SF_CONSTS.tr8).cast()),
+        );
 
         #[cfg(all(
             target_arch = "x86_64",
@@ -1234,24 +1500,27 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
                 let dst = out.add(($group) * 128);
                 let lo: V16 = $lo;
                 let hi: V16 = $hi;
-                let (_t0, _t1, _t2): (V16, V16, V16);
+                let (_t0, _t1): (V16, V16);
+                // Both index vectors only ever picked bytes from one 256-bit
+                // half of each source, so a lane shuffle plus one
+                // single-source byte permute replaces each two-source permute;
+                // the index and the transpose constant stay in registers.
                 core::arch::asm!(
-                    "vmovdqa64 {t0:z}, [{c} + 0]",
-                    "vpermi2b {t0:z}, {lo:z}, {hi:z}",
-                    "vmovdqa64 {t1:z}, [{c} + 64]",
-                    "vpermi2b {t1:z}, {lo:z}, {hi:z}",
-                    "vmovdqa64 {t2:z}, [{c} + 128]",
-                    "vgf2p8affineqb {t0:z}, {t2:z}, {t0:z}, 0",
-                    "vgf2p8affineqb {t1:z}, {t2:z}, {t1:z}, 0",
+                    "vshufi64x2 {t0:z}, {lo:z}, {hi:z}, 0x44",
+                    "vshufi64x2 {t1:z}, {lo:z}, {hi:z}, 0xEE",
+                    "vpermb {t0:z}, {ix:z}, {t0:z}",
+                    "vpermb {t1:z}, {ix:z}, {t1:z}",
+                    "vgf2p8affineqb {t0:z}, {tr:z}, {t0:z}, 0",
+                    "vgf2p8affineqb {t1:z}, {tr:z}, {t1:z}, 0",
                     "vmovdqa64 [{dst} + 0], {t0:z}",
                     "vmovdqa64 [{dst} + 64], {t1:z}",
-                    c = in(reg) sf_consts_ptr,
                     dst = in(reg) dst,
                     lo = in(zmm_reg) lo,
                     hi = in(zmm_reg) hi,
+                    ix = in(zmm_reg) sf_ix,
+                    tr = in(zmm_reg) sf_tr,
                     t0 = out(zmm_reg) _t0,
                     t1 = out(zmm_reg) _t1,
-                    t2 = out(zmm_reg) _t2,
                     options(nostack, preserves_flags),
                 );
             }};
@@ -1365,7 +1634,7 @@ pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
         for pair in 0..4 {
             let physical = tile * 64 + pair * 16;
             let base = physical / 256 + ((physical % 256) / 8) * 2048;
-            let input = prepare16(init, base);
+            let input = prepare16_cached(init, base);
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",

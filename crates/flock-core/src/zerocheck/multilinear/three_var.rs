@@ -348,7 +348,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_into_with_eq(
 ) -> (F128, F128, Round3Lookahead) {
     let (m1, mi, la, _) = fold3_from_packed_and_round_pair_lookahead_casc(
         a_packed, b_packed, m, k_skip, table, padding, a_out, b_out, rho, r_next5, eq_override,
-        out_lm, b_canonical, false, None, None, false, false,
+        out_lm, b_canonical, false, None, None, false, false, None,
     );
     (m1, mi, la)
 }
@@ -410,6 +410,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     pre_wtab_casc: Option<&[F128]>,
     b7: bool,
     a31: bool,
+    octa: Option<(&[u8], &[u8])>,
 ) -> (F128, F128, Round3Lookahead, Option<Round4Lookahead>) {
     use rayon::prelude::*;
     assert_eq!(k_skip, 6);
@@ -722,8 +723,110 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     let b_out = &mut b_out[..b_len];
     let a_len = a_out.len() / chunk_out * chunk_a;
     let a_out = &mut a_out[..a_len];
-    let (sum1_even, sum_inf_even, agg, la7_acc) =
+    // Octa-major packed streams (`Round1AbInner::set_octa_packed`): one leaf
+    // advances the eight incumbent chunks an octa range spans, lane by lane.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
+    let octa_sums: Option<R345Sums> = octa.map(|(oa, ob)| {
+        let (c, _, nt) = fast.as_ref().expect("octa-major packed rows need the AVX-512 route");
+        let bc = b_canon.as_ref().expect("octa-major packed rows need the canonical-B route");
+        assert!(casc, "octa-major packed rows need the cascade route");
+        assert_eq!(n, 1usize << 26, "octa-major packed rows are the ranked 2^18-compression shape");
+        assert_eq!(oa.len(), n * n_chunks);
+        assert_eq!(ob.len(), n * n_chunks);
+        // Compressions per incumbent chunk; lanes sit on compression bits 10, 16, 17.
+        let cpc = lo_size / 16;
+        assert!(lo_size.is_multiple_of(16) && cpc.is_power_of_two() && cpc <= 1024);
+        assert_eq!(hi_size * cpc, 1usize << 18);
+        let per_k = 1024 / cpc;
+        let groups = 32 * per_k;
+        let (ao, bo) = (a_out.as_mut_ptr() as usize, b_out.as_mut_ptr() as usize);
+        let wt_casc = wtab_casc.expect("cascade weight table");
+        let rec = crate::flat_par::sl1_aff_enabled() && hi_size <= crate::flat_par::SL1_OWN_CAP;
+        if rec {
+            *crate::flat_par::SL1_OWN_GEOM.lock().unwrap() = (ao, bo, chunk_a * 16, hi_size);
+        }
+        // B's structurally all-ones qwords are not stored (`octa_layout`);
+        // their fold under this pass's matrices, once.
+        let b_kappa = kernels::x86_64::OctaBC4Kappa::new(c);
+        let b_kappa = &*b_kappa;
+        let leaf8 = |g: usize| -> R345Sums {
+            let (kpair, t) = (g / per_k, g % per_k);
+            let stream = kpair * 1024 + t * cpc;
+            let c0 = 2048 * kpair + t * cpc;
+            let x_hi: [usize; 8] =
+                core::array::from_fn(|lane| (c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc);
+            if rec {
+                let th = rayon::current_thread_index().map_or(u8::MAX, |t| t.min(250) as u8);
+                for x in x_hi {
+                    crate::flat_par::SL1_OWN[x].store(th, core::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // SAFETY: the eight chunks of a leaf are distinct incumbent
+            // chunks and every incumbent chunk belongs to exactly one leaf,
+            // so all writes are disjoint; both tables outlive the join.
+            let outs: [(*mut F128, *mut F128); 8] = core::array::from_fn(|lane| unsafe {
+                (
+                    (ao as *mut F128).add(x_hi[lane] * chunk_a),
+                    (bo as *mut F128).add(x_hi[lane] * chunk_b),
+                )
+            });
+            let (ap, bp) = unsafe {
+                (
+                    oa.as_ptr().add(stream * crate::zerocheck::octa_layout::A_OCTA_BYTES),
+                    ob.as_ptr().add(stream * crate::zerocheck::octa_layout::B_OCTA_BYTES),
+                )
+            };
+            let eq_h: [F128; 8] = core::array::from_fn(|lane| eq_hi[x_hi[lane]]);
+            macro_rules! octa {
+                ($nt:literal, $b7:literal, $a31:literal) => {
+                    unsafe {
+                        kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
+                            ap, bp, &outs, &eq_h, lo_size, c, b_kappa, rho[2], wt_casc, bc, kappa6,
+                        )
+                    }
+                };
+            }
+            let (out, la7) = match (*nt, b7, a31) {
+                (true, true, true) => octa!(true, true, true),
+                (true, true, false) => octa!(true, true, false),
+                (true, false, _) => octa!(true, false, false),
+                (false, true, true) => octa!(false, true, true),
+                (false, true, false) => octa!(false, true, false),
+                (false, false, _) => octa!(false, false, false),
+            };
+            (out[0], out[1], [out[2], out[3], out[4], out[5], out[6], out[7]], la7)
+        };
         if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            crate::flat_par::team_map_reduce(groups, leaf8, id, op)
+        } else {
+            (0..groups).into_par_iter().map(leaf8).reduce(id, op)
+        }
+    });
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    )))]
+    let octa_sums: Option<R345Sums> = {
+        assert!(octa.is_none(), "octa-major packed rows need the native AVX-512 route");
+        None
+    };
+    let (sum1_even, sum_inf_even, agg, la7_acc) =
+        if let Some(sums) = octa_sums {
+            sums
+        } else if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
             super::team_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
         } else if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
             super::flat_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)

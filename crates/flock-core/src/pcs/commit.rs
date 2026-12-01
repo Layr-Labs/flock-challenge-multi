@@ -393,10 +393,13 @@ fn finalize_cpu_commit(
     let regroup_subtree_parents =
         subtree_parent_regroup_enabled(n_leaves, num_ntts, leaf_size, kind);
     let local_levels = AtomicUsize::new(usize::MAX);
-    let sub_blocks_done: Vec<std::sync::atomic::AtomicU32> =
+    // One counter per cache line: concurrently retiring sub-groups are
+    // usually adjacent, and 16 packed `AtomicU32`s per line made every
+    // retirement RMW (8192 per prove) bounce that line between cores.
+    let sub_blocks_done: Vec<LineU32> =
         if regroup_subtree_parents && n_leaves % RANKED_PARENT_SUBGROUP_LEAVES == 0 {
             (0..n_leaves / RANKED_PARENT_SUBGROUP_LEAVES)
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .map(|_| LineU32(std::sync::atomic::AtomicU32::new(0)))
                 .collect()
         } else {
             Vec::new()
@@ -409,8 +412,8 @@ fn finalize_cpu_commit(
     const SL2_SUPER: usize = 16;
     let sl2_super = sl2_super_enabled() && !sub_blocks_done.is_empty()
         && sub_blocks_done.len().is_multiple_of(SL2_SUPER);
-    let super_done: Vec<std::sync::atomic::AtomicU32> = if sl2_super {
-        (0..sub_blocks_done.len() / SL2_SUPER).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+    let super_done: Vec<LineU32> = if sl2_super {
+        (0..sub_blocks_done.len() / SL2_SUPER).map(|_| LineU32(std::sync::atomic::AtomicU32::new(0))).collect()
     } else {
         Vec::new()
     };
@@ -435,10 +438,11 @@ fn finalize_cpu_commit(
             // to their parent and only that parent level is retained. Ranked
             // deep-pass ranges are even-sized and pair-aligned, so workers
             // still own disjoint output ranges.
-            let stored_range = if merkle_cut_depth == 1 {
-                assert_eq!(range.start & 1, 0, "Merkle-cut range is not pair-aligned");
-                assert_eq!(range.len() & 1, 0, "Merkle-cut range has odd length");
-                (range.start >> 1)..(range.end >> 1)
+            let stored_range = if merkle_cut_depth >= 1 {
+                let a = 1usize << merkle_cut_depth;
+                assert_eq!(range.start % a, 0, "Merkle-cut range is not aligned to the cut");
+                assert_eq!(range.len() % a, 0, "Merkle-cut range is not a multiple of the cut");
+                (range.start >> merkle_cut_depth)..(range.end >> merkle_cut_depth)
             } else {
                 range.clone()
             };
@@ -453,6 +457,19 @@ fn finalize_cpu_commit(
             };
             if merkle_cut_depth == 1 {
                 merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
+            } else if merkle_cut_depth > 1 {
+                // Deeper cut: hash the leaf pairs and the next levels in a
+                // small worker-local scratch (L1-resident) and store only
+                // level `merkle_cut_depth`. Same pair hashes, same node values;
+                // the levels below the cut are never written to the tree.
+                let mut cur: Vec<merkle::Hash> = vec![[0u8; 32]; range.len() / 2];
+                merkle::hash_leaf_pairs_serial(bytes, leaf_size, &mut cur, kind);
+                for _ in 2..merkle_cut_depth {
+                    let mut nxt: Vec<merkle::Hash> = vec![[0u8; 32]; cur.len() / 2];
+                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
+                    cur = nxt;
+                }
+                merkle::hash_pairs_level_serial(&cur, out, kind);
             } else {
                 merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
             }
@@ -488,8 +505,8 @@ fn finalize_cpu_commit(
             }) else {
                 return;
             };
-            let parent_range = if merkle_cut_depth == 1 {
-                (parent_range.start >> 1)..(parent_range.end >> 1)
+            let parent_range = if merkle_cut_depth >= 1 {
+                (parent_range.start >> merkle_cut_depth)..(parent_range.end >> merkle_cut_depth)
             } else {
                 parent_range
             };
@@ -504,14 +521,21 @@ fn finalize_cpu_commit(
                 0
             };
             // Publish this sub-group's depth; every sub-group must agree.
-            let seen = match local_levels.compare_exchange(
-                usize::MAX,
-                depth,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => depth,
-                Err(prev) => prev,
+            // Read first: after the first sub-group publishes, every later
+            // one only needs a shared load, not a contended RFO.
+            let cur = local_levels.load(Ordering::Acquire);
+            let seen = if cur != usize::MAX {
+                cur
+            } else {
+                match local_levels.compare_exchange(
+                    usize::MAX,
+                    depth,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => depth,
+                    Err(prev) => prev,
+                }
             };
             if seen != depth {
                 local_levels.store(0, Ordering::Release);
@@ -649,7 +673,10 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
         && params.n_leaves() == (1 << 20)
         && params.leaf_size_bytes() == 1024
     {
-        1
+        // Retain level 3 and above (8 MiB instead of the 32 MiB level-1
+        // layer): the two lowest parent layers stay in each worker's scratch
+        // and are rebuilt from the codeword only for queried openings.
+        3
     } else {
         0
     }
@@ -2227,5 +2254,15 @@ mod tests {
         }
         // Suppress unused warnings for ptr_l0/l1 used in capacity reasoning.
         let _ = (ptr_l0, ptr_l1);
+    }
+}
+
+/// An `AtomicU32` alone on its cache line (see `sub_blocks_done`).
+#[repr(align(64))]
+struct LineU32(std::sync::atomic::AtomicU32);
+impl core::ops::Deref for LineU32 {
+    type Target = std::sync::atomic::AtomicU32;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
