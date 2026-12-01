@@ -2553,7 +2553,7 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
     #[inline(always)]
     unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
-        use flock_core::zerocheck::octa_layout::{B_GROUPS, B_HALF_SLOTS, B_WINDOW_BYTES};
+        use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
         unsafe {
             debug_assert!(self.octa);
             let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
@@ -2561,31 +2561,22 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
             stream_ranked_line(self.a.add(16 * j), av);
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];
+            let win_off = B_WIN_OFF[win];
             // Where this window starts inside the staging's first line.
-            let head = (B_WINDOW_BYTES * win) % 64;
+            let head = win_off % 64;
             if d.n != 0 {
                 let bv = _mm512_permutexvar_epi8(
                     _mm512_loadu_si512(OCTA_PACK_INDEX_ROT[d.j0 as usize].as_ptr().cast::<__m512i>()),
                     _mm512_loadu_si512(br.add(rw + 2 * j).cast::<__m512i>()),
                 );
                 // A full-width store: the qwords above the group's live ones
-                // land on slots that a later row-group of this window, the pad
-                // fill below, or the next window overwrites before they are
-                // streamed (row-groups and windows arrive in ascending order).
+                // land on slots that a later row-group of this window or the
+                // next window overwrites before they are streamed.
                 _mm512_storeu_si512(stage.add(head + 8 * d.slot as usize).cast::<__m512i>(), bv);
             }
             if j == 7 {
-                // Zero pads behind each half's live slots.
-                for h in 0..2 {
-                    let live = B_GROUPS[win][4 * h + 3].slot as usize + B_GROUPS[win][4 * h + 3].n as usize - B_HALF_SLOTS * h;
-                    let mut p = live;
-                    while p < B_HALF_SLOTS {
-                        let n = if B_HALF_SLOTS - p < 8 { B_HALF_SLOTS - p } else { 8 };
-                        _mm512_mask_storeu_epi64(stage.add(head + 8 * (B_HALF_SLOTS * h + p)).cast::<i64>(), (0xffu16 >> (8 - n)) as u8, _mm512_setzero_si512());
-                        p += n;
-                    }
-                }
-                let (first, end) = (B_WINDOW_BYTES * win / 64, B_WINDOW_BYTES * (win + 1));
+                let first = win_off / 64;
+                let end = if win == 27 { B_OCTA_BYTES } else { B_WIN_OFF[win + 1] };
                 let lines = end / 64 - first;
                 for l in 0..lines {
                     _mm512_stream_si512(
@@ -2600,8 +2591,8 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
         }
     }
 
-    /// Octa-major static-B window (0/1) or sparse window 30: canonical z line
-    /// of lane `j` plus block vector `j` of a; b has no block there.
+    /// Octa-major static-B window (0/1) or sparse window 30 row-group 0:
+    /// canonical z line of lane `j` plus block vector `j` of a; b has no block there.
     #[cfg(target_feature = "avx512f")]
     #[inline(always)]
     unsafe fn publish_octa_static(&self, j: usize, zv: __m512i, av: __m512i) {
@@ -2610,6 +2601,18 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
             let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
             self.publish_z(j, self.z.add(o), zv);
             stream_ranked_line(self.a.add(16 * j), av);
+        }
+    }
+
+    /// Octa-major sparse window 30 row-groups 1..7: canonical z line of lane `j`
+    /// only; A's row-groups 1..7 of window 30 are structurally zero and not stored.
+    #[cfg(target_feature = "avx512f")]
+    #[inline(always)]
+    unsafe fn publish_octa_z_only(&self, j: usize, zv: __m512i) {
+        unsafe {
+            debug_assert!(self.octa);
+            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+            self.publish_z(j, self.z.add(o), zv);
         }
     }
 
@@ -5265,10 +5268,12 @@ impl Drain8<'_>{
    let mut q=[0u64;8];store_v8(q.as_mut_ptr().cast::<u32>(),_mm256_permute2x128_si256::<0x20>(l,h));store_v8(q.as_mut_ptr().cast::<u32>().add(8),_mm256_permute2x128_si256::<0x31>(l,h));
    let rows=rows_for(480);
    if octa{
-    // Only row-group 0 of window 30 is live: block vector 0 from the ring pair, the rest zero.
-    for j in 0..8{
+    // Only row-group 0 of window 30 is live and stored in octa-major A (64 bytes).
+    let zv0=_mm512_maskz_loadu_epi64(1,q.as_ptr().cast::<i64>());
+    rows.publish_octa_static(0,zv0,octa_block_vec(self.ast,0,0));
+    for j in 1..8{
      let zv=_mm512_maskz_loadu_epi64(1,q.as_ptr().add(j).cast::<i64>());
-     rows.publish_octa_static(j,zv,if j==0{octa_block_vec(self.ast,0,0)}else{_mm512_setzero_si512()});
+     rows.publish_octa_z_only(j,zv);
     }
    }else{for j in 0..8{rows.publish_sparse_30(j,q.as_ptr().add(j));}}
   }else{
