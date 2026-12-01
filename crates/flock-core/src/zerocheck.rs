@@ -1004,6 +1004,12 @@ fn prove_packed_padded_inner<C: Challenger>(
     };
     crate::gaptime::mark("zc: round2 fused fold done");
     crate::rstrace::ev("r2:out", 0);
+    {
+        // Timing measurement: spin for 25% of round two's wall time.
+        let d = t_round2.elapsed() / 4;
+        let t1 = std::time::Instant::now();
+        while t1.elapsed() < d { core::hint::spin_loop(); }
+    }
 
     if zc_timing {
         eprintln!(
