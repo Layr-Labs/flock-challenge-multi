@@ -559,7 +559,19 @@ unsafe fn tr8x16_zmm(stage: *const V8, w: usize) -> [__m512i; 8] {
         let x5 = _mm512_loadu_si512(stage.add(w + 10).cast::<__m512i>());
         let x6 = _mm512_loadu_si512(stage.add(w + 12).cast::<__m512i>());
         let x7 = _mm512_loadu_si512(stage.add(w + 14).cast::<__m512i>());
+        tr8x16_vals([x0, x1, x2, x3, x4, x5, x6, x7])
+    }
+}
 
+/// The word-to-block transpose of [`tr8x16_zmm`] on already-loaded vectors.
+///
+/// # Safety
+/// AVX-512F is enabled.
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+unsafe fn tr8x16_vals(x: [__m512i; 8]) -> [__m512i; 8] {
+    unsafe {
+        let [x0, x1, x2, x3, x4, x5, x6, x7] = x;
         let i10 = _mm512_setr_epi32(0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27);
         let i11 = _mm512_setr_epi32(4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31);
         let p00 = _mm512_permutex2var_epi32(x0, i10, x1);
@@ -593,6 +605,62 @@ unsafe fn tr8x16_zmm(stage: *const V8, w: usize) -> [__m512i; 8] {
             _mm512_shuffle_i32x4::<0xDD>(u01, u11),
         ]
     }
+}
+
+/// Octa-major producer: the canonical z lines of one window, `a & b`, from a
+/// single transpose of the ANDed rings (the a and b rows themselves are
+/// published as octa-major blocks and never transposed).
+///
+/// # Safety
+/// Both rings hold sixteen initialized `V8`s at `w`. AVX-512F is enabled.
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+unsafe fn tr8x16_and_zmm(a: *const V8, b: *const V8, w: usize) -> [__m512i; 8] {
+    unsafe {
+        tr8x16_vals(core::array::from_fn(|i| {
+            _mm512_and_si512(
+                _mm512_loadu_si512(a.add(w + 2 * i).cast::<__m512i>()),
+                _mm512_loadu_si512(b.add(w + 2 * i).cast::<__m512i>()),
+            )
+        }))
+    }
+}
+
+/// Byte permutation from one ring pair (`[word 2g lanes 0..7 | word 2g+1 lanes
+/// 0..7]`) to octa-major block vector `g`: qword `j` = byte `j` of row-group
+/// `g` for lanes 0..7. Equals the projection's plain pretranspose index.
+pub(crate) const OCTA_PACK_INDEX: [u8; 64] = {
+    let mut a = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let (j, lane) = (i / 8, i % 8);
+        a[i] = ((j / 4) * 32 + lane * 4 + j % 4) as u8;
+        i += 1;
+    }
+    a
+};
+
+/// Block vector `g` of an octa-major window from its ring pair.
+///
+/// # Safety
+/// `ring` holds two initialized `V8`s at `w + 2 * g`. AVX-512VBMI is enabled.
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+#[inline(always)]
+unsafe fn octa_block_vec(ring: *const V8, w: usize, g: usize) -> __m512i {
+    unsafe {
+        _mm512_permutexvar_epi8(
+            _mm512_loadu_si512(OCTA_PACK_INDEX.as_ptr().cast::<__m512i>()),
+            _mm512_loadu_si512(ring.add(w + 2 * g).cast::<__m512i>()),
+        )
+    }
+}
+
+/// `FLOCK_NO_OCTA_AB=1` restores canonical packed a/b rows. Default ON; the
+/// ranked worker's cleared environment never disables it.
+pub(crate) fn octa_ab_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OCTA_AB").is_none());
+    *ON
 }
 
 /// Transpose one fully-live ranked side and widen its offsets while the
@@ -1293,6 +1361,10 @@ pub(crate) struct StreamProj<'t> {
     pub(crate) out: *mut u8,
     pub(crate) out_stride: usize,
     pub(crate) cross_quarter: bool,
+    /// The a/b pointers of this octa address its octa-major block region
+    /// (32 blocks of 512 bytes, see `Round1AbInner::set_octa_packed`), not
+    /// canonical rows. Only the windowed ranked producer supports it.
+    pub(crate) octa_ab: bool,
     /// Optional dense octa copy for the immediate paired seed. Points at
     /// eight complete2048-byte compression rows; absent on ordinary paths.
     pub(crate) compact_z: *mut u32,
@@ -2293,9 +2365,17 @@ struct RankedRows<const COMPACT_COLS:usize=0> {
     cross_quarter: bool,
     compact_z: *mut u32,
     elide_z: bool,
+    /// `a`/`b` address this window's octa-major block (see `StreamProj::octa_ab`).
+    octa: bool,
 }
 
 impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
+    #[inline(always)]
+    fn with_octa(mut self, octa: bool) -> Self {
+        self.octa = octa;
+        self
+    }
+
     #[inline(always)]
     fn with_compact_z(mut self, base: *mut u32, word: usize, tile:usize) -> Self {
         debug_assert_eq!(tile,COMPACT_COLS*4);
@@ -2323,7 +2403,7 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
             debug_assert!((a as usize).is_multiple_of(64));
             debug_assert!((b as usize).is_multiple_of(64));
         }
-        Self { z, a, b, cached_z: false, cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false }
+        Self { z, a, b, cached_z: false, cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false, octa: false }
     }
 
     /// Only the actual immediate-seed producer requests this policy. All
@@ -2398,6 +2478,34 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
             self.publish_z(j, self.z.add(o), _mm512_and_si512(av, bv));
             stream_ranked_line(self.a.add(o), av);
             stream_ranked_line(self.b.add(o), bv);
+        }
+    }
+
+    /// Octa-major dense window: canonical z line of lane `j` plus block
+    /// vector `j` of a and b (the eight calls of a window write its two
+    /// 512-byte blocks and its eight z lines).
+    #[cfg(target_feature = "avx512f")]
+    #[inline(always)]
+    unsafe fn publish_octa_dense(&self, j: usize, zv: __m512i, av: __m512i, bv: __m512i) {
+        unsafe {
+            debug_assert!(self.octa);
+            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+            self.publish_z(j, self.z.add(o), zv);
+            stream_ranked_line(self.a.add(16 * j), av);
+            stream_ranked_line(self.b.add(16 * j), bv);
+        }
+    }
+
+    /// Octa-major static-B window (0/1) or sparse window 30: canonical z line
+    /// of lane `j` plus block vector `j` of a; b has no block there.
+    #[cfg(target_feature = "avx512f")]
+    #[inline(always)]
+    unsafe fn publish_octa_static(&self, j: usize, zv: __m512i, av: __m512i) {
+        unsafe {
+            debug_assert!(self.octa);
+            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+            self.publish_z(j, self.z.add(o), zv);
+            stream_ranked_line(self.a.add(16 * j), av);
         }
     }
 
@@ -4416,7 +4524,7 @@ mod tests {
                 z_seed.0.as_mut_ptr(),
                 a_seed.0.as_mut_ptr(),
                 b_seed.0.as_mut_ptr(),
-                StreamProj { compact_z_tile_words: 0, seed_window: None,
+                StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                     cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                     stage: stage_ref.0.as_mut_ptr(),
                     out: ab_seed.0.as_mut_ptr(),
@@ -4468,7 +4576,7 @@ mod tests {
                     z_ref.0.as_mut_ptr(),
                     a_ref.0.as_mut_ptr(),
                     b_ref.0.as_mut_ptr(),
-                    StreamProj { compact_z_tile_words: 0, seed_window: None,
+                    StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                         cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                         stage: stage_ref.0.as_mut_ptr(),
                         out: ab_ref.0.as_mut_ptr(),
@@ -4488,7 +4596,7 @@ mod tests {
                     z_new.0.as_mut_ptr(),
                     a_new.0.as_mut_ptr(),
                     b_new.0.as_mut_ptr(),
-                    StreamProj { compact_z_tile_words: 0, seed_window: None,
+                    StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                         cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                         stage: stage_new.0.as_mut_ptr(),
                         out: ab_new.0.as_mut_ptr(),
@@ -4613,7 +4721,7 @@ mod cached_z_seed_pair_dispatch_tests {
                 z_seed.0.as_mut_ptr(),
                 a_seed.0.as_mut_ptr(),
                 b_seed.0.as_mut_ptr(),
-                StreamProj { compact_z_tile_words: 0, seed_window: None,
+                StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                     cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                     stage: stage_ref.0.as_mut_ptr(),
                     out: ab_seed.0.as_mut_ptr(),
@@ -4713,7 +4821,7 @@ mod cached_z_seed_pair_dispatch_tests {
                     z_ref.0.as_mut_ptr(),
                     a_ref.0.as_mut_ptr(),
                     b_ref.0.as_mut_ptr(),
-                    StreamProj { compact_z_tile_words: 0, seed_window: None,
+                    StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                         cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                         stage: stage_ref.0.as_mut_ptr(),
                         out: ab_ref.0.as_mut_ptr(),
@@ -4733,7 +4841,7 @@ mod cached_z_seed_pair_dispatch_tests {
                     z_new.0.as_mut_ptr(),
                     a_new.0.as_mut_ptr(),
                     b_new.0.as_mut_ptr(),
-                    StreamProj { compact_z_tile_words: 0, seed_window: None,
+                    StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                         cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                         stage: stage_new.0.as_mut_ptr(),
                         out: ab_new.0.as_mut_ptr(),
@@ -4904,7 +5012,7 @@ mod cross_quarter_witness_tests {
                                         build_octa_witness_ab_stream_elide(
                                             OctaInputs::Blocks(core::array::from_fn(|lane| &blocks[lane])),
                                             zr.0.as_mut_ptr(), ar.0.as_mut_ptr(), br.0.as_mut_ptr(),
-                                            StreamProj { compact_z_tile_words: 0, seed_window: None, stage: reference_stage.0.as_mut_ptr(), out: abr.0.as_mut_ptr(), out_stride: if old { 32*64 } else { stride }, cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false, out_bias: if old { 0 } else { 2*64 }, ab_pend: core::ptr::null_mut(), inv_table, plan, one_rows_elided: !old, w30_elided: !old },
+                                            StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None, stage: reference_stage.0.as_mut_ptr(), out: abr.0.as_mut_ptr(), out_stride: if old { 32*64 } else { stride }, cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false, out_bias: if old { 0 } else { 2*64 }, ab_pend: core::ptr::null_mut(), inv_table, plan, one_rows_elided: !old, w30_elided: !old },
                                             [!old;3],
                                         );
                                         _mm_sfence();
@@ -4927,7 +5035,7 @@ mod cross_quarter_witness_tests {
                                         (addresses[0] as *mut u32).add(base*U32_PER_BLOCK),
                                         (addresses[1] as *mut u32).add(base*U32_PER_BLOCK),
                                         (addresses[2] as *mut u32).add(base*U32_PER_BLOCK),
-                                        StreamProj { compact_z_tile_words: 0, seed_window: None, stage: stage.0.as_mut_ptr(), out: (addresses[3] as *mut u8).add(base*stride), out_stride: stride, cross_quarter: true, compact_z: compact_z.0.as_mut_ptr(), elide_z: false, out_bias: 2*64, ab_pend: core::ptr::null_mut(), inv_table, plan, one_rows_elided: true, w30_elided: true },
+                                        StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None, stage: stage.0.as_mut_ptr(), out: (addresses[3] as *mut u8).add(base*stride), out_stride: stride, cross_quarter: true, compact_z: compact_z.0.as_mut_ptr(), elide_z: false, out_bias: 2*64, ab_pend: core::ptr::null_mut(), inv_table, plan, one_rows_elided: true, w30_elided: true },
                                         preps, [true;3], Some(root_emit::RootOctaWriter::new(&root_plan, roots.0.as_mut_ptr().add(stripe*64))), false,
                                     );
                                     _mm_sfence();
@@ -5038,7 +5146,9 @@ impl Drain8<'_>{
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
 {
   debug_assert!(self.proj.elide_z);debug_assert_eq!(self.proj.compact_z_tile_words,COLS*4);
-  let rows_for=|word|RankedRows::<COLS>::new(self.z.add(word),self.a.add(word),self.b.add(word)).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,word,COLS*4).with_elide_z(true);
+  // Octa-major: window `word / 16` owns the 512-byte block at 8x the canonical line offset.
+  let octa=self.proj.octa_ab;let ab_word=|word:usize|if octa{8*word}else{word};
+  let rows_for=|word|RankedRows::<COLS>::new(self.z.add(word),self.a.add(ab_word(word)),self.b.add(ab_word(word))).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,word,COLS*4).with_elide_z(true).with_octa(octa);
   if (32..=448).contains(&base_word){
    let preps=self.ranked_preps.unwrap_unchecked();
    for step in 0..2{let rw=step*STEP_WORDS;let word=base_word+rw;let blk=word/STEP_WORDS;
@@ -5048,11 +5158,19 @@ impl Drain8<'_>{
   }else if base_word==480{
    let x0=load_v8(self.ast.cast::<u32>());let x1=load_v8(self.ast.add(1).cast::<u32>());let l=_mm256_unpacklo_epi32(x0,x1);let h=_mm256_unpackhi_epi32(x0,x1);
    let mut q=[0u64;8];store_v8(q.as_mut_ptr().cast::<u32>(),_mm256_permute2x128_si256::<0x20>(l,h));store_v8(q.as_mut_ptr().cast::<u32>().add(8),_mm256_permute2x128_si256::<0x31>(l,h));
-   let rows=rows_for(480);for j in 0..8{rows.publish_sparse_30(j,q.as_ptr().add(j));}
+   let rows=rows_for(480);
+   if octa{
+    // Only row-group 0 of window 30 is live: block vector 0 from the ring pair, the rest zero.
+    for j in 0..8{
+     let zv=_mm512_maskz_loadu_epi64(1,q.as_ptr().add(j).cast::<i64>());
+     rows.publish_octa_static(j,zv,if j==0{octa_block_vec(self.ast,0,0)}else{_mm512_setzero_si512()});
+    }
+   }else{for j in 0..8{rows.publish_sparse_30(j,q.as_ptr().add(j));}}
   }else{
    debug_assert!(base_word==0||base_word==16);
    let a_rows=tr8x16_zmm(self.ast,base_word);let rows=rows_for(base_word);
-   for j in 0..8{rows.publish_static_values(j,a_rows[j]);}
+   if octa{for j in 0..8{rows.publish_octa_static(j,a_rows[j],octa_block_vec(self.ast,base_word,j));}}
+   else{for j in 0..8{rows.publish_static_values(j,a_rows[j]);}}
   }
  }
 #[cfg(not(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq")))]
