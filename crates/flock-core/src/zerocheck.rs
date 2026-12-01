@@ -547,6 +547,27 @@ fn prove_packed_padded_inner<C: Challenger>(
     c_identity_z: Option<(&[F128], Option<&crate::lincheck::RootFoldSource>)>,
     challenger: &mut C,
 ) -> (ZerocheckProof, ZerocheckClaim, Option<CapturedSHatVC>) {
+    // Timing measurement: spin for 25% of the zerocheck wall time.
+    let timed_t0 = std::time::Instant::now();
+    let r = zc_timed_inner(a_packed, b_packed, c_packed, m, padding, capture_s_hat_v_c, precomputed_ab, c_identity_z, challenger);
+    let d = timed_t0.elapsed() / 4;
+    let t1 = std::time::Instant::now();
+    while t1.elapsed() < d { core::hint::spin_loop(); }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn zc_timed_inner<C: Challenger>(
+    a_packed: &[u8],
+    b_packed: &[u8],
+    c_packed: &[u8],
+    m: usize,
+    padding: &PaddingSpec,
+    capture_s_hat_v_c: bool,
+    mut precomputed_ab: Option<univariate_skip_optimized::Round1AbInner>,
+    c_identity_z: Option<(&[F128], Option<&crate::lincheck::RootFoldSource>)>,
+    challenger: &mut C,
+) -> (ZerocheckProof, ZerocheckClaim, Option<CapturedSHatVC>) {
     let k_skip = K_SKIP;
     const N_INNER: usize = 7; // 3 small + 4 medium fixed-constant eq dims
     assert!(
