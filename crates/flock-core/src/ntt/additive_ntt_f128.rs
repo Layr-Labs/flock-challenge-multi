@@ -2396,6 +2396,7 @@ fn st_fmp_run_claimed(
         crate::r1_owner_awake::prewake_reset();
     }
     crate::rstrace::ev("st:bcast", 0);
+    let timed_t0 = std::time::Instant::now();
     rayon::broadcast(|ctx| {
         let idx = ctx.index();
         if idx >= n_workers {
@@ -2429,6 +2430,12 @@ fn st_fmp_run_claimed(
         }
         while arrived.load(Ordering::Acquire) < n_workers {
             std::hint::spin_loop();
+        }
+        {
+            // Timing measurement: every worker spins for 25% of the seed+top stage's wall time.
+            let d = timed_t0.elapsed() / 4;
+            let t1 = std::time::Instant::now();
+            while t1.elapsed() < d { std::hint::spin_loop(); }
         }
         crate::rstrace::evd("dp:go", idx as u32);
         // A seed+top worker panicked: skip the deep pass; the panic
