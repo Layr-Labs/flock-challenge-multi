@@ -4632,7 +4632,9 @@ pub(crate) fn lo1_ys_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 #[repr(C, align(64))]
-pub(crate) struct CFoldMats(pub(crate) [[u64; 8]; 128], pub(crate) [[u64; 8]; 64]);
+pub(crate) struct CFoldMats(pub(crate) [[u64; 8]; 128], pub(crate) [[u64; 8]; 64], pub(crate) [[u64; 8]; 64]);
+// Field 2 is all zero: matrix byte offset 4096 from `.1` (and +2048) names a
+// zero matrix, whose GFNI image of any byte is 0 (see OCTA_B25_C4_OFFS).
 
 #[cfg(all(
     target_arch = "x86_64",
@@ -4712,7 +4714,7 @@ pub(crate) fn build_cfold_mats_ext(
             } else {
                 std::array::from_fn(|c| build_row_fold_mats_scaled(data, coeffs[c]))
             };
-            let mut out = CFoldMats([[0u64; 8]; 128], [[0u64; 8]; 64]);
+            let mut out = CFoldMats([[0u64; 8]; 128], [[0u64; 8]; 64], [[0u64; 8]; 64]);
             if include_plane {
                 for idx in 0..128 {
                     for i in 0..8 {
@@ -4757,7 +4759,7 @@ pub(crate) fn build_cfold_mats_ext(
         #[cfg(not(all(target_feature = "avx512vbmi", target_feature = "gfni")))]
         let per: [[u64; 128]; 4] =
             std::array::from_fn(|c| build_row_fold_mats_scaled(data, coeffs[c]));
-        let mut out = CFoldMats([[0u64; 8]; 128], [[0u64; 8]; 64]);
+        let mut out = CFoldMats([[0u64; 8]; 128], [[0u64; 8]; 64], [[0u64; 8]; 64]);
         if include_plane {
             for idx in 0..128 {
                 for i in 0..8 {
@@ -5313,6 +5315,11 @@ static OCTA_B25_C4_OFFS: [[u16; 50]; 28] = {
         while i < 50 {
             if B_SLOT_Q[w][i] != 0xff {
                 t[w][i] = 64 * B_SLOT_Q[w][i] as u16;
+            } else if w == 27 && i >= 25 {
+                // Window 29's upper half is all pad and its last three lines
+                // are not stored (`publish_octa_dense`): name the zero matrix
+                // so whatever those bytes hold folds to 0.
+                t[w][i] = 4096;
             }
             i += 1;
         }
@@ -9299,6 +9306,10 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         rb[1] = [bc1, bc1];
         rb[30] = [bc30, bc30];
         rb[31] = [bc31, bc31];
+        // A's window 30, read through a local block whose lines 1..7 stay zero.
+        #[repr(C, align(64))]
+        struct Win30([u8; 512]);
+        let mut w30 = Win30([0u8; 512]);
         // Windows are folded in stream order, four per message body of the
         // previous octa, so both streams are read sequentially at an even
         // rate (an octa folded in one burst outruns DRAM), with each block
@@ -9310,10 +9321,23 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                     // A, 28 stored windows of B), contiguous across octas,
                     // so four windows ahead never names a dead block.
                     if w < 31 {
-                        for l in 0..8usize {
+                        // A's window 30 carries only row-group 0: its lines
+                        // 1..7 are written as zero for every compression, so
+                        // only line 0 is requested and read (e-man07's cut
+                        // from `af22566a`, on the 31-block A octa).
+                        let lines_a = if w + 4 == 30 { 1usize } else { 8 };
+                        for l in 0..lines_a {
                             _mm_prefetch($ab.wrapping_add((w + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
-                        ra[w] = window!($ab, w);
+                        if w == 30 {
+                            _mm512_store_si512(
+                                w30.0.as_mut_ptr().cast(),
+                                _mm512_loadu_si512($ab.add(30 * 512).cast()),
+                            );
+                            ra[30] = window!(w30.0.as_ptr(), 0);
+                        } else {
+                            ra[w] = window!($ab, w);
+                        }
                     }
                     if (2..30).contains(&w) {
                         for l in 0..7usize {
@@ -9495,7 +9519,10 @@ mod octa_casc_tests {
             for lane in 0..8 {
                 for i in 0..bytes {
                     // Window 31 of A is zero in production; the octa pass never reads it.
-                    canon_a[lane][i] = if i % 2048 >= 31 * 64 { 0 } else { next(&mut s) as u8 };
+                    // Window 30 of A carries only row-group 0 (bytes 0..8) in
+                    // production; the octa pass reads only that line of it.
+                    let ia = i % 2048;
+                    canon_a[lane][i] = if ia >= 31 * 64 || (ia >= 30 * 64 + 8 && ia < 31 * 64) { 0 } else { next(&mut s) as u8 };
                     // The circuit's constant-one B bytes are not stored in the stream.
                     let (w, q) = ((i % 2048) / 64, i % 64);
                     canon_b[lane][i] = if (B_KNOWN_ONES[w] >> q) & 1 == 1 { 0xff } else { next(&mut s) as u8 };
