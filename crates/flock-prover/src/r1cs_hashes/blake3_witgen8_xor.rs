@@ -1434,6 +1434,267 @@ pub(super) unsafe fn project<const COMPACT_COLS:usize>(
     }
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn flock_family19_mixedp20_first();
+    fn flock_family19_mixedp20_next();
+    fn flock_partial_gpr_free2_first();
+    fn flock_partial_gpr_free2_next();
+    fn flock_partial_gpr_free3_first();
+    fn flock_partial_gpr_free3_next();
+    fn flock_partial_gpr_free4_first();
+    fn flock_partial_gpr_free4_next();
+    fn flock_partial_gpr_free5_first();
+    fn flock_partial_gpr_free5_next();
+    fn flock_partial_gpr_free6_first();
+    fn flock_partial_gpr_free6_next();
+    fn flock_partial_gpr_free7_first();
+    fn flock_partial_gpr_free7_next();
+    fn flock_partial_gpr_free9_first();
+    fn flock_partial_gpr_free9_next();
+    fn flock_partial_gpr_free10_first();
+    fn flock_partial_gpr_free10_next();
+    fn flock_partial_gpr_free11_first();
+    fn flock_partial_gpr_free11_next();
+    fn flock_partial_gpr_free12_first();
+    fn flock_partial_gpr_free12_next();
+    fn flock_partial_gpr_free13_first();
+    fn flock_partial_gpr_free13_next();
+    fn flock_partial_gpr_free14_first();
+    fn flock_partial_gpr_free14_next();
+}
+
+#[cfg(target_os = "linux")]
+static ROW_ASM_FIRST: [unsafe extern "C" fn(); 15] = [
+    flock_family19_mixedp20_first,
+    flock_family19_mixedp20_first,
+    flock_partial_gpr_free2_first,
+    flock_partial_gpr_free3_first,
+    flock_partial_gpr_free4_first,
+    flock_partial_gpr_free5_first,
+    flock_partial_gpr_free6_first,
+    flock_partial_gpr_free7_first,
+    flock_family19_mixedp20_first,
+    flock_partial_gpr_free9_first,
+    flock_partial_gpr_free10_first,
+    flock_partial_gpr_free11_first,
+    flock_partial_gpr_free12_first,
+    flock_partial_gpr_free13_first,
+    flock_partial_gpr_free14_first,
+];
+
+#[cfg(target_os = "linux")]
+static ROW_ASM_NEXT: [unsafe extern "C" fn(); 15] = [
+    flock_family19_mixedp20_next,
+    flock_family19_mixedp20_next,
+    flock_partial_gpr_free2_next,
+    flock_partial_gpr_free3_next,
+    flock_partial_gpr_free4_next,
+    flock_partial_gpr_free5_next,
+    flock_partial_gpr_free6_next,
+    flock_partial_gpr_free7_next,
+    flock_family19_mixedp20_next,
+    flock_partial_gpr_free9_next,
+    flock_partial_gpr_free10_next,
+    flock_partial_gpr_free11_next,
+    flock_partial_gpr_free12_next,
+    flock_partial_gpr_free13_next,
+    flock_partial_gpr_free14_next,
+];
+
+#[cfg(target_os = "linux")]
+static ROW_MODES: [[u8; 8]; 28] = {
+    let mut t = [[0u8; 8]; 28];
+    let mut w = 2;
+    while w < 30 {
+        let mut k = 0;
+        while k < 8 {
+            t[w - 2][k] = mode(w, k);
+            k += 1;
+        }
+        w += 1;
+    }
+    t
+};
+
+#[cfg(target_os = "linux")]
+#[inline(always)]
+unsafe fn call_row_asm<const FIRST: bool>(
+    kernel: unsafe extern "C" fn(),
+    ap: *const u64,
+    bp: *const u64,
+    ma: *const u64,
+    mb: *const u64,
+    acc: [__m512i; 8],
+) -> [__m512i; 8] {
+    unsafe {
+        let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7] = acc;
+        let fptr = kernel as usize;
+        if FIRST {
+            core::arch::asm!(
+                "call rax",
+                inout("rax") fptr => _,
+                in("rdi") ap,
+                inout("rsi") bp => _,
+                in("rdx") ma,
+                in("rcx") mb,
+                lateout("r8") _,
+                lateout("r9") _,
+                lateout("r10") _,
+                lateout("r11") _,
+                out("zmm24") a0,
+                out("zmm25") a1,
+                out("zmm26") a2,
+                out("zmm27") a3,
+                out("zmm28") a4,
+                out("zmm29") a5,
+                out("zmm30") a6,
+                out("zmm31") a7,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _,
+                options(pure, readonly),
+            );
+        } else {
+            core::arch::asm!(
+                "call rax",
+                inout("rax") fptr => _,
+                in("rdi") ap,
+                inout("rsi") bp => _,
+                in("rdx") ma,
+                in("rcx") mb,
+                lateout("r8") _,
+                lateout("r9") _,
+                lateout("r10") _,
+                lateout("r11") _,
+                inout("zmm24") a0,
+                inout("zmm25") a1,
+                inout("zmm26") a2,
+                inout("zmm27") a3,
+                inout("zmm28") a4,
+                inout("zmm29") a5,
+                inout("zmm30") a6,
+                inout("zmm31") a7,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _,
+                options(pure, readonly),
+            );
+        }
+        [a0, a1, a2, a3, a4, a5, a6, a7]
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline(always)]
+unsafe fn project_runtime_octa_tc2_mid<const CROSS_QUARTER: bool, const COMPACT_COLS: usize, const DEFER: bool, const TC: bool>(
+    blk: usize,
+    proj: &StreamProj<'_>,
+    rows: RankedRows<COMPACT_COLS>,
+    a: [__m512i; 8],
+    ap: &[u64; 64],
+    ar: *const V8,
+    br: *const V8,
+    rw: usize,
+    m: *const u64,
+) {
+    unsafe {
+        let win = blk - 2;
+        let modes = *ROW_MODES.get_unchecked(win);
+        let mut bp_slot = core::mem::MaybeUninit::<Slots64>::uninit();
+        let bp = bp_slot.as_mut_ptr().cast::<u64>();
+        {
+            const INDEX: [u8; 64] = [
+                0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29, 2, 6, 10, 14, 18, 22, 26, 30,
+                3, 7, 11, 15, 19, 23, 27, 31, 32, 36, 40, 44, 48, 52, 56, 60, 33, 37, 41, 45, 49, 53,
+                57, 61, 34, 38, 42, 46, 50, 54, 58, 62, 35, 39, 43, 47, 51, 55, 59, 63,
+            ];
+            let ix = _mm512_loadu_si512(if TC { TC_INDEX.as_ptr() } else { INDEX.as_ptr() }.cast());
+            macro_rules! pack_b {
+                ($j:literal) => {{
+                    let v = _mm512_loadu_si512(br.add(rw + 2 * $j).cast());
+                    let v = if dense_b_mode(modes[$j]) {
+                        ring_prepared_pack::<true, TC>(v)
+                    } else {
+                        _mm512_permutexvar_epi8(ix, v)
+                    };
+                    _mm512_storeu_si512(bp.add(8 * $j).cast(), v);
+                }};
+            }
+            pack_b!(0);
+            pack_b!(1);
+            pack_b!(2);
+            pack_b!(3);
+            pack_b!(4);
+            pack_b!(5);
+            pack_b!(6);
+            pack_b!(7);
+        }
+        let mut acc = [_mm512_setzero_si512(); 8];
+        let pend_live = DEFER && (*proj.ab_pend).live;
+        let ap_ptr = ap.as_ptr();
+        let stage = proj.octa_b_stage;
+
+        rows.publish_octa_dense_j::<0, true>(win, a[0], super::octa_block_vec(ar, rw, 0), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 0); }
+        acc = call_row_asm::<true>(*ROW_ASM_FIRST.get_unchecked(modes[7] as usize), ap_ptr.add(7 * 8), bp.add(7 * 8), m.add(7 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<1, true>(win, a[1], super::octa_block_vec(ar, rw, 1), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 1); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[6] as usize), ap_ptr.add(6 * 8), bp.add(6 * 8), m.add(6 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<2, true>(win, a[2], super::octa_block_vec(ar, rw, 2), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 2); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[5] as usize), ap_ptr.add(5 * 8), bp.add(5 * 8), m.add(5 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<3, true>(win, a[3], super::octa_block_vec(ar, rw, 3), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 3); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[4] as usize), ap_ptr.add(4 * 8), bp.add(4 * 8), m.add(4 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<4, true>(win, a[4], super::octa_block_vec(ar, rw, 4), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 4); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[3] as usize), ap_ptr.add(3 * 8), bp.add(3 * 8), m.add(3 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<5, true>(win, a[5], super::octa_block_vec(ar, rw, 5), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 5); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[2] as usize), ap_ptr.add(2 * 8), bp.add(2 * 8), m.add(2 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<6, true>(win, a[6], super::octa_block_vec(ar, rw, 6), br, rw, stage);
+        if pend_live { ab_pend_one::<true>(proj.ab_pend, 6); }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[1] as usize), ap_ptr.add(1 * 8), bp.add(1 * 8), m.add(1 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        rows.publish_octa_dense_j::<7, true>(win, a[7], super::octa_block_vec(ar, rw, 7), br, rw, stage);
+        if pend_live {
+            ab_pend_one::<true>(proj.ab_pend, 7);
+            (*proj.ab_pend).live = false;
+        }
+        acc = call_row_asm::<false>(*ROW_ASM_NEXT.get_unchecked(modes[0] as usize), ap_ptr.add(0 * 8), bp.add(0 * 8), m.add(0 * 152), m, acc);
+        core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
+
+        let p = proj.ab_pend;
+        let base = (*p).tc2_base.add(blk * 64 - proj.out_bias);
+        for c in 0..8 { _mm512_store_si512((*p).v.as_mut_ptr().add(c).cast(), acc[c]); }
+        (*p).base = base;
+        (*p).stride = proj.out_stride;
+        (*p).cq = CROSS_QUARTER;
+        (*p).tc2 = true;
+        (*p).live = true;
+    }
+}
+
 // Keep the selected policy constant through the inlined per-block arithmetic.
 // This prevents opaque publication boundaries from causing repeated reloads
 // of the incoming row descriptor's runtime flag. Values and stores are unchanged.
@@ -1461,6 +1722,19 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
         // Octa-major: `a` carries the canonical z lines (a & b) and `b` is unused;
         // the a/b blocks come straight from the rings in `project_const`.
         let a = if OCTA { super::tr8x16_and_zmm(ar, br, rw) } else { tr8x16_zmm(ar, rw) };
+        #[cfg(target_os = "linux")]
+        if OCTA && TC2 && PRUNE && ALIGN {
+            if blk == 2 {
+                project_const::<2, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, a, ap, ar, br, rw, t.0.as_ptr());
+            } else if blk == 29 {
+                project_const::<29, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, a, ap, ar, br, rw, t.0.as_ptr());
+            } else {
+                project_runtime_octa_tc2_mid::<CROSS_QUARTER, COMPACT_COLS, DEFER, TC>(
+                    blk, proj, rows, a, ap, ar, br, rw, t.0.as_ptr(),
+                );
+            }
+            return;
+        }
         let b = if OCTA { a } else { tr8x16_zmm(br, rw) };
         match blk {
             2 => project_const::<2, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),

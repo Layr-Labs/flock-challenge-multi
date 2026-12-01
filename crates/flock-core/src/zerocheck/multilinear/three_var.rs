@@ -735,7 +735,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         target_feature = "gfni"
     ))]
     let octa_sums: Option<R345Sums> = octa.map(|(oa, ob)| {
-        let (c, _, nt) = fast.as_ref().expect("octa-major packed rows need the AVX-512 route");
+        let (_, _, nt) = fast.as_ref().expect("octa-major packed rows need the AVX-512 route");
         let bc = b_canon.as_ref().expect("octa-major packed rows need the canonical-B route");
         assert!(casc, "octa-major packed rows need the cascade route");
         assert_eq!(n, 1usize << 26, "octa-major packed rows are the ranked 2^18-compression shape");
@@ -753,10 +753,19 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         if rec {
             *crate::flat_par::SL1_OWN_GEOM.lock().unwrap() = (ao, bo, chunk_a * 16, hi_size);
         }
-        // B's structurally all-ones qwords are not stored (`octa_layout`);
-        // their fold under this pass's matrices, once.
-        let b_kappa = kernels::x86_64::OctaBC4Kappa::new(c);
-        let b_kappa = &*b_kappa;
+        // Bake rho3 into 8-row composed GFNI matrices and B's all-ones plane constants.
+        let cfold8 = {
+            let one = F128::ONE;
+            let (r1, r2, r3) = (rho[0], rho[1], rho[2]);
+            kernels::x86_64::build_cfold_mats8(
+                &table.data,
+                [(one + r1) * (one + r2), r1 * (one + r2), (one + r1) * r2, r1 * r2],
+                r3,
+            )
+        };
+        let cfold8 = &cfold8;
+        let b_kappa8 = kernels::x86_64::OctaBC8Kappa::new(cfold8);
+        let b_kappa8 = &*b_kappa8;
         let leaf8 = |g: usize| -> R345Sums {
             let (kpair, t) = (g / per_k, g % per_k);
             let stream = kpair * 1024 + t * cpc;
@@ -789,7 +798,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                 ($nt:literal, $b7:literal, $a31:literal) => {
                     unsafe {
                         kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
-                            ap, bp, &outs, &eq_h, lo_size, c, b_kappa, rho[2], wt_casc, bc, kappa6,
+                            ap, bp, &outs, &eq_h, lo_size, cfold8, b_kappa8, wt_casc, bc, kappa6,
                         )
                     }
                 };

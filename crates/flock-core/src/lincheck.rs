@@ -1034,24 +1034,72 @@ impl RootFoldSource {
         crate::rstrace::ev("rf:fold0", 0);
         sl1_rc_warm_arm(&self.plan, k);
         let folded = if x_outer.len() == BLOCK_MAJOR_FACTORED_EQ_N_LOG {
-            let (lo, hi) = x_outer.split_at(BLOCK_MAJOR_FACTORED_EQ_LO_LOG);
-            let eq_lo = build_eq_table(lo);
-            let eq_hi = build_eq_table(hi);
-            let log_b = eq_lo.len().trailing_zeros() as usize;
-            let mask = eq_lo.len() - 1;
-            #[allow(unused_variables)]
-            let eq8_x4 = lc_eq8_x4_enabled();
-            self.run_fold(z_canonical, m, k, |i| {
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "vpclmulqdq"
-                ))]
-                if eq8_x4 {
-                    return unsafe { eq8_from_factors_x4(&eq_lo, &eq_hi, i, log_b, mask) };
-                }
-                eq8_from_factors_scalar_cold(&eq_lo, &eq_hi, i, log_b, mask)
-            }, |indices| eq8_from_factors_indices(&eq_lo, &eq_hi, indices, log_b, mask))
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni",
+                target_feature = "vpclmulqdq"
+            ))]
+            if matches!(self.source, RootFoldStorage::Splice(_))
+                && self
+                    .cached_tiles
+                    .get()
+                    .is_some_and(|c| c.can_fold_cross_quarter_x18())
+            {
+                self.cached_tiles
+                    .get()
+                    .unwrap()
+                    .fold_cross_quarter_x18(x_outer)
+            } else {
+                let (lo, hi) = x_outer.split_at(BLOCK_MAJOR_FACTORED_EQ_LO_LOG);
+                let eq_lo = build_eq_table(lo);
+                let eq_hi = build_eq_table(hi);
+                let log_b = eq_lo.len().trailing_zeros() as usize;
+                let mask = eq_lo.len() - 1;
+                #[allow(unused_variables)]
+                let eq8_x4 = lc_eq8_x4_enabled();
+                self.run_fold(z_canonical, m, k, |i| {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    if eq8_x4 {
+                        return unsafe { eq8_from_factors_x4(&eq_lo, &eq_hi, i, log_b, mask) };
+                    }
+                    eq8_from_factors_scalar_cold(&eq_lo, &eq_hi, i, log_b, mask)
+                }, |indices| eq8_from_factors_indices(&eq_lo, &eq_hi, indices, log_b, mask))
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni",
+                target_feature = "vpclmulqdq"
+            )))]
+            {
+                let (lo, hi) = x_outer.split_at(BLOCK_MAJOR_FACTORED_EQ_LO_LOG);
+                let eq_lo = build_eq_table(lo);
+                let eq_hi = build_eq_table(hi);
+                let log_b = eq_lo.len().trailing_zeros() as usize;
+                let mask = eq_lo.len() - 1;
+                #[allow(unused_variables)]
+                let eq8_x4 = lc_eq8_x4_enabled();
+                self.run_fold(z_canonical, m, k, |i| {
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    if eq8_x4 {
+                        return unsafe { eq8_from_factors_x4(&eq_lo, &eq_hi, i, log_b, mask) };
+                    }
+                    eq8_from_factors_scalar_cold(&eq_lo, &eq_hi, i, log_b, mask)
+                }, |indices| eq8_from_factors_indices(&eq_lo, &eq_hi, indices, log_b, mask))
+            }
         } else {
             let eq = build_eq_table(x_outer);
             self.run_fold(z_canonical, m, k, |i| std::array::from_fn(|j| eq[i + j]), |indices| indices.map(|i| eq[i]))
