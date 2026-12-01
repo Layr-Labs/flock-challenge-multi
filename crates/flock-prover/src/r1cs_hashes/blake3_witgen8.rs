@@ -2613,6 +2613,18 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
         }
     }
 
+    /// [`Self::publish_octa_static`] without the A line (a known-zero line
+    /// that no reader loads).
+    #[cfg(target_feature = "avx512f")]
+    #[inline(always)]
+    unsafe fn publish_octa_z_only(&self, j: usize, zv: __m512i) {
+        unsafe {
+            debug_assert!(self.octa);
+            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+            self.publish_z(j, self.z.add(o), zv);
+        }
+    }
+
     /// Static-B ranked windows 0/1 sourced directly from the live transposed
     /// rows ([`tr8x16_zmm`]) instead of two YMM transposes, sixteen staging
     /// stores and a reload: the same line, streamed to z and a.
@@ -5268,7 +5280,10 @@ impl Drain8<'_>{
     // Only row-group 0 of window 30 is live: block vector 0 from the ring pair, the rest zero.
     for j in 0..8{
      let zv=_mm512_maskz_loadu_epi64(1,q.as_ptr().add(j).cast::<i64>());
-     rows.publish_octa_static(j,zv,if j==0{octa_block_vec(self.ast,0,0)}else{_mm512_setzero_si512()});
+     // Lines 1..7 of A's window-30 block are zero and no ranked reader reads
+     // them (rounds 3+4+5 read line 0 only; round two never reads window 30):
+     // publish z for every row, but stream only A's line 0.
+     if j==0{rows.publish_octa_static(0,zv,octa_block_vec(self.ast,0,0));}else{rows.publish_octa_z_only(j,zv);}
     }
    }else{for j in 0..8{rows.publish_sparse_30(j,q.as_ptr().add(j));}}
   }else{
