@@ -5418,6 +5418,64 @@ pub(crate) unsafe fn gfni_fold_octa_b25_c4_registers(
     }
 }
 
+/// Composed fold of B's window 29: half 0 has 25 live qwords (`200` bytes);
+/// half 1 is identically `0xff` for every input, so its fold is purely the
+/// precomputed plane constant `kappa.0[27][2..4]` with zero loads or GFNI ops.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[target_feature(enable = "avx512f,avx512vbmi,vpclmulqdq,gfni")]
+#[inline(never)]
+pub(crate) unsafe fn gfni_fold_octa_b25_w29_c4_registers(
+    win: *const u8,
+    m: &CFoldMats,
+    kappa: &OctaBC4Kappa,
+) -> [core::arch::x86_64::__m512i; 4] {
+    use core::arch::x86_64::*;
+    const OUT_LO: [u8; 64] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120,
+        1, 9, 17, 25, 33, 41, 49, 57, 65, 73, 81, 89, 97, 105, 113, 121,
+        2, 10, 18, 26, 34, 42, 50, 58, 66, 74, 82, 90, 98, 106, 114, 122,
+        3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99, 107, 115, 123,
+    ];
+    const OUT_HI: [u8; 64] = [
+        4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124,
+        5, 13, 21, 29, 37, 45, 53, 61, 69, 77, 85, 93, 101, 109, 117, 125,
+        6, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94, 102, 110, 118, 126,
+        7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127,
+    ];
+    unsafe {
+        let mut lo0 = _mm512_loadu_si512(kappa.0[27][0].as_ptr().cast::<__m512i>());
+        let mut hi0 = _mm512_loadu_si512(kappa.0[27][1].as_ptr().cast::<__m512i>());
+        let lo1 = _mm512_loadu_si512(kappa.0[27][2].as_ptr().cast::<__m512i>());
+        let hi1 = _mm512_loadu_si512(kappa.0[27][3].as_ptr().cast::<__m512i>());
+        let q = win.cast::<u64>();
+        let mp = m.1.as_ptr().cast::<u8>();
+        let offs = &OCTA_B25_C4_OFFS[27];
+        for i in 0..25usize {
+            let off = offs[i] as usize;
+            let b = _mm512_set1_epi64(q.add(i).read_unaligned() as i64);
+            let a0 = _mm512_gf2p8affine_epi64_epi8::<0>(b, _mm512_loadu_si512(mp.add(off).cast::<__m512i>()));
+            let a1 = _mm512_gf2p8affine_epi64_epi8::<0>(b, _mm512_loadu_si512(mp.add(off + 2048).cast::<__m512i>()));
+            lo0 = _mm512_xor_si512(lo0, a0);
+            hi0 = _mm512_xor_si512(hi0, a1);
+        }
+        let idx_lo = _mm512_loadu_si512(OUT_LO.as_ptr().cast::<__m512i>());
+        let idx_hi = _mm512_loadu_si512(OUT_HI.as_ptr().cast::<__m512i>());
+        [
+            _mm512_permutex2var_epi8(lo0, idx_lo, hi0),
+            _mm512_permutex2var_epi8(lo0, idx_hi, hi0),
+            _mm512_permutex2var_epi8(lo1, idx_lo, hi1),
+            _mm512_permutex2var_epi8(lo1, idx_hi, hi1),
+        ]
+    }
+}
+
 /// Byte index that turns one canonical 64-byte line (qword g = row-group g,
 /// byte j) of each of eight compressions into the octa-major block is not a
 /// single permutation; tests build blocks with this scalar reference instead.
@@ -8944,11 +9002,16 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
                 // burst of misses larger than the line-fill buffers stalls.
                 let ahead = if w + 4 >= 30 { A_OCTA_BYTES + (w + 4 - 28) * 512 } else { (w + 4) * 512 };
                 // B's stored windows are contiguous across octas: the same
-                // two pairs ahead, seven lines per 400-byte window.
+                // two pairs ahead; window 29 stores half 0 only (4 lines).
                 macro_rules! pf_b {
                     ($win:expr) => {
-                        for l in 0..7usize {
-                            _mm_prefetch(bb.wrapping_add(($win + 2) * B_WINDOW_BYTES + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        let (ahead_b, lines_b) = match $win + 4 {
+                            t if t < 29 => ((t - 2) * B_WINDOW_BYTES, 7usize),
+                            29 => (27 * B_WINDOW_BYTES, 4usize),
+                            t => (B_OCTA_BYTES + (t - 30) * B_WINDOW_BYTES, 7usize),
+                        };
+                        for l in 0..lines_b {
+                            _mm_prefetch(bb.wrapping_add(ahead_b + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
                     };
                 }
@@ -9170,10 +9233,14 @@ mod octa_round2_tests {
                     let lb: [[u8; 64]; 8] = std::array::from_fn(|l| {
                         canon_b[l][t * 2048 + 64 * w..t * 2048 + 64 * w + 64].try_into().unwrap()
                     });
-                    blk_a[(31 * t + w) * 512..(31 * t + w + 1) * 512].copy_from_slice(&octa_block_from_lines(&la));
+                    // Window 30 is stored as its first line only.
+                    let (blk, o, n) = (octa_block_from_lines(&la), t * A_OCTA_BYTES + w * 512, if w == 30 { 64 } else { 512 });
+                    blk_a[o..o + n].copy_from_slice(&blk[..n]);
                     if (2..30).contains(&w) {
                         let o = t * B_OCTA_BYTES + (w - 2) * B_WINDOW_BYTES;
-                        blk_b[o..o + B_WINDOW_BYTES].copy_from_slice(&b_window_compact(w, &octa_block_from_lines(&lb)));
+                        let comp = b_window_compact(w, &octa_block_from_lines(&lb));
+                        let n = if w == 29 { crate::zerocheck::octa_layout::B_W29_BYTES } else { B_WINDOW_BYTES };
+                        blk_b[o..o + n].copy_from_slice(&comp[..n]);
                     }
                 }
             }
@@ -9282,10 +9349,14 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             }};
         }
         // One stored B window (2..=29): the live qwords plus the constants.
+        // Window 29 stores half 0 only (half 1 is identically all ones).
         macro_rules! window_b {
             ($base:expr, $w:expr) => {{
-                let [p, q, r, s] =
-                    gfni_fold_octa_b25_c4_registers($base.add(($w - 2) * B_WINDOW_BYTES), $w, cfold, b_kappa);
+                let [p, q, r, s] = if $w == 29 {
+                    gfni_fold_octa_b25_w29_c4_registers($base.add(27 * B_WINDOW_BYTES), cfold, b_kappa)
+                } else {
+                    gfni_fold_octa_b25_c4_registers($base.add(($w - 2) * B_WINDOW_BYTES), $w, cfold, b_kappa)
+                };
                 [fold_r3!(p, r), fold_r3!(q, s)]
             }};
         }
@@ -9299,6 +9370,11 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         rb[1] = [bc1, bc1];
         rb[30] = [bc30, bc30];
         rb[31] = [bc31, bc31];
+        // A's window 30 as a full block: line 0 is copied in from the stream
+        // per octa, the other seven lines are the zeros the stream omits.
+        #[repr(C, align(64))]
+        struct OctaW30([u8; 512]);
+        let mut w30 = OctaW30([0u8; 512]);
         // Windows are folded in stream order, four per message body of the
         // previous octa, so both streams are read sequentially at an even
         // rate (an octa folded in one burst outruns DRAM), with each block
@@ -9306,18 +9382,40 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         macro_rules! fold_windows {
             ($ab:expr, $bb:expr, $range:expr) => {
                 for w in $range {
-                    // Both streams hold only the blocks that are read (31 of
-                    // A, 28 stored windows of B), contiguous across octas,
-                    // so four windows ahead never names a dead block.
+                    // Both streams hold only the bytes that are read (30
+                    // blocks and one line of A, 28 stored windows of B),
+                    // contiguous across octas, so four windows ahead never
+                    // names a dead line: window 30 is one line and the next
+                    // octa's block 0 follows it.
                     if w < 31 {
-                        for l in 0..8usize {
-                            _mm_prefetch($ab.wrapping_add((w + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        let (ahead, lines) = match w + 4 {
+                            t if t < 30 => (t * 512, 8usize),
+                            30 => (30 * 512, 1usize),
+                            t => (A_OCTA_BYTES + (t - 31) * 512, 8usize),
+                        };
+                        for l in 0..lines {
+                            _mm_prefetch($ab.wrapping_add(ahead + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
-                        ra[w] = window!($ab, w);
+                        ra[w] = if w == 30 {
+                            // Row-group 0 is the stored line; row-groups 1..=7
+                            // are zero for every input and stay zero in `w30`.
+                            _mm512_store_si512(
+                                w30.0.as_mut_ptr().cast::<__m512i>(),
+                                _mm512_loadu_si512($ab.add(30 * 512).cast::<__m512i>()),
+                            );
+                            window!(w30.0.as_ptr(), 0)
+                        } else {
+                            window!($ab, w)
+                        };
                     }
                     if (2..30).contains(&w) {
-                        for l in 0..7usize {
-                            _mm_prefetch($bb.wrapping_add((w + 2) * B_WINDOW_BYTES + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        let (ahead_b, lines_b) = match w + 4 {
+                            t if t < 29 => ((t - 2) * B_WINDOW_BYTES, 7usize),
+                            29 => (27 * B_WINDOW_BYTES, 4usize),
+                            t => (B_OCTA_BYTES + (t - 30) * B_WINDOW_BYTES, 7usize),
+                        };
+                        for l in 0..lines_b {
+                            _mm_prefetch($bb.wrapping_add(ahead_b + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
                         rb[w] = window_b!($bb, w);
                     }
@@ -9495,7 +9593,8 @@ mod octa_casc_tests {
             for lane in 0..8 {
                 for i in 0..bytes {
                     // Window 31 of A is zero in production; the octa pass never reads it.
-                    canon_a[lane][i] = if i % 2048 >= 31 * 64 { 0 } else { next(&mut s) as u8 };
+                    // Window 31 and row-groups 1..=7 of window 30 are zero for every input.
+                    canon_a[lane][i] = if i % 2048 >= 30 * 64 + 8 { 0 } else { next(&mut s) as u8 };
                     // The circuit's constant-one B bytes are not stored in the stream.
                     let (w, q) = ((i % 2048) / 64, i % 64);
                     canon_b[lane][i] = if (B_KNOWN_ONES[w] >> q) & 1 == 1 { 0xff } else { next(&mut s) as u8 };
@@ -9512,11 +9611,15 @@ mod octa_casc_tests {
                     let lb: [[u8; 64]; 8] = std::array::from_fn(|lane| {
                         canon_b[lane][t * 2048 + 64 * w..t * 2048 + 64 * w + 64].try_into().unwrap()
                     });
-                    blk_a[(31 * t + w) * 512..(31 * t + w + 1) * 512].copy_from_slice(&octa_block_from_lines(&la));
+                    // Window 30 is stored as its first line only.
+                    let (blk, o, n) = (octa_block_from_lines(&la), t * A_OCTA_BYTES + w * 512, if w == 30 { 64 } else { 512 });
+                    blk_a[o..o + n].copy_from_slice(&blk[..n]);
                     if (2..30).contains(&w) {
                         let block = octa_block_from_lines(&lb);
                         let o = t * B_OCTA_BYTES + (w - 2) * B_WINDOW_BYTES;
-                        blk_b[o..o + B_WINDOW_BYTES].copy_from_slice(&b_window_compact(w, &block));
+                        let comp = b_window_compact(w, &block);
+                        let n = if w == 29 { crate::zerocheck::octa_layout::B_W29_BYTES } else { B_WINDOW_BYTES };
+                        blk_b[o..o + n].copy_from_slice(&comp[..n]);
                         // The stored-window kernel equals the full-block kernel.
                         #[repr(C, align(64))]
                         struct A512([u8; 512]);
@@ -9524,7 +9627,11 @@ mod octa_casc_tests {
                         unsafe {
                             use crate::field::gf2_128::x86_64::f128x4_extract;
                             let want = gfni_fold_octa_block_c4_registers(full.0.as_ptr(), &cfold);
-                            let got = gfni_fold_octa_b25_c4_registers(blk_b.as_ptr().add(o), w, &cfold, &b_kappa);
+                            let got = if w == 29 {
+                                gfni_fold_octa_b25_w29_c4_registers(blk_b.as_ptr().add(o), &cfold, &b_kappa)
+                            } else {
+                                gfni_fold_octa_b25_c4_registers(blk_b.as_ptr().add(o), w, &cfold, &b_kappa)
+                            };
                             for i in 0..4 {
                                 assert_eq!(f128x4_extract(got[i]), f128x4_extract(want[i]), "b25 kernel case={case} t={t} w={w} i={i}");
                             }

@@ -462,14 +462,43 @@ fn finalize_cpu_commit(
                 // small worker-local scratch (L1-resident) and store only
                 // level `merkle_cut_depth`. Same pair hashes, same node values;
                 // the levels below the cut are never written to the tree.
-                let mut cur: Vec<merkle::Hash> = vec![[0u8; 32]; range.len() / 2];
-                merkle::hash_leaf_pairs_serial(bytes, leaf_size, &mut cur, kind);
-                for _ in 2..merkle_cut_depth {
-                    let mut nxt: Vec<merkle::Hash> = vec![[0u8; 32]; cur.len() / 2];
-                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                    cur = nxt;
+                //
+                // The ranked deep pass retires 128-leaf blocks (8192 calls
+                // per prove): their 64 level-1 and 32 level-2 nodes fit two
+                // stack arrays, so the callback allocates nothing
+                // (`FLOCK_CUT_SCRATCH_HEAP=1` keeps the two `Vec`s).
+                const STACK_PAIRS: usize = 64;
+                static HEAP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    std::env::var_os("FLOCK_CUT_SCRATCH_HEAP").is_some()
+                });
+                let pairs = range.len() / 2;
+                if pairs <= STACK_PAIRS && !*HEAP {
+                    let mut s0 = [[0u8; 32]; STACK_PAIRS];
+                    let mut s1 = [[0u8; 32]; STACK_PAIRS / 2];
+                    merkle::hash_leaf_pairs_serial(bytes, leaf_size, &mut s0[..pairs], kind);
+                    // `cur` nodes of the level just built, alternating arrays.
+                    let (mut n, mut in_s0) = (pairs, true);
+                    for _ in 2..merkle_cut_depth {
+                        if in_s0 {
+                            merkle::hash_pairs_level_serial(&s0[..n], &mut s1[..n / 2], kind);
+                        } else {
+                            merkle::hash_pairs_level_serial(&s1[..n], &mut s0[..n / 2], kind);
+                        }
+                        n /= 2;
+                        in_s0 = !in_s0;
+                    }
+                    let cur: &[merkle::Hash] = if in_s0 { &s0[..n] } else { &s1[..n] };
+                    merkle::hash_pairs_level_serial(cur, out, kind);
+                } else {
+                    let mut cur: Vec<merkle::Hash> = vec![[0u8; 32]; pairs];
+                    merkle::hash_leaf_pairs_serial(bytes, leaf_size, &mut cur, kind);
+                    for _ in 2..merkle_cut_depth {
+                        let mut nxt: Vec<merkle::Hash> = vec![[0u8; 32]; cur.len() / 2];
+                        merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
+                        cur = nxt;
+                    }
+                    merkle::hash_pairs_level_serial(&cur, out, kind);
                 }
-                merkle::hash_pairs_level_serial(&cur, out, kind);
             } else {
                 merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
             }

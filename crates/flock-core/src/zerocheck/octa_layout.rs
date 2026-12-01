@@ -7,9 +7,10 @@
 //! is 512 rows of each. In a full window block, qword `8g + j` holds byte `j`
 //! of row-group `g` for the eight compressions (byte `lane` of the qword).
 //!
-//! * **A** stream: blocks 0..=30 of every octa, 512 bytes each, octas
-//!   contiguous ([`A_OCTA_BYTES`] apart). Window 31 of A is zero and has no
-//!   block.
+//! * **A** stream: blocks 0..=29 of every octa, 512 bytes each, then the
+//!   first line (64 bytes, row-group 0) of window 30, octas contiguous
+//!   ([`A_OCTA_BYTES`] apart). Row-groups 1..=7 of window 30 and all of
+//!   window 31 are zero for every input and are not stored.
 //! * **B** stream: windows 2..=29 only, [`B_WINDOW_BYTES`] each, octas
 //!   contiguous ([`B_OCTA_BYTES`] apart). The BLAKE3 circuit fixes some B
 //!   bytes to `0xff` for every input ([`B_KNOWN_ONES`]); such a qword is all
@@ -17,14 +18,21 @@
 //!   `4h..4h + 4`) keeps its live qwords in ascending order in
 //!   [`B_HALF_SLOTS`] slots, zero-padded at the end.
 
-/// Bytes of one octa in the A stream (31 blocks).
-pub const A_OCTA_BYTES: usize = 31 * 512;
+/// Bytes of one octa in the A stream: 30 full blocks and the one live line
+/// of window 30.
+pub const A_OCTA_BYTES: usize = 30 * 512 + A_W30_BYTES;
+/// Stored bytes of A's window 30 (row-group 0 only).
+pub const A_W30_BYTES: usize = 64;
 /// Live qword slots per half window of B.
 pub const B_HALF_SLOTS: usize = 25;
-/// Bytes of one B window (two halves).
+/// Bytes of one full B window (two halves, windows 2..=28).
 pub const B_WINDOW_BYTES: usize = 2 * B_HALF_SLOTS * 8;
-/// Bytes of one octa in the B stream (windows 2..=29).
-pub const B_OCTA_BYTES: usize = 28 * B_WINDOW_BYTES;
+/// Stored bytes of B's window 29: half 0 only (25 live qwords = 200 B) plus
+/// 8 bytes of zero pad so each octa stays 64-byte aligned (11008 = 172 * 64).
+/// Half 1 of window 29 is all ones (`0xffff_ffff`) for every input.
+pub const B_W29_BYTES: usize = B_HALF_SLOTS * 8 + 8;
+/// Bytes of one octa in the B stream (windows 2..=28 full, window 29 half 0).
+pub const B_OCTA_BYTES: usize = 27 * B_WINDOW_BYTES + B_W29_BYTES;
 
 /// Bit `8g + j` set: byte `j` of row-group `g` of B's window `w` is `0xff` in
 /// every compression (a constant-one wire of the BLAKE3 circuit). Windows 0,
@@ -133,7 +141,11 @@ pub const B_SLOT_Q: [[u8; 2 * B_HALF_SLOTS]; 28] = {
 /// Expand one stored B window to its full 512-byte block (known-one qwords
 /// restored). Reference / diagnostics only.
 pub fn b_window_expand(w: usize, stored: &[u8]) -> [u8; 512] {
-    assert_eq!(stored.len(), B_WINDOW_BYTES);
+    assert!(
+        stored.len() == B_WINDOW_BYTES || (w == 29 && stored.len() == B_W29_BYTES),
+        "unexpected stored B window len {} for w={w}",
+        stored.len()
+    );
     let mut block = [0xffu8; 512];
     for g in 0..8 {
         let d = b_group(w, g);

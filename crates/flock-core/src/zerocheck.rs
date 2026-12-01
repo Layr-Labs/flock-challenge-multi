@@ -537,8 +537,8 @@ fn w30_elide_debug() -> bool {
 }
 
 /// Diagnostic only: canonical packed rows (2 KiB per compression, 64 bytes
-/// per window) rebuilt from an octa-major stream (`octa_layout`): A's 31
-/// full blocks per octa, or (`b_side`) B's 28 stored windows with their
+/// per window) rebuilt from an octa-major stream (`octa_layout`): A's 30
+/// full blocks and one line per octa, or (`b_side`) B's 28 stored windows with their
 /// constant-one qwords restored. Windows the stream does not hold stay zero.
 fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
     use octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WINDOW_BYTES, b_window_expand};
@@ -551,7 +551,14 @@ fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
         for w in if b_side { 2..30 } else { 0..31 } {
             let block: [u8; 512] = if b_side {
                 let o = idx * B_OCTA_BYTES + (w - 2) * B_WINDOW_BYTES;
-                b_window_expand(w, &stream[o..o + B_WINDOW_BYTES])
+                let n = if w == 29 { octa_layout::B_W29_BYTES } else { B_WINDOW_BYTES };
+                b_window_expand(w, &stream[o..o + n])
+            } else if w == 30 {
+                // Window 30 is stored as its one live line (row-group 0).
+                let mut block = [0u8; 512];
+                let o = idx * A_OCTA_BYTES + 30 * 512;
+                block[..octa_layout::A_W30_BYTES].copy_from_slice(&stream[o..o + octa_layout::A_W30_BYTES]);
+                block
             } else {
                 stream[idx * A_OCTA_BYTES + w * 512..idx * A_OCTA_BYTES + (w + 1) * 512].try_into().unwrap()
             };
