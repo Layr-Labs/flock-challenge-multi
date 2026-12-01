@@ -2954,6 +2954,158 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[allow(clippy::too_many_arguments)]
+/// Bookkeeping for scratch a/b buffers that held an octa-major pass.
+///
+/// A provenance-tag hit lets a canonical writer skip the content-independent
+/// regions of every block (a's zero tail, b's MAX prefix and fixed suffix)
+/// because an earlier canonical pass left them in the buffer. An octa-major
+/// pass permutes whole 512-byte blocks over those positions, so a buffer it
+/// wrote is recorded here, and a canonical writer that takes it with a tag
+/// hit rewrites the regions first ([`repair`]) from a copy captured before
+/// the first octa-major pass. Octa-major output is enabled only once that
+/// copy exists and was identical for the sampled compressions.
+#[allow(dead_code)]
+mod octa_scratch {
+    use std::sync::{Mutex, OnceLock};
+
+    const BLOCK: usize = 2048;
+    /// Union of the regions any canonical writer may skip: a's chunks 61..64,
+    /// b's chunks 0..4 and 59..64 (32-byte chunks).
+    const A_TAIL: usize = 61 * 32;
+    const B_PREFIX: usize = 4 * 32;
+    const B_TAIL: usize = 59 * 32;
+    const CAP: usize = 64;
+
+    pub(super) struct Consts {
+        a_tail: [u8; BLOCK - A_TAIL],
+        b_prefix: [u8; B_PREFIX],
+        b_tail: [u8; BLOCK - B_TAIL],
+    }
+
+    static DIRTY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static CONSTS: OnceLock<Option<Consts>> = OnceLock::new();
+
+    pub(super) fn is_dirty(ptr: usize) -> bool {
+        DIRTY.lock().unwrap().contains(&ptr)
+    }
+
+    /// Record both buffers before an octa-major pass may write them. False
+    /// (the pass must stay canonical) when the constants were never captured
+    /// or the table is full.
+    pub(super) fn mark(a: usize, b: usize) -> bool {
+        if !matches!(CONSTS.get(), Some(Some(_))) {
+            return false;
+        }
+        let mut dirty = DIRTY.lock().unwrap();
+        let add = [a, b].iter().filter(|p| !dirty.contains(p)).count();
+        if dirty.len() + add > CAP {
+            return false;
+        }
+        for p in [a, b] {
+            if !dirty.contains(&p) {
+                dirty.push(p);
+            }
+        }
+        true
+    }
+
+    /// Both buffers hold canonical rows with their skippable regions intact.
+    pub(super) fn unmark(a: usize, b: usize) {
+        DIRTY.lock().unwrap().retain(|p| *p != a && *p != b);
+    }
+
+    /// Capture the skippable regions from buffers whose tags hit and that no
+    /// octa-major pass has written, once per process.
+    ///
+    /// # Safety
+    /// `a` and `b` are readable for `n * 2048` bytes and hold a completed
+    /// canonical pass.
+    pub(super) unsafe fn capture(a: *const u8, b: *const u8, n: usize) {
+        if n < 3 {
+            return;
+        }
+        CONSTS.get_or_init(|| unsafe {
+            let read = |c: usize| {
+                let mut k = Consts { a_tail: [0; BLOCK - A_TAIL], b_prefix: [0; B_PREFIX], b_tail: [0; BLOCK - B_TAIL] };
+                core::ptr::copy_nonoverlapping(a.add(c * BLOCK + A_TAIL), k.a_tail.as_mut_ptr(), BLOCK - A_TAIL);
+                core::ptr::copy_nonoverlapping(b.add(c * BLOCK), k.b_prefix.as_mut_ptr(), B_PREFIX);
+                core::ptr::copy_nonoverlapping(b.add(c * BLOCK + B_TAIL), k.b_tail.as_mut_ptr(), BLOCK - B_TAIL);
+                k
+            };
+            let k = read(0);
+            let same = [1, n / 2, n - 1].into_iter().all(|c| {
+                let o = read(c);
+                o.a_tail == k.a_tail && o.b_prefix == k.b_prefix && o.b_tail == k.b_tail
+            });
+            same.then_some(k)
+        });
+    }
+
+    /// Diagnostic only (`FLOCK_OCTA_NO_REPAIR=1`): skip the repair, to show
+    /// that a canonical pass after an octa-major one needs it.
+    fn repair_off() -> bool {
+        static OFF: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_OCTA_NO_REPAIR").is_some());
+        *OFF
+    }
+
+    /// Rewrite the skippable regions of compression `c`.
+    ///
+    /// # Safety
+    /// The caller owns blocks `c` of both buffers; [`mark`] returned true for
+    /// a buffer being repaired (so the constants exist).
+    #[inline]
+    pub(super) unsafe fn repair(a: *mut u8, b: *mut u8, c: usize, fix: [bool; 2]) {
+        let Some(Some(k)) = CONSTS.get() else {
+            unreachable!("an octa-major pass ran without captured constants");
+        };
+        if repair_off() {
+            return;
+        }
+        unsafe {
+            if fix[0] {
+                core::ptr::copy_nonoverlapping(k.a_tail.as_ptr(), a.add(c * BLOCK + A_TAIL), BLOCK - A_TAIL);
+            }
+            if fix[1] {
+                core::ptr::copy_nonoverlapping(k.b_prefix.as_ptr(), b.add(c * BLOCK), B_PREFIX);
+                core::ptr::copy_nonoverlapping(k.b_tail.as_ptr(), b.add(c * BLOCK + B_TAIL), BLOCK - B_TAIL);
+            }
+        }
+    }
+
+    /// Repair every compression of both buffers (a canonical route that is
+    /// not the pipelined producer).
+    ///
+    /// # Safety
+    /// As [`repair`], for all `n` blocks.
+    pub(super) unsafe fn repair_all(a: *mut u8, b: *mut u8, n: usize, fix: [bool; 2]) {
+        use rayon::prelude::*;
+        let (a, b) = (a as usize, b as usize);
+        (0..n).into_par_iter().for_each(|c| unsafe { repair(a as *mut u8, b as *mut u8, c, fix) });
+    }
+
+    /// Diagnostic only (`FLOCK_OCTA_AB_ALT=1|2`): allow octa-major output on
+    /// every other candidate pass (odd or even), so canonical passes follow
+    /// octa-major ones in one process.
+    pub(super) fn alt_allows() -> bool {
+        static ALT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("FLOCK_OCTA_AB_ALT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        static PASS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        match *ALT {
+            0 => true,
+            alt => (PASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + alt) % 2 == 0,
+        }
+    }
+
+    /// Diagnostic only (`FLOCK_OCTA_DEBUG=1`): print each pass's layout.
+    pub(super) fn debug() -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_OCTA_DEBUG").is_some());
+        *ON
+    }
+}
+
 fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
     blocks: crate::seed_pipe::BlockSource<'_>,
     skip_blocks: usize,
@@ -2975,6 +3127,17 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
     const SIMD: usize = 8;
     const GROUP: usize = 16;
     const COMPACT_BYTES_PER_BLOCK: usize = 29 * 64;
+    // A tag hit on a buffer that an octa-major pass wrote: canonical writers
+    // below rewrite the regions they would skip (see `octa_scratch`).
+    let ab_dirty = [
+        elide[1] && octa_scratch::is_dirty(a.as_ptr() as usize),
+        elide[2] && octa_scratch::is_dirty(b.as_ptr() as usize),
+    ];
+    let ab_repair = ab_dirty[0] || ab_dirty[1];
+    if elide[1] && elide[2] && !ab_repair && skip_blocks == 0 {
+        // SAFETY: both tags hit and no octa-major pass wrote these buffers.
+        unsafe { octa_scratch::capture(a.as_ptr().cast(), b.as_ptr().cast(), a.len().min(b.len()) / F128_PER_BLOCK) };
+    }
     // 64-byte lines backing one task's two 8-block a/b windows (32 KiB).
     const WIN_LINES: usize = 2 * SIMD * BYTES_PER_BLOCK / 64;
     // 64-byte lines backing one task's streaming projection staging pair.
@@ -3105,6 +3268,9 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             && root_plan.is_some()
             && blake3_zregen::z_elide_enabled();
         let elided_octas = std::sync::atomic::AtomicUsize::new(0);
+        // Which packed a/b layout this pass's producer calls wrote (see `octa_ab` below).
+        let octa_brand = std::sync::atomic::AtomicBool::new(false);
+        let octa_canon = std::sync::atomic::AtomicBool::new(false);
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
         let pipelined = if let Some(context) = commit_ctx
             && context.ranked_resident()
@@ -3128,6 +3294,21 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             let merge_prefix=flock_core::sl2_env_set!("FLOCK_WITNESS_SEED_MERGE_PREFIX");
             let window_tile_enabled=!flock_core::sl2_env_set!("FLOCK_NO_WITNESS_SEED_TILE");
             let window_seed_enabled=window_tile_enabled&&root_generator.is_some()&&blake3_witgen8::window_seed_projection_eligible(preps.get());
+            // Octa-major packed a/b blocks, written only by the windowed
+            // producer with the deferred tc2 projection. Whether a producer
+            // call gets a seed target (and so the windowed route) is the NTT
+            // driver's decision: the sibling-paired schedule passes one to
+            // every call, the unsplit fallback (thread count or topology that
+            // does not pair, a busy pool) to none. This flag is therefore only
+            // the candidate; each call picks its layout and records it, and the
+            // pass is branded after the join, where a mix of the two is fatal.
+            #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
+            let octa_ab = window_seed_enabled && elide_z && ab1_hole && blake3_witgen8::tc2_layout_active() && blake3_witgen8::octa_ab_enabled()
+                && z.len() == (1usize << 18) * F128_PER_BLOCK
+                && octa_scratch::alt_allows()
+                && octa_scratch::mark(a_addr, b_addr);
+            #[cfg(not(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq")))]
+            let octa_ab = false;
             flock_core::rstrace::evd("oc:gen", 0);
             let groups_n = z.len() / F128_PER_BLOCK / (SIMD * OCTAS_PER_GROUP);
             let epoch_claims = witness_octa_claim_enabled()
@@ -3162,6 +3343,10 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                 let ab_pend_on = cfg!(all(target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni")) && *blake3_witgen8::SB1_DEFER_ON;
                 let mut ab_pend = core::mem::MaybeUninit::new(blake3_witgen8::AbPend::new());
                 let tc2_on = ab_pend_on && ab1_hole && ab_block_bytes == 29 * 64 && blake3_witgen8::tc2_layout_active();
+                let octa_here = octa_ab && compact_tile && tc2_on;
+                if octa_ab {
+                    (if octa_here { &octa_brand } else { &octa_canon }).store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 // Group g owns r=2g and r=2g+1 across every q/k input.
                 // Each octa spans four quarters and adjacent k values. Root
                 // storage follows physical octa order, so each writer still
@@ -3177,6 +3362,12 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                 for kpair in octas {
                     let base = (2 * kpair) * 1024 + group;
                     let field_offset = base * F128_PER_BLOCK;
+                    if ab_repair && !octa_here {
+                        for lane in 0..SIMD {
+                            // SAFETY: this call owns the octa's eight compressions.
+                            unsafe { octa_scratch::repair(a_addr as *mut u8, b_addr as *mut u8, base + (lane / 2) * 65536 + (lane % 2) * 1024, ab_dirty) };
+                        }
+                    }
                     let physical_base = group * 256 + kpair * 8;
                     let root_byte_offset = (physical_base / GROUP) * ROOT_FIELDS_PER_TILE * 16
                         + ((physical_base % GROUP) / SIMD) * 64;
@@ -3192,7 +3383,7 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                                 flock_core::zerocheck::univariate_skip_optimized::ab1_row_offset(blake3_witgen8::tc2_octa_row(base)));
                         }
                         let seed_context=windows.as_ref().map(|window|blake3_witgen8::SeedWindowContext{window,input:input_base,prefix:prefix_base,kpair,merge_prefix});
-                        let proj = blake3_witgen8::StreamProj { compact_z_tile_words: if compact_tile{window_tile_cols*4}else{0}, seed_window: seed_context.as_ref(),
+                        let proj = blake3_witgen8::StreamProj { octa_ab: octa_here, compact_z_tile_words: if compact_tile{window_tile_cols*4}else{0}, seed_window: seed_context.as_ref(),
                             cross_quarter: true,
                             compact_z: if target.is_some() { input_base.cast::<u32>() } else { core::ptr::null_mut() },
                             elide_z: elide_z && target.is_some(),
@@ -3211,7 +3402,9 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                             w30_elided: true,
                         };
                         if compact_tile {
-                            macro_rules! emit_window {($cols:literal)=>{blake3_witgen8::build_octa_witness_ab_stream_ranked_window::<$cols>(init,base,z_base.add(field_offset).cast::<u32>(),(a_addr as *mut F128).add(field_offset).cast::<u32>(),(b_addr as *mut F128).add(field_offset).cast::<u32>(),proj,preps.get())};}
+                            // Octa-major: this octa's 32 blocks, 16 KiB per side, at stream index kpair * 1024 + group.
+                            let ab_offset = if octa_here { (kpair * 1024 + group) * 8 * F128_PER_BLOCK } else { field_offset };
+                            macro_rules! emit_window {($cols:literal)=>{blake3_witgen8::build_octa_witness_ab_stream_ranked_window::<$cols>(init,base,z_base.add(field_offset).cast::<u32>(),(a_addr as *mut F128).add(ab_offset).cast::<u32>(),(b_addr as *mut F128).add(ab_offset).cast::<u32>(),proj,preps.get())};}
                             match window_tile_cols {8=>emit_window!(8),16=>emit_window!(16),32=>emit_window!(32),_=>emit_window!(64)}
                         }else{
                         blake3_witgen8::build_octa_witness_ab_stream_ranked_closed(
@@ -3269,6 +3462,10 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq")))]
         let pipelined = false;
 
+        if !pipelined && ab_repair {
+            // SAFETY: a and b are exclusively borrowed and no writer has run.
+            unsafe { octa_scratch::repair_all(a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), a.len() / F128_PER_BLOCK, ab_dirty) };
+        }
         if !pipelined {
             z.par_chunks_mut(group_f128)
                 .zip(a.par_chunks_mut(group_f128))
@@ -3285,7 +3482,7 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                         for half in 0..(n_here / SIMD) {
                             let base = GROUP * g + half * SIMD;
                             let off = half * SIMD * F128_PER_BLOCK;
-                            let proj = blake3_witgen8::StreamProj { compact_z_tile_words: 0, seed_window: None,
+                            let proj = blake3_witgen8::StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                                 cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                                 stage: stage.as_mut_ptr().cast::<u32>(),
                                 out: ab_out.as_mut_ptr().add(half * SIMD * ab_block_bytes),
@@ -3354,6 +3551,17 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             assert_eq!(elided_octas.load(std::sync::atomic::Ordering::Relaxed), 0);
             flock_core::scratch::give_f128(root_storage);
         }
+        if octa_brand.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(pipelined, "octa-major packed rows are produced by the pipelined commit only");
+            assert!(!octa_canon.load(std::sync::atomic::Ordering::Relaxed), "one pass wrote both octa-major and canonical packed rows");
+            ab_inner.set_octa_packed();
+        } else {
+            // Canonical pass: every skippable region was retained or repaired.
+            octa_scratch::unmark(a.as_ptr() as usize, b.as_ptr() as usize);
+        }
+        if octa_scratch::debug() {
+            eprintln!("[octa] pass layout={} dirty_in={ab_dirty:?} pipelined={pipelined}", if ab_inner.octa_packed() { "octa" } else { "canonical" });
+        }
         if pipelined && ab1_hole && ab_block_bytes == 29 * 64 {
             ab_inner.set_ab1_hole_layout();
             // tc: every octa above is cross-quarter with a deferred buffer, and
@@ -3369,6 +3577,14 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             }
         }
         return;
+    }
+    if ab_repair {
+        // SAFETY: a and b are exclusively borrowed and no writer has run.
+        unsafe { octa_scratch::repair_all(a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), a.len() / F128_PER_BLOCK, ab_dirty) };
+    }
+    octa_scratch::unmark(a.as_ptr() as usize, b.as_ptr() as usize);
+    if octa_scratch::debug() {
+        eprintln!("[octa] pass layout=canonical dirty_in={ab_dirty:?} route=generic");
     }
     z.par_chunks_mut(group_f128)
         .zip(a.par_chunks_mut(group_f128))
@@ -3432,7 +3648,7 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                         // round-1 window as it is produced, straight into
                         // this octa's ab_inner blocks.
                         let proj = stage.map(|st| {
-                            blake3_witgen8::StreamProj { compact_z_tile_words: 0, seed_window: None,
+                            blake3_witgen8::StreamProj { octa_ab: false, compact_z_tile_words: 0, seed_window: None,
                                 cross_quarter: false, compact_z: core::ptr::null_mut(), elide_z: false,
                                 stage: st,
                                 out: ab_out
