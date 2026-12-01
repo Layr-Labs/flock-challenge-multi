@@ -8640,6 +8640,41 @@ const OCTA_PLANE_OUT: [i8; 64] = {
     a
 };
 
+/// `[unpacklo_epi64(P(l), P(h)), unpackhi_epi64(P(l), P(h))]` with
+/// `P = permutexvar(OCTA_PLANE_OUT, ·)` as two single two-source byte
+/// permutes: output byte (lane k, qword qq, byte t) of the lo/hi half selects
+/// byte `OCTA_PLANE_OUT[16k + 8·half + t]` of plane `qq` (bit 6 picks h).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+const OCTA_PLANE_OUT2: [[i8; 64]; 2] = {
+    let mut r = [[0i8; 64]; 2];
+    let mut half = 0;
+    while half < 2 {
+        let mut k = 0;
+        while k < 4 {
+            let mut qq = 0;
+            while qq < 2 {
+                let mut t = 0;
+                while t < 8 {
+                    r[half][16 * k + 8 * qq + t] = OCTA_PLANE_OUT[16 * k + 8 * half + t] + 64 * qq as i8;
+                    t += 1;
+                }
+                qq += 1;
+            }
+            k += 1;
+        }
+        half += 1;
+    }
+    r
+};
+
 /// Round-two row fold of one octa-major window block: for each row-group
 /// `g` of the window, `out[g] = [lanes 0..3, lanes 4..7]`, one F128 per
 /// compression, i.e. what [`gfni_fold64_regs_sigma_bcast_gen`] yields for
@@ -8680,9 +8715,11 @@ unsafe fn gfni_fold_octa_block_rows(
                 let v3 = _mm512_ternarylogic_epi64::<0x96>(aff(6), aff(7), v1);
                 _mm512_xor_si512(v2, v3)
             };
-            let l = _mm512_permutexvar_epi8(bt, plane(0));
-            let hh = _mm512_permutexvar_epi8(bt, plane(1));
-            *slot = [_mm512_unpacklo_epi64(l, hh), _mm512_unpackhi_epi64(l, hh)];
+            let _ = bt;
+            let (l, hh) = (plane(0), plane(1));
+            let i0 = _mm512_loadu_si512(OCTA_PLANE_OUT2[0].as_ptr().cast::<__m512i>());
+            let i1 = _mm512_loadu_si512(OCTA_PLANE_OUT2[1].as_ptr().cast::<__m512i>());
+            *slot = [_mm512_permutex2var_epi8(l, i0, hh), _mm512_permutex2var_epi8(l, i1, hh)];
         }
     }
 }
@@ -8724,9 +8761,11 @@ unsafe fn gfni_fold_octa_run<const N: usize>(
             }
             acc
         };
-        let l = _mm512_permutexvar_epi8(bt, plane(0));
-        let hh = _mm512_permutexvar_epi8(bt, plane(1));
-        [_mm512_unpacklo_epi64(l, hh), _mm512_unpackhi_epi64(l, hh)]
+        let _ = bt;
+        let (l, hh) = (plane(0), plane(1));
+        let i0 = _mm512_loadu_si512(OCTA_PLANE_OUT2[0].as_ptr().cast::<__m512i>());
+        let i1 = _mm512_loadu_si512(OCTA_PLANE_OUT2[1].as_ptr().cast::<__m512i>());
+        [_mm512_permutex2var_epi8(l, i0, hh), _mm512_permutex2var_epi8(l, i1, hh)]
     }
 }
 
@@ -9299,6 +9338,10 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         rb[1] = [bc1, bc1];
         rb[30] = [bc30, bc30];
         rb[31] = [bc31, bc31];
+        // A's window 30, read through a local block whose lines 1..7 stay zero.
+        #[repr(C, align(64))]
+        struct Win30([u8; 512]);
+        let mut w30 = Win30([0u8; 512]);
         // Windows are folded in stream order, four per message body of the
         // previous octa, so both streams are read sequentially at an even
         // rate (an octa folded in one burst outruns DRAM), with each block
@@ -9310,10 +9353,23 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                     // A, 28 stored windows of B), contiguous across octas,
                     // so four windows ahead never names a dead block.
                     if w < 31 {
-                        for l in 0..8usize {
+                        // A's window 30 carries only row-group 0: its lines
+                        // 1..7 are written as zero for every compression, so
+                        // only line 0 is requested and read (e-man07's cut
+                        // from `af22566a`, on the 31-block A octa).
+                        let lines_a = if w + 4 == 30 { 1usize } else { 8 };
+                        for l in 0..lines_a {
                             _mm_prefetch($ab.wrapping_add((w + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
-                        ra[w] = window!($ab, w);
+                        if w == 30 {
+                            _mm512_store_si512(
+                                w30.0.as_mut_ptr().cast(),
+                                _mm512_loadu_si512($ab.add(30 * 512).cast()),
+                            );
+                            ra[30] = window!(w30.0.as_ptr(), 0);
+                        } else {
+                            ra[w] = window!($ab, w);
+                        }
                     }
                     if (2..30).contains(&w) {
                         for l in 0..7usize {
@@ -9495,7 +9551,10 @@ mod octa_casc_tests {
             for lane in 0..8 {
                 for i in 0..bytes {
                     // Window 31 of A is zero in production; the octa pass never reads it.
-                    canon_a[lane][i] = if i % 2048 >= 31 * 64 { 0 } else { next(&mut s) as u8 };
+                    // Window 30 of A carries only row-group 0 (bytes 0..8) in
+                    // production; the octa pass reads only that line of it.
+                    let ia = i % 2048;
+                    canon_a[lane][i] = if ia >= 31 * 64 || (ia >= 30 * 64 + 8 && ia < 31 * 64) { 0 } else { next(&mut s) as u8 };
                     // The circuit's constant-one B bytes are not stored in the stream.
                     let (w, q) = ((i % 2048) / 64, i % 64);
                     canon_b[lane][i] = if (B_KNOWN_ONES[w] >> q) & 1 == 1 { 0xff } else { next(&mut s) as u8 };
