@@ -384,6 +384,8 @@ pub(crate) unsafe fn gfni_fold_word_tiles4_all_blocks_sf(
             "mov rsi, {mats_base}",
             "mov r8, {count_orig}",
             "lea r11, [rdx + 1024]",
+            "cmp {block_rem}, 1",
+            "cmove r11, rdx",
             "test r9, r9",
             "jz 2f",
             "vpxord zmm0, zmm0, zmm0",

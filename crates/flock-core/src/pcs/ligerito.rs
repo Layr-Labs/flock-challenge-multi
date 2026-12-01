@@ -5085,16 +5085,33 @@ unsafe fn factorized_eq_round0_avx512(f: &[F128], weights: &[F128]) -> (F128, F1
         debug_assert_eq!(f.len(), 2 * weights.len());
         let mut a_acc = WideGhashX4::zero();
         let mut s_acc = WideGhashX4::zero();
+        let lanes8 = weights.len() & !7;
         let lanes = weights.len() & !3;
         let mut j = 0usize;
+        while j < lanes8 {
+            let f0 = _mm512_loadu_si512(f.as_ptr().add(2 * j) as *const __m512i);
+            let f1 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 12) as *const __m512i);
+            let w0 = _mm512_loadu_si512(weights.as_ptr().add(j) as *const __m512i);
+            let w1 = _mm512_loadu_si512(weights.as_ptr().add(j + 4) as *const __m512i);
+            let even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let odd0 = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
+            let sum0 = _mm512_xor_si512(even0, odd0);
+            let even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let odd1 = _mm512_shuffle_i32x4::<0xDD>(f2, f3);
+            let sum1 = _mm512_xor_si512(even1, odd1);
+            a_acc.mul_acc2(even0, w0, even1, w1);
+            s_acc.mul_acc2(sum0, w0, sum1, w1);
+            j += 8;
+        }
         while j < lanes {
             let f0 = _mm512_loadu_si512(f.as_ptr().add(2 * j) as *const __m512i);
             let f1 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 4) as *const __m512i);
             let w = _mm512_loadu_si512(weights.as_ptr().add(j) as *const __m512i);
             let even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
-            let f0_sum = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1_sum = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let sum = _mm512_shuffle_i32x4::<0x88>(f0_sum, f1_sum);
+            let odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
+            let sum = _mm512_xor_si512(even, odd);
             a_acc.mul_acc(even, w);
             s_acc.mul_acc(sum, w);
             j += 4;
@@ -5221,7 +5238,32 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
         let mut u0_acc = WideGhashX4::zero();
         let mut u2_acc = WideGhashX4::zero();
 
+        let lanes16 = len & !15;
         let mut k = 0;
+        while k < lanes16 {
+            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
+            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(fc.as_ptr().add(k + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(fc.as_ptr().add(k + 12) as *const __m512i);
+            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
+            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
+            let b2 = _mm512_loadu_si512(bc.as_ptr().add(k + 8) as *const __m512i);
+            let b3 = _mm512_loadu_si512(bc.as_ptr().add(k + 12) as *const __m512i);
+
+            let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
+            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+
+            let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
+            let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
+            let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
+            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+
+            k += 16;
+        }
         while k < lanes {
             let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
             let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
@@ -5232,12 +5274,8 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
             k += 8;
@@ -5280,7 +5318,32 @@ unsafe fn msg_accumulate_avx512(
     debug_assert_eq!(bc.len(), len);
     debug_assert!(len.is_multiple_of(8));
     unsafe {
+        let lanes16 = len & !15;
         let mut k = 0;
+        while k < lanes16 {
+            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
+            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(fc.as_ptr().add(k + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(fc.as_ptr().add(k + 12) as *const __m512i);
+            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
+            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
+            let b2 = _mm512_loadu_si512(bc.as_ptr().add(k + 8) as *const __m512i);
+            let b3 = _mm512_loadu_si512(bc.as_ptr().add(k + 12) as *const __m512i);
+
+            let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
+            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+
+            let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
+            let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
+            let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
+            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+
+            k += 16;
+        }
         while k < len {
             let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
             let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
@@ -5291,12 +5354,8 @@ unsafe fn msg_accumulate_avx512(
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
             k += 8;
@@ -5329,16 +5388,11 @@ unsafe fn msg_reduce_eval_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128, F128)
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
-            y_acc.mul_acc(f0, b0);
-            y_acc.mul_acc(f1, b1);
+            y_acc.mul_acc2(f0, b0, f1, b1);
 
             k += 8;
         }
@@ -5552,16 +5606,14 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
             }
 
             let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let f_odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let b_odd = _mm512_shuffle_i32x4::<0xDD>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
-
-            let f0_sum = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1_sum = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0_sum, f1_sum);
-            let b0_sum = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1_sum = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0_sum, b1_sum);
-            u2_acc.mul_acc(f_sum, b_sum);
+            u2_acc.mul_acc(
+                _mm512_xor_si512(f_even, f_odd),
+                _mm512_xor_si512(b_even, b_odd),
+            );
 
             store4(f0, fc_ptr.add(t));
             store4(f1, fc_ptr.add(t + 4));
@@ -9825,61 +9877,57 @@ fn merkle_multi_proof_for_l0_with_par(
         let leaf_indices = &indices[..leaf_siblings];
         let mid_indices = &indices[leaf_siblings..below_cut];
         let stored_indices = &indices[below_cut..];
-        // Siblings at levels 1..cut: batch-hash every covered leaf, then fold.
-        if !mid_indices.is_empty() {
-            let mut rows: Vec<usize> = Vec::new();
-            let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(mid_indices.len());
-            for &i in mid_indices {
-                let (j, p) = level_pos(i);
-                let first = rows.len();
-                for leaf in (p << j)..((p + 1) << j) {
-                    rows.push(l0_layout.row(leaf));
-                }
-                spans.push((first, 1usize << j, j));
-            }
-            let mut leaf_hashes: Vec<Hash> = vec![[0u8; 32]; rows.len()];
-            merkle::hash_indexed_blake3_1k(bytes, &rows, &mut leaf_hashes);
-            for (out, &(first, n, j)) in mid_out.iter_mut().zip(spans.iter()) {
-                let mut cur: Vec<Hash> = leaf_hashes[first..first + n].to_vec();
-                for _ in 0..j {
-                    let mut nxt: Vec<Hash> = vec![[0u8; 32]; cur.len() / 2];
-                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                    cur = nxt;
-                }
-                *out = cur[0];
-            }
+        // One indexed batch for every leaf this proof hashes: the level-0
+        // siblings first, then the 2^j leaves under each level-1..cut sibling.
+        // `par` is honoured for the whole batch (the deferred side job passes
+        // false and must not inject nested pool work).
+        let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
+        rows.extend(leaf_indices.iter().map(|&i| l0_layout.row(i)));
+        let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
+        for &i in mid_indices {
+            let (j, p) = level_pos(i);
+            spans.push((rows.len() as u32, j as u8));
+            rows.extend(((p << j)..((p + 1) << j)).map(|leaf| l0_layout.row(leaf)));
         }
-        let leaf_rows: Vec<usize>;
-        let leaf_indices = if l0_layout.is_blocked() {
-            leaf_rows = leaf_indices.iter().map(|&i| l0_layout.row(i)).collect();
-            &leaf_rows[..]
-        } else {
-            leaf_indices
+        let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
+        let gather_stored = |stored_out: &mut [Hash]| {
+            if par && serial_par_enabled() && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS {
+                stored_out
+                    .par_iter_mut()
+                    .zip(stored_indices.par_iter())
+                    .with_min_len(MULTIPROOF_PAR_CHUNK)
+                    .for_each(|(out, &i)| *out = tree[i - off]);
+            } else {
+                for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
+                    *out = tree[i - off];
+                }
+            }
         };
         if par {
             rayon::join(
-                || merkle::hash_indexed_blake3_1k(bytes, leaf_indices, leaf_out),
-                || {
-                    if serial_par_enabled()
-                        && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS
-                    {
-                        stored_out
-                            .par_iter_mut()
-                            .zip(stored_indices.par_iter())
-                            .with_min_len(MULTIPROOF_PAR_CHUNK)
-                            .for_each(|(out, &i)| *out = tree[i - off]);
-                    } else {
-                        for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                            *out = tree[i - off];
-                        }
-                    }
-                },
+                || merkle::hash_indexed_blake3_1k(bytes, &rows, &mut hashes),
+                || gather_stored(stored_out),
             );
         } else {
-            merkle::hash_indexed_blake3_1k_serial(bytes, leaf_indices, leaf_out);
-            for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                *out = tree[i - off];
+            merkle::hash_indexed_blake3_1k_serial(bytes, &rows, &mut hashes);
+            gather_stored(stored_out);
+        }
+        leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
+        for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
+            let (first, j) = (first as usize, j as usize);
+            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
+            let mut n = 1usize << j;
+            debug_assert!(n <= 16);
+            buf[..n].copy_from_slice(&hashes[first..first + n]);
+            while n > 1 {
+                let (src, dst) = buf.split_at_mut(n);
+                let _ = dst;
+                let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
+                merkle::hash_pairs_level_serial(&src[..n], &mut tmp[..n / 2], kind);
+                n /= 2;
+                buf[..n].copy_from_slice(&tmp[..n]);
             }
+            *out = buf[0];
         }
         return proof;
     }
