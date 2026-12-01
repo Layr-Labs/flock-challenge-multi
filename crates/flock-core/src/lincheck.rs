@@ -4826,7 +4826,7 @@ fn gl1_lc_team_min() -> usize {
     }
 }
 
-const GL1_LC_CHUNKS: usize = 32;
+const GL1_LC_CHUNKS: usize = 64;
 
 fn lc_capture_move_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
