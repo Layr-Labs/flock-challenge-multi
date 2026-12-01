@@ -864,7 +864,10 @@ mod blake3_pow_avx512 {
     }
 
     /// Independent 16-wide states interleaved per compression call.
-    const GROUPS: usize = 2;
+    /// Single 16-wide state fits all 16 state + 8 digest + control vectors in
+    /// the 32 AVX-512 ZMM registers with zero stack spills while 4 parallel G
+    /// chains already saturate Golden Cove's 2× 512-bit execution pipes.
+    const GROUPS: usize = 1;
     /// Nonce lanes per scan iteration.
     const LANES: usize = 16 * GROUPS;
 
@@ -924,43 +927,41 @@ mod blake3_pow_avx512 {
         }
     }
 
+    #[inline(always)]
+    fn g_scalar(v: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(mx);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(12);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(my);
+        v[d] = (v[d] ^ v[a]).rotate_right(8);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(7);
+    }
+
     /// Round-0 constant prefix (column step + the three nonce-free
-    /// diagonals), computed once per scan.
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn round0_prefix(dig: &[V; 8], zero: V) -> [V; 16] {
-        let mut v: [V; 16] = [
-            _mm512_set1_epi32(IV[0] as i32),
-            _mm512_set1_epi32(IV[1] as i32),
-            _mm512_set1_epi32(IV[2] as i32),
-            _mm512_set1_epi32(IV[3] as i32),
-            _mm512_set1_epi32(IV[4] as i32),
-            _mm512_set1_epi32(IV[5] as i32),
-            _mm512_set1_epi32(IV[6] as i32),
-            _mm512_set1_epi32(IV[7] as i32),
-            _mm512_set1_epi32(IV[0] as i32),
-            _mm512_set1_epi32(IV[1] as i32),
-            _mm512_set1_epi32(IV[2] as i32),
-            _mm512_set1_epi32(IV[3] as i32),
-            zero,
-            zero,
-            _mm512_set1_epi32(64),
-            _mm512_set1_epi32(FLAGS as i32),
+    /// diagonals), computed once per scan in scalar u32s.
+    fn round0_prefix_scalar(dig: &[u32; 8]) -> [u32; 16] {
+        let mut v: [u32; 16] = [
+            IV[0], IV[1], IV[2], IV[3], IV[4], IV[5], IV[6], IV[7], IV[0], IV[1], IV[2], IV[3], 0,
+            0, 64, FLAGS,
         ];
-        g(&mut v, 0, 4, 8, 12, dig[0], dig[1]);
-        g(&mut v, 1, 5, 9, 13, dig[2], dig[3]);
-        g(&mut v, 2, 6, 10, 14, dig[4], dig[5]);
-        g(&mut v, 3, 7, 11, 15, dig[6], dig[7]);
-        g(&mut v, 1, 6, 11, 12, zero, zero);
-        g(&mut v, 2, 7, 8, 13, zero, zero);
-        g(&mut v, 3, 4, 9, 14, zero, zero);
+        g_scalar(&mut v, 0, 4, 8, 12, dig[0], dig[1]);
+        g_scalar(&mut v, 1, 5, 9, 13, dig[2], dig[3]);
+        g_scalar(&mut v, 2, 6, 10, 14, dig[4], dig[5]);
+        g_scalar(&mut v, 3, 7, 11, 15, dig[6], dig[7]);
+        g_scalar(&mut v, 1, 6, 11, 12, 0, 0);
+        g_scalar(&mut v, 2, 7, 8, 13, 0, 0);
+        g_scalar(&mut v, 3, 4, 9, 14, 0, 0);
         v
     }
 
     /// Compress all groups from the round-0 prefix; digest word 0 per lane.
     #[inline(always)]
     #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn compress_word0(prefix: &[V; 16], ms: &[Msg; GROUPS]) -> [V; GROUPS] {
-        let mut vs = [*prefix; GROUPS];
+    unsafe fn compress_word0(prefix: &[u32; 16], ms: &[Msg; GROUPS]) -> [V; GROUPS] {
+        let p: [V; 16] = std::array::from_fn(|i| _mm512_set1_epi32(prefix[i] as i32));
+        let mut vs = [p; GROUPS];
         for k in 0..GROUPS {
             g(&mut vs[k], 0, 5, 10, 15, ms[k].n_lo, ms[k].n_hi);
         }
@@ -973,71 +974,45 @@ mod blake3_pow_avx512 {
         std::array::from_fn(|k| xor(vs[k][0], vs[k][8]))
     }
 
-    /// Per-grind precomputation for [`scan_prepared`]: the round-0 prefix
-    /// plus the nonce-independent pieces of round 0's nonce G and of round
-    /// 1's column step, folded into constants.
-    ///
-    /// After the round-0 prefix only `v0, v5, v10, v15` (the nonce G's
-    /// outputs) vary per lane. Round 1's column step (schedule row 1: G0 =
-    /// m2,m6 · G1 = m3,m10 · G2 = m7,m0 · G3 = m4,m13) therefore has
-    /// constant sub-terms: G0's `v4 + m2`, G1's `v1 + m3`, G2's whole first
-    /// `a` update and first `d` update (`v2 + v6 + m7`, `ror16(v14 ^ a)`),
-    /// G3's first `a` update (`v3 + v7 + m4`). Round 0's nonce G starts from
-    /// `v0 + v5` (constant). Together 9 of the ~616 vector ops per 16 lanes.
+    /// Compact per-grind precomputation (124 B = 2 cache lines) for
+    /// [`scan_prepared`]: scalar constants broadcast via `{1to16}` on load.
     #[derive(Clone, Copy)]
     pub(super) struct Prep {
-        dig: [V; 8],
-        p: [V; 16],
-        k05: V,
-        k1: V,
-        k2: V,
-        k3: V,
-        k4: V,
-        k5: V,
-        thresh: V,
-        bits: u32,
+        dig: [u32; 8],
+        p: [u32; 16],
+        k05: u32,
+        k1: u32,
+        k2: u32,
+        k3: u32,
+        k4: u32,
+        k5: u32,
+        le_mask: u32,
     }
-    // SAFETY: plain SIMD values, no interior pointers.
-    unsafe impl Send for Prep {}
-    unsafe impl Sync for Prep {}
 
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn prep_impl(state_digest: &[u8; 32], bits: u32) -> Prep {
-        let zero = _mm512_setzero_si512();
-        let mut dig = [zero; 8];
-        for (i, d) in dig.iter_mut().enumerate() {
-            *d = _mm512_set1_epi32(u32::from_le_bytes(
-                state_digest[4 * i..4 * i + 4].try_into().unwrap(),
-            ) as i32);
-        }
-        let thresh = _mm512_set1_epi32(
-            (if bits == 32 {
-                1u32
-            } else {
-                1u32 << (32 - bits)
-            }) as i32,
-        );
-        let p = round0_prefix(&dig, zero);
-        let k3 = add(add(p[2], p[6]), dig[7]);
+    fn prep_impl(state_digest: &[u8; 32], bits: u32) -> Prep {
+        let dig: [u32; 8] = std::array::from_fn(|i| {
+            u32::from_le_bytes(state_digest[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        let le_mask = (u32::MAX << (32 - bits)).swap_bytes();
+        let p = round0_prefix_scalar(&dig);
+        let k3 = p[2].wrapping_add(p[6]).wrapping_add(dig[7]);
         Prep {
             dig,
             p,
-            k05: add(p[0], p[5]),
-            k1: add(p[4], dig[2]),
-            k2: add(p[1], dig[3]),
+            k05: p[0].wrapping_add(p[5]),
+            k1: p[4].wrapping_add(dig[2]),
+            k2: p[1].wrapping_add(dig[3]),
             k3,
-            k4: ror::<16>(xor(p[14], k3)),
-            k5: add(add(p[3], p[7]), dig[4]),
-            thresh,
-            bits,
+            k4: (p[14] ^ k3).rotate_right(16),
+            k5: p[3].wrapping_add(p[7]).wrapping_add(dig[4]),
+            le_mask,
         }
     }
 
     /// Build the per-grind [`Prep`]. Requires `1 ≤ bits ≤ 32`.
     pub(super) fn prepare(state_digest: &[u8; 32], bits: u32) -> Prep {
         debug_assert!((1..=32).contains(&bits));
-        // SAFETY: module is cfg-gated on compile-time AVX-512F + BW.
-        unsafe { prep_impl(state_digest, bits) }
+        prep_impl(state_digest, bits)
     }
 
     /// `g` entered after its first `a` update (already stored in `v[a]`).
@@ -1065,29 +1040,36 @@ mod blake3_pow_avx512 {
     #[inline(always)]
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn compress_word0_folded(pre: &Prep, ms: &[Msg; GROUPS]) -> [V; GROUPS] {
-        let mut vs = [pre.p; GROUPS];
+        let p: [V; 16] = std::array::from_fn(|i| _mm512_set1_epi32(pre.p[i] as i32));
+        let mut vs = [p; GROUPS];
         // Round 0, nonce G (0,5,10,15; m8 = n_lo, m9 = n_hi).
+        let k05 = _mm512_set1_epi32(pre.k05 as i32);
+        let k1 = _mm512_set1_epi32(pre.k1 as i32);
+        let k2 = _mm512_set1_epi32(pre.k2 as i32);
+        let k3 = _mm512_set1_epi32(pre.k3 as i32);
+        let k4 = _mm512_set1_epi32(pre.k4 as i32);
+        let k5 = _mm512_set1_epi32(pre.k5 as i32);
         for k in 0..GROUPS {
-            vs[k][0] = add(pre.k05, ms[k].n_lo);
+            vs[k][0] = add(k05, ms[k].n_lo);
             g_from_a(&mut vs[k], 0, 5, 10, 15, ms[k].n_hi);
         }
         // Round 1 column step from the folded constants.
         let s = &MSG_SCHEDULE[1];
         for k in 0..GROUPS {
-            vs[k][0] = add(vs[k][0], pre.k1);
+            vs[k][0] = add(vs[k][0], k1);
             g_from_a(&mut vs[k], 0, 4, 8, 12, ms[k].w(s[1]));
         }
         for k in 0..GROUPS {
-            vs[k][1] = add(vs[k][5], pre.k2);
+            vs[k][1] = add(vs[k][5], k2);
             g_from_a(&mut vs[k], 1, 5, 9, 13, ms[k].w(s[3]));
         }
         for k in 0..GROUPS {
-            vs[k][2] = pre.k3;
-            vs[k][14] = pre.k4;
+            vs[k][2] = k3;
+            vs[k][14] = k4;
             g_from_d(&mut vs[k], 2, 6, 10, 14, ms[k].w(s[5]));
         }
         for k in 0..GROUPS {
-            vs[k][3] = pre.k5;
+            vs[k][3] = k5;
             g_from_a(&mut vs[k], 3, 7, 11, 15, ms[k].w(s[7]));
         }
         // Round 1 diagonal step.
@@ -1144,59 +1126,57 @@ mod blake3_pow_avx512 {
         end: u64,
         stop: F,
     ) -> Option<u64> {
-    crate::realign_frame64!();
+        crate::realign_frame64!();
         let zero = _mm512_setzero_si512();
-        let bswap = _mm512_set4_epi32(0x0C0D_0E0F, 0x0809_0A0B, 0x0405_0607, 0x0001_0203);
+        let dig: [V; 8] = std::array::from_fn(|i| _mm512_set1_epi32(pre.dig[i] as i32));
+        let le_mask_v = _mm512_set1_epi32(pre.le_mask as i32);
         let lane_idx: [u32; 16] = std::array::from_fn(|i| i as u32);
         let lane_idx_v = _mm512_loadu_si512(lane_idx.as_ptr().cast());
+        let inc16 = _mm512_set1_epi32(16);
+        let mut lo_cur = _mm512_add_epi32(_mm512_set1_epi32(start as u32 as i32), lane_idx_v);
         let mut base = start;
+        let mut step: usize = 0;
         while base < end {
-            if stop() {
+            if (step & 1) == 0 && stop() {
                 return None;
             }
+            step = step.wrapping_add(1);
             let n = (end - base).min(LANES as u64) as u32;
-            let ms: [Msg; GROUPS] = std::array::from_fn(|k| {
-                let gb = base.wrapping_add((16 * k) as u64);
-                let lo_base = _mm512_set1_epi32(gb as u32 as i32);
+            let (lo, hi) = if HI0 {
+                (lo_cur, zero)
+            } else {
+                let lo_base = _mm512_set1_epi32(base as u32 as i32);
                 let lo = _mm512_add_epi32(lo_base, lane_idx_v);
-                let hi = if HI0 {
-                    // Whole range < 2^32: every lane's high word is 0 (a
-                    // compile-time zero, so its message adds fold away).
-                    zero
-                } else {
-                    let carry: __mmask16 = _mm512_cmplt_epu32_mask(lo, lo_base);
-                    let hi_base = _mm512_set1_epi32((gb >> 32) as u32 as i32);
-                    _mm512_mask_add_epi32(hi_base, carry, hi_base, _mm512_set1_epi32(1))
-                };
-                Msg {
-                    dig: pre.dig,
-                    n_lo: lo,
-                    n_hi: hi,
-                    zero,
-                }
-            });
+                let carry: __mmask16 = _mm512_cmplt_epu32_mask(lo, lo_base);
+                let hi_base = _mm512_set1_epi32((base >> 32) as u32 as i32);
+                let hi = _mm512_mask_add_epi32(hi_base, carry, hi_base, _mm512_set1_epi32(1));
+                (lo, hi)
+            };
+            let ms = [Msg {
+                dig,
+                n_lo: lo,
+                n_hi: hi,
+                zero,
+            }];
             #[cfg(feature = "hash-count")]
             super::fs_count::POW_SHA256.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             let h0 = if FOLD {
-                compress_word0_folded(pre, &ms)
+                compress_word0_folded(pre, &ms)[0]
             } else {
-                compress_word0(&pre.p, &ms)
+                compress_word0(&pre.p, &ms)[0]
             };
-            let mut mask: u32 = 0;
-            for (k, &h) in h0.iter().enumerate() {
-                let rev = _mm512_shuffle_epi8(h, bswap);
-                let m: __mmask16 = _mm512_cmplt_epu32_mask(rev, pre.thresh);
-                mask |= (m as u32) << (16 * k);
-            }
-            if n < 32 {
-                mask &= (1u32 << n) - 1;
+            let mut mask: u16 = _mm512_testn_epi32_mask(h0, le_mask_v);
+            if n < 16 {
+                mask &= (1u16 << n) - 1;
             }
             if mask != 0 {
                 return Some(base + u64::from(mask.trailing_zeros()));
             }
+            if HI0 {
+                lo_cur = _mm512_add_epi32(lo_cur, inc16);
+            }
             base += u64::from(n);
         }
-        let _ = pre.bits;
         None
     }
 
@@ -1205,76 +1185,8 @@ mod blake3_pow_avx512 {
     /// `1 ≤ bits ≤ 32`.
     pub(super) fn scan(state_digest: &[u8; 32], start: u64, len: u64, bits: u32) -> Option<u64> {
         debug_assert!((1..=32).contains(&bits));
-        // SAFETY: the enclosing cfg gates this module on compile-time
-        // AVX-512F + BW, so every intrinsic below is available.
-        unsafe { scan_impl(state_digest, start, len, bits) }
-    }
-
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn scan_impl(state_digest: &[u8; 32], start: u64, len: u64, bits: u32) -> Option<u64> {
-        let zero = _mm512_setzero_si512();
-        let mut dig = [zero; 8];
-        for (i, d) in dig.iter_mut().enumerate() {
-            *d = _mm512_set1_epi32(u32::from_le_bytes(
-                state_digest[4 * i..4 * i + 4].try_into().unwrap(),
-            ) as i32);
-        }
-        // Leading zero bits of the digest byte stream = integer leading
-        // zeros of the byte-reversed word 0: pass iff `bswap32(w0) < 2^(32-bits)`.
-        let thresh = _mm512_set1_epi32(
-            (if bits == 32 {
-                1u32
-            } else {
-                1u32 << (32 - bits)
-            }) as i32,
-        );
-        // Per-dword byte reverse for `vpshufb` (same pattern in every 128-bit lane).
-        let bswap = _mm512_set4_epi32(0x0C0D_0E0F, 0x0809_0A0B, 0x0405_0607, 0x0001_0203);
-        let prefix = round0_prefix(&dig, zero);
-        // Lane offsets 0..16 for the nonce-low word; the high word carries.
-        let lane_idx: [u32; 16] = std::array::from_fn(|i| i as u32);
-        let lane_idx_v = _mm512_loadu_si512(lane_idx.as_ptr().cast());
-
-        let end = start.saturating_add(len);
-        let mut base = start;
-        while base < end {
-            let n = (end - base).min(LANES as u64) as u32;
-            // Lane nonces `base + 16k + i`: low word = (base_lo + 16k) + i
-            // with the carry folded into the high word per lane (a ragged
-            // tail hashes all lanes and masks the extras off).
-            let ms: [Msg; GROUPS] = std::array::from_fn(|k| {
-                let gb = base.wrapping_add((16 * k) as u64);
-                let lo_base = _mm512_set1_epi32(gb as u32 as i32);
-                let lo = _mm512_add_epi32(lo_base, lane_idx_v);
-                // carry iff the 32-bit add wrapped: lo < lo_base (unsigned)
-                let carry: __mmask16 = _mm512_cmplt_epu32_mask(lo, lo_base);
-                let hi_base = _mm512_set1_epi32((gb >> 32) as u32 as i32);
-                let hi = _mm512_mask_add_epi32(hi_base, carry, hi_base, _mm512_set1_epi32(1));
-                Msg {
-                    dig,
-                    n_lo: lo,
-                    n_hi: hi,
-                    zero,
-                }
-            });
-            #[cfg(feature = "hash-count")]
-            super::fs_count::POW_SHA256.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-            let h0 = compress_word0(&prefix, &ms);
-            let mut mask: u32 = 0;
-            for (k, &h) in h0.iter().enumerate() {
-                let rev = _mm512_shuffle_epi8(h, bswap);
-                let m: __mmask16 = _mm512_cmplt_epu32_mask(rev, thresh);
-                mask |= (m as u32) << (16 * k);
-            }
-            if n < 32 {
-                mask &= (1u32 << n) - 1;
-            }
-            if mask != 0 {
-                return Some(base + u64::from(mask.trailing_zeros()));
-            }
-            base += u64::from(n);
-        }
-        None
+        let pre = prepare(state_digest, bits);
+        scan_prepared(&pre, start, len, true, || false)
     }
 }
 
@@ -1872,22 +1784,30 @@ struct TeamPad(std::sync::atomic::AtomicU64);
 impl TeamShared {
     /// One team member: claim ascending chunks until past the best match.
     fn work(&self) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, SeqCst};
         if let Some(t) = &self.trace {
             let i = t.n.fetch_add(1, Relaxed);
             if i < TEAM_SLOTS {
                 t.starts[i].store(t.t0.elapsed().as_nanos() as u32, Relaxed);
             }
         }
-        let slot = rayon::current_thread_index().map(|i| &self.slots[i % TEAM_SLOTS].0);
+        let slot = if self.any_valid {
+            None
+        } else {
+            rayon::current_thread_index().map(|i| &self.slots[i % TEAM_SLOTS].0)
+        };
         loop {
-            if self.any_valid && self.best_c.0.load(Acquire) != u64::MAX { break; }
+            if self.any_valid && self.best_n.0.load(Acquire) != u64::MAX { break; }
             if let Some(sl) = slot {
                 sl.store(0, SeqCst);
             }
-            let c = self.next.0.fetch_add(1, SeqCst);
+            let c = if self.any_valid {
+                self.next.0.fetch_add(1, Relaxed)
+            } else {
+                self.next.0.fetch_add(1, SeqCst)
+            };
             if self.any_valid {
-                if self.best_c.0.load(Acquire) != u64::MAX { break; }
+                if self.best_n.0.load(Acquire) != u64::MAX { break; }
             } else if c > self.best_c.0.load(Acquire) {
                 break;
             }
@@ -1897,7 +1817,7 @@ impl TeamShared {
             let start = c << self.clog;
             let hit = if self.any_valid {
                 blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
-                    self.best_c.0.load(Relaxed) != u64::MAX
+                    self.best_n.0.load(Relaxed) != u64::MAX
                 })
             } else {
                 blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
@@ -1906,8 +1826,7 @@ impl TeamShared {
             };
             if let Some(n) = hit {
                 if self.any_valid {
-                    self.best_n.0.store(n, Relaxed);
-                    self.best_c.0.store(c, SeqCst);
+                    let _ = self.best_n.0.compare_exchange(u64::MAX, n, AcqRel, Acquire);
                 } else {
                     self.best_n.0.fetch_min(n, AcqRel);
                     self.best_c.0.fetch_min(c, SeqCst);
@@ -2969,12 +2888,9 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             rayon::spawn(move || team_helper(h, hold_us));
         }
         sh.work();
-        // The answer is final once no chunk below the best is in flight.
-        for sl in &sh.slots {
-            while sl.0.load(Ordering::SeqCst) != u64::MAX {
-                std::hint::spin_loop();
-            }
-        }
+        // `any_valid = true`: any valid nonce is final as soon as `best_n` is
+        // published; `Arc<TeamShared>` keeps `sh` alive for trailing helpers,
+        // which abort at their next check without blocking the owner.
     } else {
         let shr = &*sh;
         rayon::in_place_scope(|s| {
@@ -2996,8 +2912,9 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             st.len(), q(0), q(8), q(16), fa as f64 / 1e3, GRIND_WARM.load(Ordering::Relaxed)
         );
     }
-    assert_ne!(sh.best_c.0.load(Ordering::Acquire),u64::MAX,"any-valid team exited without a match");
-    sh.best_n.0.load(Ordering::Relaxed)
+    let n = sh.best_n.0.load(Ordering::Acquire);
+    assert_ne!(n, u64::MAX, "any-valid team exited without a match");
+    n
 }
 
 #[cfg(test)]

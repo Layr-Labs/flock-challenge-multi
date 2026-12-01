@@ -817,62 +817,78 @@ unsafe fn pretranspose_ring_into<const BLK: usize, const PREPARE_A: bool, const 
             57, 61, 34, 38, 42, 46, 50, 54, 58, 62, 35, 39, 43, 47, 51, 55, 59, 63,
         ];
         let ix = _mm512_loadu_si512(if TC { TC_INDEX.as_ptr() } else { INDEX.as_ptr() }.cast());
-        let v = _mm512_loadu_si512(ring.add(rw + 0).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 0)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(0).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 2).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 1)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(8).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 4).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 2)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(16).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 6).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 3)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(24).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 8).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 4)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(32).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 10).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 5)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(40).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 12).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 6)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(48).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 14).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 7)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(56).cast(), v);
+        if residual_row_live(BLK, 0) {
+            let v = _mm512_loadu_si512(ring.add(rw + 0).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 0)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(0).cast(), v);
+        }
+        if residual_row_live(BLK, 1) {
+            let v = _mm512_loadu_si512(ring.add(rw + 2).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 1)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(8).cast(), v);
+        }
+        if residual_row_live(BLK, 2) {
+            let v = _mm512_loadu_si512(ring.add(rw + 4).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 2)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(16).cast(), v);
+        }
+        if residual_row_live(BLK, 3) {
+            let v = _mm512_loadu_si512(ring.add(rw + 6).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 3)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(24).cast(), v);
+        }
+        if residual_row_live(BLK, 4) {
+            let v = _mm512_loadu_si512(ring.add(rw + 8).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 4)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(32).cast(), v);
+        }
+        if residual_row_live(BLK, 5) {
+            let v = _mm512_loadu_si512(ring.add(rw + 10).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 5)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(40).cast(), v);
+        }
+        if residual_row_live(BLK, 6) {
+            let v = _mm512_loadu_si512(ring.add(rw + 12).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 6)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(48).cast(), v);
+        }
+        if residual_row_live(BLK, 7) {
+            let v = _mm512_loadu_si512(ring.add(rw + 14).cast());
+            let v = if PREPARE_A || dense_b_mode(mode(BLK, 7)) {
+                ring_prepared_pack::<true, TC>(v)
+            } else {
+                _mm512_permutexvar_epi8(ix, v)
+            };
+            _mm512_storeu_si512(p.add(56).cast(), v);
+        }
     }
 }
 
@@ -1012,10 +1028,11 @@ unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPAC
             bp_plain = pretranspose_ring::<BLK, false, TC>(br, rw);
             &bp_plain
         };
-        // a4aa6fa2: start uninitialised unless FLOCK_NO_WITGEN_UNINIT=1 asks for
-        // the zero fill; the first live row is a FIRST product either way.
+        // Start uninitialised on the production fast path (first live row is
+        // always a FIRST product); avoids 28 monomorphized atomic checks + cold
+        // 8-ZMM zero-fill blocks inside project_policy (~1.5 KB L1I).
         let mut acc_slot = core::mem::MaybeUninit::<[__m512i; 8]>::uninit();
-        if !*WITGEN_UNINIT {
+        if !TC2 && !*WITGEN_UNINIT {
             acc_slot.write([_mm512_setzero_si512(); 8]);
         }
         let acc = &mut *acc_slot.as_mut_ptr();
@@ -1390,6 +1407,24 @@ pub(super) unsafe fn project<const COMPACT_COLS:usize>(
         // sb1: the deferred ab_inner publication has its own instantiation so the
         // FLOCK_NO_SB1_DEFER path compiles to the unchanged code. A non-null buffer on another
         // policy only delays the previous window's lines to the octa-end flush.
+        static PROD_TC2_FAST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            *RPPRUNE_ON && *PROJ_PIPE_ON && *TC_ON && *TC2_ON
+        });
+        if *PROD_TC2_FAST
+            && !proj.ab_pend.is_null()
+            && rows.cross_quarter
+            && !(*proj.ab_pend).tc2_base.is_null()
+            && !rows.cached_z
+        {
+            if rows.octa {
+                return project_policy::<false, true, COMPACT_COLS, true, true, true, true, true, true>(
+                    proj, blk, rows, ar, br, rw, t,
+                );
+            }
+            return project_policy::<false, true, COMPACT_COLS, true, true, true, true, true, false>(
+                proj, blk, rows, ar, br, rw, t,
+            );
+        }
         if !proj.ab_pend.is_null() && rows.cross_quarter && *RPPRUNE_ON {
             // Aligned pretranspose slots: production deferred policies only,
             // so every other policy keeps its single unchanged instantiation.

@@ -4468,7 +4468,6 @@ vmovdqu64 ZMMWORD PTR [rdx + 768],zmm12
 vmovdqu64 ZMMWORD PTR [rdx + 832],zmm13
 vmovdqu64 ZMMWORD PTR [rdx + 896],zmm14
 vmovdqu64 ZMMWORD PTR [rdx + 960],zmm15
-vzeroupper
 ret
 .size flock_ab_poly_finalize, .-flock_ab_poly_finalize
 

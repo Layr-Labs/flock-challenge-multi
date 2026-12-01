@@ -5085,16 +5085,33 @@ unsafe fn factorized_eq_round0_avx512(f: &[F128], weights: &[F128]) -> (F128, F1
         debug_assert_eq!(f.len(), 2 * weights.len());
         let mut a_acc = WideGhashX4::zero();
         let mut s_acc = WideGhashX4::zero();
+        let lanes8 = weights.len() & !7;
         let lanes = weights.len() & !3;
         let mut j = 0usize;
+        while j < lanes8 {
+            let f0 = _mm512_loadu_si512(f.as_ptr().add(2 * j) as *const __m512i);
+            let f1 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 12) as *const __m512i);
+            let w0 = _mm512_loadu_si512(weights.as_ptr().add(j) as *const __m512i);
+            let w1 = _mm512_loadu_si512(weights.as_ptr().add(j + 4) as *const __m512i);
+            let even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let odd0 = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
+            let sum0 = _mm512_xor_si512(even0, odd0);
+            let even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let odd1 = _mm512_shuffle_i32x4::<0xDD>(f2, f3);
+            let sum1 = _mm512_xor_si512(even1, odd1);
+            a_acc.mul_acc2(even0, w0, even1, w1);
+            s_acc.mul_acc2(sum0, w0, sum1, w1);
+            j += 8;
+        }
         while j < lanes {
             let f0 = _mm512_loadu_si512(f.as_ptr().add(2 * j) as *const __m512i);
             let f1 = _mm512_loadu_si512(f.as_ptr().add(2 * j + 4) as *const __m512i);
             let w = _mm512_loadu_si512(weights.as_ptr().add(j) as *const __m512i);
             let even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
-            let f0_sum = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1_sum = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let sum = _mm512_shuffle_i32x4::<0x88>(f0_sum, f1_sum);
+            let odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
+            let sum = _mm512_xor_si512(even, odd);
             a_acc.mul_acc(even, w);
             s_acc.mul_acc(sum, w);
             j += 4;
@@ -5221,7 +5238,32 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
         let mut u0_acc = WideGhashX4::zero();
         let mut u2_acc = WideGhashX4::zero();
 
+        let lanes16 = len & !15;
         let mut k = 0;
+        while k < lanes16 {
+            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
+            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(fc.as_ptr().add(k + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(fc.as_ptr().add(k + 12) as *const __m512i);
+            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
+            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
+            let b2 = _mm512_loadu_si512(bc.as_ptr().add(k + 8) as *const __m512i);
+            let b3 = _mm512_loadu_si512(bc.as_ptr().add(k + 12) as *const __m512i);
+
+            let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
+            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+
+            let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
+            let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
+            let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
+            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+
+            k += 16;
+        }
         while k < lanes {
             let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
             let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
@@ -5232,12 +5274,8 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
             k += 8;
@@ -5280,7 +5318,32 @@ unsafe fn msg_accumulate_avx512(
     debug_assert_eq!(bc.len(), len);
     debug_assert!(len.is_multiple_of(8));
     unsafe {
+        let lanes16 = len & !15;
         let mut k = 0;
+        while k < lanes16 {
+            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
+            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
+            let f2 = _mm512_loadu_si512(fc.as_ptr().add(k + 8) as *const __m512i);
+            let f3 = _mm512_loadu_si512(fc.as_ptr().add(k + 12) as *const __m512i);
+            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
+            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
+            let b2 = _mm512_loadu_si512(bc.as_ptr().add(k + 8) as *const __m512i);
+            let b3 = _mm512_loadu_si512(bc.as_ptr().add(k + 12) as *const __m512i);
+
+            let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+            let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
+            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+
+            let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
+            let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
+            let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
+            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+
+            k += 16;
+        }
         while k < len {
             let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
             let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
@@ -5291,12 +5354,8 @@ unsafe fn msg_accumulate_avx512(
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
             k += 8;
@@ -5329,16 +5388,11 @@ unsafe fn msg_reduce_eval_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128, F128)
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
 
-            let f0s = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1s = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0s, f1s);
-            let b0s = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1s = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0s, b1s);
+            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             u2_acc.mul_acc(f_sum, b_sum);
 
-            y_acc.mul_acc(f0, b0);
-            y_acc.mul_acc(f1, b1);
+            y_acc.mul_acc2(f0, b0, f1, b1);
 
             k += 8;
         }
@@ -5552,16 +5606,14 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
             }
 
             let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+            let f_odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+            let b_odd = _mm512_shuffle_i32x4::<0xDD>(b0, b1);
             u0_acc.mul_acc(f_even, b_even);
-
-            let f0_sum = _mm512_xor_si512(f0, _mm512_shuffle_i32x4::<0xB1>(f0, f0));
-            let f1_sum = _mm512_xor_si512(f1, _mm512_shuffle_i32x4::<0xB1>(f1, f1));
-            let f_sum = _mm512_shuffle_i32x4::<0x88>(f0_sum, f1_sum);
-            let b0_sum = _mm512_xor_si512(b0, _mm512_shuffle_i32x4::<0xB1>(b0, b0));
-            let b1_sum = _mm512_xor_si512(b1, _mm512_shuffle_i32x4::<0xB1>(b1, b1));
-            let b_sum = _mm512_shuffle_i32x4::<0x88>(b0_sum, b1_sum);
-            u2_acc.mul_acc(f_sum, b_sum);
+            u2_acc.mul_acc(
+                _mm512_xor_si512(f_even, f_odd),
+                _mm512_xor_si512(b_even, b_odd),
+            );
 
             store4(f0, fc_ptr.add(t));
             store4(f1, fc_ptr.add(t + 4));
@@ -5651,7 +5703,7 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
 
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(128)
     });
     *MAX
 }
@@ -9305,7 +9357,7 @@ fn od_deep_bg_enabled() -> bool {
 fn op_ood_team(chunks: usize) -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OP_OODTEAM").is_none());
-    *ON && (2..=64).contains(&chunks)
+    *ON && (2..=128).contains(&chunks)
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
 }
