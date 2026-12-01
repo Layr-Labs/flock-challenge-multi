@@ -432,8 +432,85 @@ impl RootTileCache {
         }
     }
 
+    pub(super) fn can_fold_cross_quarter_x18(&self) -> bool {
+        Self::batch_mode()
+            && self.cross_quarter
+            && self.word_major
+            && self.fixed_roots
+            && self.tiles <= 4096
+    }
+
+    pub(super) fn fold_cross_quarter_x18(&self, x_outer: &[F128]) -> Vec<F128> {
+        debug_assert_eq!(x_outer.len(), 18);
+        debug_assert!(self.can_fold_cross_quarter_x18());
+        let (g_vars, kl_vars) = x_outer.split_at(10);
+        let eq_group = build_eq_table(g_vars);
+        let eq_kl_raw = build_eq_table(kl_vars);
+        #[repr(C, align(64))]
+        struct EqKl([[F128; 8]; 32]);
+        let mut eq_kl = EqKl([[F128::ZERO; 8]; 32]);
+        for kpair in 0..32 {
+            for lane in 0..8 {
+                eq_kl.0[kpair][lane] = eq_kl_raw[(lane / 2) * 64 + 2 * kpair + (lane & 1)];
+            }
+        }
+        let dummy_eq8 = |_: usize| [F128::ZERO; 8];
+        self.fold_impl_inner::<true>(
+            &dummy_eq8,
+            Some(&|tile, count, matrices: &mut [[u64; 128]]| {
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "avx512vbmi",
+                    target_feature = "gfni",
+                    target_feature = "vpclmulqdq"
+                ))]
+                unsafe {
+                    use crate::field::gf2_128::x86_64::ghash_mul_x4;
+                    let mut cur_group = usize::MAX;
+                    let mut g_v = _mm512_setzero_si512();
+                    for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
+                        let t_idx = tile + slot;
+                        let group = t_idx >> 2;
+                        if group != cur_group {
+                            cur_group = group;
+                            let gv = *eq_group.get_unchecked(group);
+                            g_v = _mm512_broadcast_i32x4(_mm_set_epi64x(
+                                gv.hi as i64,
+                                gv.lo as i64,
+                            ));
+                        }
+                        let kpair_base = (t_idx & 3) << 3;
+                        for t in 0..DIRECT_FOLD_TILE_STRIPES {
+                            let p = eq_kl.0.as_ptr().add(kpair_base + t).cast::<__m512i>();
+                            let kl0 = _mm512_load_si512(p);
+                            let kl1 = _mm512_load_si512(p.add(1));
+                            let p0 = ghash_mul_x4(g_v, kl0);
+                            let p1 = ghash_mul_x4(g_v, kl1);
+                            crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
+                                p0,
+                                p1,
+                                matrix.as_mut_ptr().add(t * 16),
+                            );
+                        }
+                    }
+                }
+            }),
+        )
+    }
+
     fn fold_impl<const BATCH_WORD_TILES: bool>(
         &self, logical_eq8: &(impl Fn(usize) -> [F128; 8] + Sync),
+    ) -> Vec<F128> {
+        let none: Option<&fn(usize, usize, &mut [[u64; 128]])> = None;
+        self.fold_impl_inner::<BATCH_WORD_TILES>(logical_eq8, none)
+    }
+
+    fn fold_impl_inner<const BATCH_WORD_TILES: bool>(
+        &self,
+        logical_eq8: &(impl Fn(usize) -> [F128; 8] + Sync),
+        batch_filler: Option<&(impl Fn(usize, usize, &mut [[u64; 128]]) + Sync)>,
     ) -> Vec<F128> {
         static PREFETCH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("FLOCK_NO_ROOT_CACHE_PREFETCH").is_none()
@@ -457,8 +534,10 @@ impl RootTileCache {
             }
             Some(std::env::var("FLOCK_SL1_TAIL1_MULT").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
         });
-        let tail1 = TAIL1.map_or(0, |m| m * word_batch * rayon::current_num_threads().max(1));
-        let tiles_per_worker = self.tiles.div_ceil(rayon::current_num_threads().max(1));
+        let threads = rayon::current_num_threads().max(1);
+        let tail2 = TAIL1.map_or(0, |m| (m * 2 * threads).min(self.tiles));
+        let tail1 = TAIL1.map_or(0, |m| (m * threads).min(self.tiles));
+        let tiles_per_worker = self.tiles.div_ceil(threads);
         let workers = self.tiles.div_ceil(tiles_per_worker);
         let shift_free = self.fold_generator.is_some();
         let (fold_blocks, fold_gen) = match (self.fold_generator, self.generator) {
@@ -480,7 +559,14 @@ impl RootTileCache {
         let plane_offset = plane_storage.as_ptr().align_offset(64);
         #[cfg(test)]
         let mut planes = &mut plane_storage[plane_offset..plane_offset + workers * stride];
-        let mut active = vec![0u8; workers];
+        let mut active_arr = [0u8; 64];
+        let mut active_vec = Vec::new();
+        let active: &mut [u8] = if workers <= 64 {
+            &mut active_arr[..workers]
+        } else {
+            active_vec.resize(workers, 0);
+            &mut active_vec
+        };
         let next = std::sync::atomic::AtomicUsize::new(0);
         let dynamic = dynamic_tiles_enabled();
         crate::rstrace::ev("rf:par0", workers as u32);
@@ -511,10 +597,13 @@ impl RootTileCache {
                         if !dynamic {
                             break;
                         }
-                        let take = if tail1 != 0
-                            && self.tiles.saturating_sub(next.load(std::sync::atomic::Ordering::Relaxed)) <= tail1
-                        {
+                        let rem = self
+                            .tiles
+                            .saturating_sub(next.load(std::sync::atomic::Ordering::Relaxed));
+                        let take = if tail1 != 0 && rem <= tail1 {
                             1
+                        } else if tail2 != 0 && rem <= tail2 {
+                            2.min(word_batch)
                         } else {
                             word_batch
                         };
@@ -540,11 +629,15 @@ impl RootTileCache {
                                 .add(tile * self.blocks * 512) }
                         };
                         let matrices = batch_mats.as_mut().expect("selected-word batch matrices");
-                        for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
-                            for t in 0..DIRECT_FOLD_TILE_STRIPES {
-                                let eq8 = logical_eq8(8 * ((tile + slot) * DIRECT_FOLD_TILE_STRIPES + t));
-                                kernels::fold_mats_from_basis(&eq8,
-                                    &mut matrix[t * 16..(t + 1) * 16]);
+                        if let Some(fill) = batch_filler {
+                            fill(tile, count, matrices);
+                        } else {
+                            for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
+                                for t in 0..DIRECT_FOLD_TILE_STRIPES {
+                                    let eq8 = logical_eq8(8 * ((tile + slot) * DIRECT_FOLD_TILE_STRIPES + t));
+                                    kernels::fold_mats_from_basis(&eq8,
+                                        &mut matrix[t * 16..(t + 1) * 16]);
+                                }
                             }
                         }
                         #[cfg(all(
@@ -658,14 +751,35 @@ impl RootTileCache {
                 *active = u8::from(!first);
                 crate::rstrace::evd("rf:w1", worker as u32);
         };
-        planes
-            .par_chunks_mut(stride)
-            .zip(active.par_iter_mut())
-            .enumerate()
-            .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+        static C4_FOLD_TEAM: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
+        if *C4_FOLD_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            let planes_addr = planes.as_mut_ptr() as usize;
+            let active_addr = active.as_mut_ptr() as usize;
+            crate::flat_par::team_map_reduce(
+                workers,
+                |worker| unsafe {
+                    let dst = core::slice::from_raw_parts_mut(
+                        (planes_addr as *mut core::mem::MaybeUninit<u8>).add(worker * stride),
+                        stride,
+                    );
+                    let act = &mut *(active_addr as *mut u8).add(worker);
+                    run_worker(worker, dst, act);
+                },
+                || (),
+                |_, _| (),
+            );
+        } else {
+            planes
+                .par_chunks_mut(stride)
+                .zip(active.par_iter_mut())
+                .enumerate()
+                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+        }
         crate::rstrace::ev("rf:red0", 0);
         let active_workers: Vec<usize> = active
-            .into_iter()
+            .iter()
+            .copied()
             .enumerate()
             .filter_map(|(i, v)| (v != 0).then_some(i))
             .collect();
@@ -696,15 +810,18 @@ impl RootTileCache {
                         let dst = core::slice::from_raw_parts_mut(out.add(block * 64), 64);
                         reduce_worker_plane_block(&planes, stride, &active_workers, block, dst);
                     } else {
-                        let mut buf = [F128::ZERO; 64];
-                        reduce_worker_plane_block(&planes, stride, &active_workers, block, &mut buf);
+                        let mut buf = core::mem::MaybeUninit::<[F128; 64]>::uninit();
+                        let buf_slice =
+                            core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<F128>(), 64);
+                        reduce_worker_plane_block(&planes, stride, &active_workers, block, buf_slice);
+                        let buf_ptr = buf.as_ptr().cast::<F128>();
                         let g = (block - 13) / 3;
                         let j = (block - 13) % 3;
                         let base = 897 + 186 * g + 62 * j;
-                        core::ptr::copy_nonoverlapping(buf.as_ptr(), out.add(base), 31);
-                        core::ptr::copy_nonoverlapping(buf.as_ptr().add(32), out.add(base + 31), 31);
+                        core::ptr::copy_nonoverlapping(buf_ptr, out.add(base), 31);
+                        core::ptr::copy_nonoverlapping(buf_ptr.add(32), out.add(base + 31), 31);
                         if block == 13 {
-                            *out.add(832) = buf[31];
+                            *out.add(832) = *buf_ptr.add(31);
                         }
                     }
                 }

@@ -2035,3 +2035,7 @@ fn linux_physical_cores() -> Option<usize> {
     (!cores.is_empty()).then_some(cores.len())
 }
 // resubmit for a fast slot
+// d6 043133
+// d6 re-run 045405
+// d6 B 045713
+// d6 AB-snipe 045857
