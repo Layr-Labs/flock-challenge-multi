@@ -13306,8 +13306,8 @@ lea r9,[rsi+0]
 mov ecx,32
 .p2align 5
 .Lns32p_0_1_0_0:
-lea r10, [r8 + 237568]
-cmp ecx, 2
+lea r10, [r8 + 356352]
+cmp ecx, 3
 cmovbe r10, r8
 vmovdqu64 zmm27, [r8+0]
 vmovdqu64 zmm28, [r8+64]
@@ -14687,8 +14687,8 @@ lea r9,[rsi+0]
 mov ecx,32
 .p2align 5
 .Lns32p_2_1_0_0:
-lea r10, [r8 + 237568]
-cmp ecx, 2
+lea r10, [r8 + 356352]
+cmp ecx, 3
 cmovbe r10, r8
 vmovdqu64 zmm27, [r8+0]
 vmovdqu64 zmm28, [r8+64]

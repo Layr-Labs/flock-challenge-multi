@@ -64,3 +64,7 @@ static EY_V_ROLL_2491_STACK: [u8; 2491] = [0u8; 2491];
 /// Layout probe: a used static of fixed size.
 #[used]
 static EY_PROBE_1861_REDRAW_1: [u8; 1861] = [0u8; 1861];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_2404_89: [u8; 2404] = [0u8; 2404];
