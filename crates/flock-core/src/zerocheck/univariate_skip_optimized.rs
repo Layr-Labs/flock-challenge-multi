@@ -586,6 +586,9 @@ pub struct Round1AbInner {
     /// (see [`Self::set_tc_layout`]); only round one's tc band fold reads it.
     tc_layout: bool,
     tc2_layout: bool,
+    /// The packed A/B streams handed to zerocheck with this value are
+    /// octa-major window blocks (see [`Self::set_octa_packed`]), not canonical rows.
+    octa_packed: bool,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -689,6 +692,7 @@ impl Round1AbInner {
             ab1_hole_layout: false,
             tc_layout: false,
             tc2_layout: false,
+            octa_packed: false,
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -720,6 +724,7 @@ impl Round1AbInner {
             ab1_hole_layout: false,
             tc_layout: false,
             tc2_layout: false,
+            octa_packed: false,
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -802,6 +807,22 @@ impl Round1AbInner {
     #[inline]
     pub fn tc2_layout(&self) -> bool {
         self.tc2_layout
+    }
+
+    /// Brand the packed A/B streams as octa-major window blocks: 2^15 octas of
+    /// 32 blocks, block `w` of octa `(kpair, group)` at byte
+    /// `((kpair * 1024 + group) * 32 + w) * 512`; a block's qword `8g + j`
+    /// holds byte `j` of row-group `g` of window `w` for the octa's eight
+    /// compressions `2048 * kpair + group + 65536 * (lane / 2) + 1024 * (lane % 2)`
+    /// (byte `lane`). A's blocks 0..=30 and B's blocks 2..=29 are written.
+    /// Only rounds two to five read the packed streams on the ranked path.
+    pub fn set_octa_packed(&mut self) {
+        self.octa_packed = true;
+    }
+
+    #[inline]
+    pub fn octa_packed(&self) -> bool {
+        self.octa_packed
     }
 
     /// Undo the tc layout in place (exact inverse byte permutation inside
@@ -1172,6 +1193,7 @@ fn precompute_round1_ab_inner_packed_padded_impl(
         ab1_hole_layout: false,
         tc_layout: false,
             tc2_layout: false,
+            octa_packed: false,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
