@@ -462,14 +462,28 @@ fn finalize_cpu_commit(
                 // small worker-local scratch (L1-resident) and store only
                 // level `merkle_cut_depth`. Same pair hashes, same node values;
                 // the levels below the cut are never written to the tree.
-                let mut cur: Vec<merkle::Hash> = vec![[0u8; 32]; range.len() / 2];
-                merkle::hash_leaf_pairs_serial(bytes, leaf_size, &mut cur, kind);
+                // Ranked blocks are 128 leaves: the scratch lives on the stack
+                // (64 + 32 CVs), no per-block heap allocation.
+                let half = range.len() / 2;
+                let mut heap_a: Vec<merkle::Hash>;
+                let mut heap_b: Vec<merkle::Hash>;
+                let mut sa = [[0u8; 32]; 64];
+                let mut sb = [[0u8; 32]; 32];
+                let (mut cur, mut nxt): (&mut [merkle::Hash], &mut [merkle::Hash]) = if half <= 64 {
+                    (&mut sa[..half], &mut sb[..half / 2])
+                } else {
+                    heap_a = vec![[0u8; 32]; half];
+                    heap_b = vec![[0u8; 32]; half / 2];
+                    (&mut heap_a[..], &mut heap_b[..])
+                };
+                merkle::hash_leaf_pairs_serial(bytes, leaf_size, cur, kind);
+                let mut n = half;
                 for _ in 2..merkle_cut_depth {
-                    let mut nxt: Vec<merkle::Hash> = vec![[0u8; 32]; cur.len() / 2];
-                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                    cur = nxt;
+                    merkle::hash_pairs_level_serial(&cur[..n], &mut nxt[..n / 2], kind);
+                    n /= 2;
+                    core::mem::swap(&mut cur, &mut nxt);
                 }
-                merkle::hash_pairs_level_serial(&cur, out, kind);
+                merkle::hash_pairs_level_serial(&cur[..n], out, kind);
             } else {
                 merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
             }
