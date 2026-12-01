@@ -549,19 +549,33 @@ mod affinity {
         fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
     }
     pub type Mask = [u64; 16];
+    thread_local! {
+        /// This thread's mask as last read from or written to the kernel by
+        /// this module. A pool worker is already pinned to the CPU its pass
+        /// pins it to, so the pin and the guard's restore are both no-ops:
+        /// skipping them saves two syscalls per worker per pass, at the start
+        /// of the seed+top stage and around the barrier. `get` always asks
+        /// the kernel and refreshes the cache, so a stale entry only ever
+        /// costs one redundant `sched_setaffinity`, never a skipped change
+        /// (every guard reads before it pins).
+        static KNOWN: core::cell::Cell<Option<Mask>> = const { core::cell::Cell::new(None) };
+    }
     pub fn get() -> Mask {
         let mut m: Mask = [0; 16];
         // SAFETY: `m` is a 1024-bit buffer, the size the kernel is told.
         unsafe {
             sched_getaffinity(0, core::mem::size_of::<Mask>(), m.as_mut_ptr());
         }
+        KNOWN.with(|k| k.set(Some(m)));
         m
     }
     pub fn set(m: &Mask) {
-        // SAFETY: same buffer contract as `get`.
-        unsafe {
-            sched_setaffinity(0, core::mem::size_of::<Mask>(), m.as_ptr());
+        if KNOWN.with(|k| k.get()) == Some(*m) {
+            return;
         }
+        // SAFETY: same buffer contract as `get`.
+        let rc = unsafe { sched_setaffinity(0, core::mem::size_of::<Mask>(), m.as_ptr()) };
+        KNOWN.with(|k| k.set(if rc == 0 { Some(*m) } else { None }));
     }
     pub fn pin(cpu: usize) {
         let mut m: Mask = [0; 16];
@@ -5622,7 +5636,7 @@ impl AdditiveNttF128 {
                     }
                     crate::rstrace::evd("dp:claim", i as u32);
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-                    if dsteal != 0 && i + 2 * n_pairs >= n_subs {
+                    if dsteal != 0 && i + 3 * n_pairs >= n_subs {
                         use std::sync::atomic::Ordering;
                         let w = &dsteal_words[slot];
                         let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
