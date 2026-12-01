@@ -1507,7 +1507,7 @@ pub mod hot_pool {
             std::env::var("FLOCK_HOT_POOL_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(16384)
+                .unwrap_or(65536)
         });
         *V
     }
@@ -2034,3 +2034,4 @@ fn linux_physical_cores() -> Option<usize> {
     }
     (!cores.is_empty()).then_some(cores.len())
 }
+// re-run of 58b1e223
