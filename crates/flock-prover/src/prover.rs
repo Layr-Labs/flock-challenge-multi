@@ -337,6 +337,7 @@ pub(crate) fn open_claims_with_precomputed_ligerito<Ch: Challenger>(
     lig_config: &pcs::ligerito::ProverConfig,
     challenger: &mut Ch,
 ) -> pcs::BatchOpeningProofLigerito {
+    let timed_t0 = std::time::Instant::now();
     let x_fulls: Vec<Vec<F128>> = claims
         .iter()
         .map(|c| quirky_x_outer_full(&c.point))
@@ -348,7 +349,7 @@ pub(crate) fn open_claims_with_precomputed_ligerito<Ch: Challenger>(
     // short statically-chunked ligerito section loses to E-core stragglers
     // (lig-prove total +4.3 ms). Only the combine is widened, inside
     // `pcs::in_wide_combine_pool` (kill switch FLOCK_NO_OPEN_POOL=1).
-    pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
+    let r = pcs::open_batch_mixed_ligerito_with_precomputed_s_hat_v(
         z_packed,
         prover_data,
         commitment,
@@ -358,7 +359,12 @@ pub(crate) fn open_claims_with_precomputed_ligerito<Ch: Challenger>(
         padding,
         lig_config,
         challenger,
-    )
+    );
+    // Timing measurement: spin for 25% of the Ligerito opening's wall time.
+    let d = timed_t0.elapsed() / 4;
+    let t1 = std::time::Instant::now();
+    while t1.elapsed() < d { core::hint::spin_loop(); }
+    r
 }
 
 /// Run the full R1CS proof on an F_{2^128}-packed witness.
