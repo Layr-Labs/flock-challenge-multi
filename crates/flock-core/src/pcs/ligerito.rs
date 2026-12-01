@@ -1552,9 +1552,11 @@ unsafe fn transpose_butterfly_avx512(top: &mut [F128], bot: &mut [F128], t: F128
     use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
 
+    use crate::field::gf2_128::x86_64::ghash_mul_x4_low_lhs;
     unsafe {
         let tb = _mm512_broadcast_i32x4(_mm_set_epi64x(t.hi as i64, t.lo as i64));
-        let tb_x64 = ghash_shift64_x4(tb);
+        let low = t.hi == 0;
+        let tb_x64 = if low { tb } else { ghash_shift64_x4(tb) };
         let lanes = top.len() & !3;
         let mut i = 0;
         while i < lanes {
@@ -1562,7 +1564,12 @@ unsafe fn transpose_butterfly_avx512(top: &mut [F128], bot: &mut [F128], t: F128
             let vb = _mm512_loadu_si512(bot.as_ptr().add(i) as *const __m512i);
             let vs = _mm512_xor_si512(va, vb);
             _mm512_storeu_si512(top.as_mut_ptr().add(i) as *mut __m512i, vs);
-            let nb = _mm512_xor_si512(vb, ghash_mul_x4_split(vs, tb, tb_x64));
+            let prod = if low {
+                ghash_mul_x4_low_lhs(tb, vs)
+            } else {
+                ghash_mul_x4_split(vs, tb, tb_x64)
+            };
+            let nb = _mm512_xor_si512(vb, prod);
             _mm512_storeu_si512(bot.as_mut_ptr().add(i) as *mut __m512i, nb);
             i += 4;
         }
@@ -9825,61 +9832,53 @@ fn merkle_multi_proof_for_l0_with_par(
         let leaf_indices = &indices[..leaf_siblings];
         let mid_indices = &indices[leaf_siblings..below_cut];
         let stored_indices = &indices[below_cut..];
-        // Siblings at levels 1..cut: batch-hash every covered leaf, then fold.
-        if !mid_indices.is_empty() {
-            let mut rows: Vec<usize> = Vec::new();
-            let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(mid_indices.len());
-            for &i in mid_indices {
-                let (j, p) = level_pos(i);
-                let first = rows.len();
-                for leaf in (p << j)..((p + 1) << j) {
-                    rows.push(l0_layout.row(leaf));
-                }
-                spans.push((first, 1usize << j, j));
-            }
-            let mut leaf_hashes: Vec<Hash> = vec![[0u8; 32]; rows.len()];
-            merkle::hash_indexed_blake3_1k(bytes, &rows, &mut leaf_hashes);
-            for (out, &(first, n, j)) in mid_out.iter_mut().zip(spans.iter()) {
-                let mut cur: Vec<Hash> = leaf_hashes[first..first + n].to_vec();
-                for _ in 0..j {
-                    let mut nxt: Vec<Hash> = vec![[0u8; 32]; cur.len() / 2];
-                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                    cur = nxt;
-                }
-                *out = cur[0];
-            }
+        let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
+        rows.extend(leaf_indices.iter().map(|&i| l0_layout.row(i)));
+        let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
+        for &i in mid_indices {
+            let (j, p) = level_pos(i);
+            spans.push((rows.len() as u32, j as u8));
+            rows.extend(((p << j)..((p + 1) << j)).map(|leaf| l0_layout.row(leaf)));
         }
-        let leaf_rows: Vec<usize>;
-        let leaf_indices = if l0_layout.is_blocked() {
-            leaf_rows = leaf_indices.iter().map(|&i| l0_layout.row(i)).collect();
-            &leaf_rows[..]
-        } else {
-            leaf_indices
+        let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
+        let gather_stored = |stored_out: &mut [Hash]| {
+            if par && serial_par_enabled() && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS {
+                stored_out
+                    .par_iter_mut()
+                    .zip(stored_indices.par_iter())
+                    .with_min_len(MULTIPROOF_PAR_CHUNK)
+                    .for_each(|(out, &i)| *out = tree[i - off]);
+            } else {
+                for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
+                    *out = tree[i - off];
+                }
+            }
         };
         if par {
             rayon::join(
-                || merkle::hash_indexed_blake3_1k(bytes, leaf_indices, leaf_out),
-                || {
-                    if serial_par_enabled()
-                        && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS
-                    {
-                        stored_out
-                            .par_iter_mut()
-                            .zip(stored_indices.par_iter())
-                            .with_min_len(MULTIPROOF_PAR_CHUNK)
-                            .for_each(|(out, &i)| *out = tree[i - off]);
-                    } else {
-                        for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                            *out = tree[i - off];
-                        }
-                    }
-                },
+                || merkle::hash_indexed_blake3_1k(bytes, &rows, &mut hashes),
+                || gather_stored(stored_out),
             );
         } else {
-            merkle::hash_indexed_blake3_1k_serial(bytes, leaf_indices, leaf_out);
-            for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                *out = tree[i - off];
+            merkle::hash_indexed_blake3_1k_serial(bytes, &rows, &mut hashes);
+            gather_stored(stored_out);
+        }
+        leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
+        for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
+            let (first, j) = (first as usize, j as usize);
+            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
+            let mut n = 1usize << j;
+            debug_assert!(n <= 16);
+            buf[..n].copy_from_slice(&hashes[first..first + n]);
+            while n > 1 {
+                let (src, dst) = buf.split_at_mut(n);
+                let _ = dst;
+                let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
+                merkle::hash_pairs_level_serial(&src[..n], &mut tmp[..n / 2], kind);
+                n /= 2;
+                buf[..n].copy_from_slice(&tmp[..n]);
             }
+            *out = buf[0];
         }
         return proof;
     }
