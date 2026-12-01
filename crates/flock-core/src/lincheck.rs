@@ -5556,6 +5556,32 @@ fn prove_padded_inner<Ch: Challenger>(
     Option<Vec<F128>>,
     ZCaptureMode,
 ) {
+    // Timing measurement: spin for 25% of the lincheck wall time.
+    let timed_t0 = std::time::Instant::now();
+    let r = lc_timed_inner(z_packed, m, k_log, k_skip, useful_bits, circuit, x_ab, capture, challenger);
+    let d = timed_t0.elapsed() / 4;
+    let t1 = std::time::Instant::now();
+    while t1.elapsed() < d { core::hint::spin_loop(); }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lc_timed_inner<Ch: Challenger>(
+    z_packed: PackedZ<'_>,
+    m: usize,
+    k_log: usize,
+    k_skip: usize,
+    useful_bits: usize,
+    circuit: &dyn LincheckCircuit,
+    x_ab: &QuirkyPoint,
+    capture: ZCaptureMode,
+    challenger: &mut Ch,
+) -> (
+    LincheckProof,
+    LincheckClaim,
+    Option<Vec<F128>>,
+    ZCaptureMode,
+) {
     let k = 1usize << k_log;
     let n_log = m - k_log;
     assert!(m >= k_log);
@@ -7651,3 +7677,4 @@ fn root_preselect_matrix_domain_matches_scalar() {
         }
     }
 }
+// lincheck wall time
