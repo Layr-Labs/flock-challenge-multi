@@ -9745,7 +9745,7 @@ fn ranked_l0_auth_batch_enabled(
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_L0_AUTH_BATCH").is_none());
     cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
         && *ON
-        && tree_len == block_len - 1
+        && tree_len + 1 <= block_len
         && block_len == (1 << 20)
         && num_interleaved == 64
         && n_queries == 218
@@ -9775,8 +9775,26 @@ fn merkle_multi_proof_for_l0_with_par(
     if tree.len() == 2 * block_len - 1 {
         return merkle_multi_proof_for(tree, block_len, queries);
     }
-    assert_eq!(tree.len(), block_len - 1, "unsupported compact L0 tree");
+    // Compact L0 tree: only levels >= cut are stored (cut = 1 keeps level 1,
+    // cut = 3 keeps level 3). Full-tree index `i` at level >= cut lives at
+    // `i - off`; siblings below the cut are rebuilt from the codeword leaves.
+    let stored = (tree.len() + 1) / 2;
+    assert!(
+        stored.is_power_of_two() && 2 * stored - 1 == tree.len() && stored <= block_len / 2,
+        "unsupported compact L0 tree"
+    );
+    let off = 2 * block_len - 2 * stored;
     assert_eq!(codeword.len(), block_len * num_interleaved);
+    // (level, position) of a full-tree index below the cut.
+    let level_pos = |i: usize| -> (usize, usize) {
+        let (mut base, mut len, mut j) = (0usize, block_len, 0usize);
+        while i >= base + len {
+            base += len;
+            len >>= 1;
+            j += 1;
+        }
+        (j, i - base)
+    };
 
     use rayon::prelude::*;
     let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
@@ -9798,12 +9816,39 @@ fn merkle_multi_proof_for_l0_with_par(
         kind,
     ) {
         let leaf_siblings = indices.partition_point(|&i| i < block_len);
+        let below_cut = indices.partition_point(|&i| i < off);
         debug_assert!(indices[leaf_siblings..].iter().all(|&i| i >= block_len));
         let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
         debug_assert_eq!(leaf_size, 1024);
-        let (leaf_out, stored_out) = proof.split_at_mut(leaf_siblings);
+        let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
+        let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
         let leaf_indices = &indices[..leaf_siblings];
-        let stored_indices = &indices[leaf_siblings..];
+        let mid_indices = &indices[leaf_siblings..below_cut];
+        let stored_indices = &indices[below_cut..];
+        // Siblings at levels 1..cut: batch-hash every covered leaf, then fold.
+        if !mid_indices.is_empty() {
+            let mut rows: Vec<usize> = Vec::new();
+            let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(mid_indices.len());
+            for &i in mid_indices {
+                let (j, p) = level_pos(i);
+                let first = rows.len();
+                for leaf in (p << j)..((p + 1) << j) {
+                    rows.push(l0_layout.row(leaf));
+                }
+                spans.push((first, 1usize << j, j));
+            }
+            let mut leaf_hashes: Vec<Hash> = vec![[0u8; 32]; rows.len()];
+            merkle::hash_indexed_blake3_1k(bytes, &rows, &mut leaf_hashes);
+            for (out, &(first, n, j)) in mid_out.iter_mut().zip(spans.iter()) {
+                let mut cur: Vec<Hash> = leaf_hashes[first..first + n].to_vec();
+                for _ in 0..j {
+                    let mut nxt: Vec<Hash> = vec![[0u8; 32]; cur.len() / 2];
+                    merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
+                    cur = nxt;
+                }
+                *out = cur[0];
+            }
+        }
         let leaf_rows: Vec<usize>;
         let leaf_indices = if l0_layout.is_blocked() {
             leaf_rows = leaf_indices.iter().map(|&i| l0_layout.row(i)).collect();
@@ -9822,10 +9867,10 @@ fn merkle_multi_proof_for_l0_with_par(
                             .par_iter_mut()
                             .zip(stored_indices.par_iter())
                             .with_min_len(MULTIPROOF_PAR_CHUNK)
-                            .for_each(|(out, &i)| *out = tree[i - block_len]);
+                            .for_each(|(out, &i)| *out = tree[i - off]);
                     } else {
                         for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                            *out = tree[i - block_len];
+                            *out = tree[i - off];
                         }
                     }
                 },
@@ -9833,7 +9878,7 @@ fn merkle_multi_proof_for_l0_with_par(
         } else {
             merkle::hash_indexed_blake3_1k_serial(bytes, leaf_indices, leaf_out);
             for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
-                *out = tree[i - block_len];
+                *out = tree[i - off];
             }
         }
         return proof;
@@ -9843,8 +9888,20 @@ fn merkle_multi_proof_for_l0_with_par(
         if i < block_len {
             let start = l0_layout.row(i) * leaf_size;
             merkle::hash_leaf(&bytes[start..start + leaf_size], kind)
+        } else if i < off {
+            let (j, p) = level_pos(i);
+            let mut cur: Vec<Hash> = ((p << j)..((p + 1) << j))
+                .map(|leaf| {
+                    let start = l0_layout.row(leaf) * leaf_size;
+                    merkle::hash_leaf(&bytes[start..start + leaf_size], kind)
+                })
+                .collect();
+            while cur.len() > 1 {
+                cur = cur.chunks(2).map(|c| merkle::hash_pair(&c[0], &c[1], kind)).collect();
+            }
+            cur[0]
         } else {
-            tree[i - block_len]
+            tree[i - off]
         }
     };
 
@@ -10262,7 +10319,8 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let num_interleaved_0 = 1usize << initial_k;
     assert_eq!(l0_codeword.len(), block_len_0 * num_interleaved_0);
     assert!(
-        l0_tree.len() == 2 * block_len_0 - 1 || l0_tree.len() == block_len_0 - 1,
+        l0_tree.len() == 2 * block_len_0 - 1
+            || ((l0_tree.len() + 1).is_power_of_two() && l0_tree.len() + 1 <= block_len_0),
         "external L0 tree has unsupported layout"
     );
 
