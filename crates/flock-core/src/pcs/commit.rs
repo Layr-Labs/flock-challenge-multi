@@ -393,10 +393,13 @@ fn finalize_cpu_commit(
     let regroup_subtree_parents =
         subtree_parent_regroup_enabled(n_leaves, num_ntts, leaf_size, kind);
     let local_levels = AtomicUsize::new(usize::MAX);
-    let sub_blocks_done: Vec<std::sync::atomic::AtomicU32> =
+    // One counter per cache line: concurrently retiring sub-groups are
+    // usually adjacent, and 16 packed `AtomicU32`s per line made every
+    // retirement RMW (8192 per prove) bounce that line between cores.
+    let sub_blocks_done: Vec<LineU32> =
         if regroup_subtree_parents && n_leaves % RANKED_PARENT_SUBGROUP_LEAVES == 0 {
             (0..n_leaves / RANKED_PARENT_SUBGROUP_LEAVES)
-                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .map(|_| LineU32(std::sync::atomic::AtomicU32::new(0)))
                 .collect()
         } else {
             Vec::new()
@@ -409,8 +412,8 @@ fn finalize_cpu_commit(
     const SL2_SUPER: usize = 16;
     let sl2_super = sl2_super_enabled() && !sub_blocks_done.is_empty()
         && sub_blocks_done.len().is_multiple_of(SL2_SUPER);
-    let super_done: Vec<std::sync::atomic::AtomicU32> = if sl2_super {
-        (0..sub_blocks_done.len() / SL2_SUPER).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
+    let super_done: Vec<LineU32> = if sl2_super {
+        (0..sub_blocks_done.len() / SL2_SUPER).map(|_| LineU32(std::sync::atomic::AtomicU32::new(0))).collect()
     } else {
         Vec::new()
     };
@@ -504,14 +507,21 @@ fn finalize_cpu_commit(
                 0
             };
             // Publish this sub-group's depth; every sub-group must agree.
-            let seen = match local_levels.compare_exchange(
-                usize::MAX,
-                depth,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => depth,
-                Err(prev) => prev,
+            // Read first: after the first sub-group publishes, every later
+            // one only needs a shared load, not a contended RFO.
+            let cur = local_levels.load(Ordering::Acquire);
+            let seen = if cur != usize::MAX {
+                cur
+            } else {
+                match local_levels.compare_exchange(
+                    usize::MAX,
+                    depth,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => depth,
+                    Err(prev) => prev,
+                }
             };
             if seen != depth {
                 local_levels.store(0, Ordering::Release);
@@ -2227,5 +2237,15 @@ mod tests {
         }
         // Suppress unused warnings for ptr_l0/l1 used in capacity reasoning.
         let _ = (ptr_l0, ptr_l1);
+    }
+}
+
+/// An `AtomicU32` alone on its cache line (see `sub_blocks_done`).
+#[repr(align(64))]
+struct LineU32(std::sync::atomic::AtomicU32);
+impl core::ops::Deref for LineU32 {
+    type Target = std::sync::atomic::AtomicU32;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
