@@ -5322,8 +5322,9 @@ pub(crate) fn zc_r5_pfd() -> u8 {
         }
         match std::env::var("FLOCK_R5_PFD").as_deref() {
             Ok("2") => 2,
+            Ok("1") => 1,
             Ok("3") => 3,
-            _ => 1,
+            _ => 2,
         }
     });
     *PFD
