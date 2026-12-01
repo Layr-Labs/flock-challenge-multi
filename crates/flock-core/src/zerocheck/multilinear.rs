@@ -1361,6 +1361,58 @@ pub(crate) fn team_chunks2<T>(
     )
 }
 
+/// [`team_chunks2`] claimed from the top index down. The round-two sweep
+/// claims the same packed witness bottom-up through the same guided team
+/// counter, so when it returns, the most recently streamed (still cache-
+/// resident) lines are the highest-indexed ones; the rounds 3+4+5 pass reads
+/// those first instead of last. Item `i` is still processed exactly once with
+/// the same leaf, and the reduction is F128 addition (XOR), so the result is
+/// identical. `FLOCK_NO_R345_REV=1` restores the ascending order.
+pub(crate) fn team_chunks2_rev<T>(
+    a_out: &mut [F128],
+    chunk: usize,
+    b_out: &mut [F128],
+    chunk_b: usize,
+    leaf: impl Fn((usize, (&mut [F128], &mut [F128]))) -> T + Sync,
+    id: impl Fn() -> T + Sync,
+    op: impl Fn(T, T) -> T + Sync,
+) -> T {
+    assert!(chunk > 0 && a_out.len().is_multiple_of(chunk));
+    let n = a_out.len() / chunk;
+    assert!(chunk_b > 0 && b_out.len() == n * chunk_b);
+    let (ao, bo) = (a_out.as_mut_ptr() as usize, b_out.as_mut_ptr() as usize);
+    let rec = crate::flat_par::sl1_aff_enabled() && n <= crate::flat_par::SL1_OWN_CAP;
+    if rec {
+        *crate::flat_par::SL1_OWN_GEOM.lock().unwrap() = (ao, bo, chunk * 16, n);
+    }
+    crate::flat_par::team_map_reduce(
+        n,
+        |j| {
+            let i = n - 1 - j;
+            if rec {
+                let t = rayon::current_thread_index().map_or(u8::MAX, |t| t.min(250) as u8);
+                crate::flat_par::SL1_OWN[i].store(t, core::sync::atomic::Ordering::Relaxed);
+            }
+            // disjoint and both borrows outlive `team_map_reduce`.
+            let (ac, bc) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut((ao as *mut F128).add(i * chunk), chunk),
+                    core::slice::from_raw_parts_mut((bo as *mut F128).add(i * chunk_b), chunk_b),
+                )
+            };
+            leaf((i, (ac, bc)))
+        },
+        id,
+        op,
+    )
+}
+
+pub(crate) fn r345_rev_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R345_REV").is_none());
+    *ON
+}
+
 /// Lane sl1 writer map for `n` items whose item `i` starts at input element
 /// `i * chunk_in` of the table at `base` (`len` elements), when that table is
 /// the last flat-claimed level's output.

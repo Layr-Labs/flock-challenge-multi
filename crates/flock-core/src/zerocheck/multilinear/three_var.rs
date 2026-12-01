@@ -723,7 +723,9 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     let a_len = a_out.len() / chunk_out * chunk_a;
     let a_out = &mut a_out[..a_len];
     let (sum1_even, sum_inf_even, agg, la7_acc) =
-        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() && super::r345_rev_enabled() {
+            super::team_chunks2_rev(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
+        } else if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
             super::team_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
         } else if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
             super::flat_chunks2(a_out, chunk_a, b_out, chunk_b, leaf, id, op)
