@@ -329,7 +329,7 @@ fn roots_only_matches_production_stripes() {
                             z.0.as_mut_ptr(),
                             a.0.as_mut_ptr(),
                             b.0.as_mut_ptr(),
-                            StreamProj { compact_z_tile_words:0, seed_window:None, ab_pend: core::ptr::null_mut(),
+                            StreamProj { octa_ab: false, compact_z_tile_words:0, seed_window:None, ab_pend: core::ptr::null_mut(),
                                 stage: stage.0.as_mut_ptr(),
                                 out: ab.0.as_mut_ptr(),
                                 out_stride: 29 * 64,
@@ -1149,6 +1149,9 @@ struct SfConsts {
     idx0: [u8; 64],
     idx1: [u8; 64],
     tr8: [u64; 8],
+    /// `idx0` / `idx1` re-based onto `[lo half | hi half]` (one 256-bit half
+    /// of each source side by side); the two coincide, see the const check.
+    idx_half: [u8; 64],
 }
 
 #[cfg(all(
@@ -1182,6 +1185,39 @@ static SF_CONSTS: SfConsts = SfConsts {
         a
     },
     tr8: [0x8040_2010_0804_0201u64; 8],
+    idx_half: {
+        let mut a = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            let byte = i / 8;
+            let lane = 7 - (i % 8);
+            a[i] = (if byte < 4 { lane * 4 + byte } else { 32 + lane * 4 + (byte - 4) }) as u8;
+            i += 1;
+        }
+        a
+    },
+};
+
+// The half-lane publish is the two-source permute exactly when `idx0` reads
+// only bytes 0..32 and `idx1` only bytes 32..64 of each source, at the same
+// in-half offsets. Checked at compile time against the original tables.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+const _: () = {
+    let mut i = 0;
+    while i < 64 {
+        let (a, b, h) = (SF_CONSTS.idx0[i], SF_CONSTS.idx1[i], SF_CONSTS.idx_half[i]);
+        // bit 6 selects the second source in the two-source permute
+        assert!(a & 63 < 32 && b & 63 >= 32);
+        assert!(a >> 6 == b >> 6 && (a & 63) + 32 == (b & 63));
+        assert!(h == (a & 31) + 32 * (a >> 6));
+        i += 1;
+    }
 };
 
 #[inline(always)]
@@ -1220,7 +1256,10 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
             target_feature = "avx512vbmi",
             target_feature = "gfni"
         ))]
-        let sf_consts_ptr = core::ptr::addr_of!(SF_CONSTS).cast::<u8>();
+        let (sf_ix, sf_tr): (V16, V16) = (
+            _mm512_load_si512(core::ptr::addr_of!(SF_CONSTS.idx_half).cast()),
+            _mm512_load_si512(core::ptr::addr_of!(SF_CONSTS.tr8).cast()),
+        );
 
         #[cfg(all(
             target_arch = "x86_64",
@@ -1234,24 +1273,27 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
                 let dst = out.add(($group) * 128);
                 let lo: V16 = $lo;
                 let hi: V16 = $hi;
-                let (_t0, _t1, _t2): (V16, V16, V16);
+                let (_t0, _t1): (V16, V16);
+                // Both index vectors only ever picked bytes from one 256-bit
+                // half of each source, so a lane shuffle plus one
+                // single-source byte permute replaces each two-source permute;
+                // the index and the transpose constant stay in registers.
                 core::arch::asm!(
-                    "vmovdqa64 {t0:z}, [{c} + 0]",
-                    "vpermi2b {t0:z}, {lo:z}, {hi:z}",
-                    "vmovdqa64 {t1:z}, [{c} + 64]",
-                    "vpermi2b {t1:z}, {lo:z}, {hi:z}",
-                    "vmovdqa64 {t2:z}, [{c} + 128]",
-                    "vgf2p8affineqb {t0:z}, {t2:z}, {t0:z}, 0",
-                    "vgf2p8affineqb {t1:z}, {t2:z}, {t1:z}, 0",
+                    "vshufi64x2 {t0:z}, {lo:z}, {hi:z}, 0x44",
+                    "vshufi64x2 {t1:z}, {lo:z}, {hi:z}, 0xEE",
+                    "vpermb {t0:z}, {ix:z}, {t0:z}",
+                    "vpermb {t1:z}, {ix:z}, {t1:z}",
+                    "vgf2p8affineqb {t0:z}, {tr:z}, {t0:z}, 0",
+                    "vgf2p8affineqb {t1:z}, {tr:z}, {t1:z}, 0",
                     "vmovdqa64 [{dst} + 0], {t0:z}",
                     "vmovdqa64 [{dst} + 64], {t1:z}",
-                    c = in(reg) sf_consts_ptr,
                     dst = in(reg) dst,
                     lo = in(zmm_reg) lo,
                     hi = in(zmm_reg) hi,
+                    ix = in(zmm_reg) sf_ix,
+                    tr = in(zmm_reg) sf_tr,
                     t0 = out(zmm_reg) _t0,
                     t1 = out(zmm_reg) _t1,
-                    t2 = out(zmm_reg) _t2,
                     options(nostack, preserves_flags),
                 );
             }};
