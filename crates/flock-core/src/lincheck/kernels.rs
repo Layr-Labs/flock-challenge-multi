@@ -56,7 +56,5 @@ mod xglm_root_pipelined;
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f",
     target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni"))]
 pub(crate) use xglm_root_pipelined::{
-    VpermbTileLut, build_sf_vpermb_luts, gfni_fold_word_tiles4_all_blocks_sf,
-    gfni_fold_word_tiles4_all_blocks_sf_dualport,
-    gfni_fold_word_tiles4_all_blocks_sf_dualport_v2, gfni_fold_word_tiles4_pipelined,
+    gfni_fold_word_tiles4_all_blocks_sf, gfni_fold_word_tiles4_pipelined,
 };

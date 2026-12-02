@@ -378,6 +378,128 @@ impl RootTileCache {
         result
     }
 
+    #[inline]
+    fn sf_hybrid_policy(is_r1: bool, no_all: bool, no_lin: bool, en_r1: bool) -> bool {
+        if no_all {
+            return false;
+        }
+        if is_r1 { en_r1 } else { !no_lin }
+    }
+
+    /// Slice O25a-split: gate `LC_GFNI_HYBRID` independently for `lin` vs `r1: C`.
+    /// Default: `lin` ON (keeps -0.07 ms dual-port win with full core ownership),
+    /// `r1: C` OFF (pure-GFNI, ZERO 6 KiB L1D LUT touch while `r1: AB` runs on SMT
+    /// siblings). Toggles:
+    /// - `FLOCK_NO_LC_GFNI_HYBRID_LIN=1`: disable hybrid on `lin`
+    /// - `FLOCK_LC_GFNI_HYBRID_R1=1`: opt `r1: C` back into hybrid for A/B testing
+    /// - `FLOCK_NO_LC_GFNI_HYBRID=1`: master disable for both `lin` and `r1: C`
+    #[inline]
+    fn sf_hybrid_for_context(is_r1: bool) -> bool {
+        static HYBRID_LIN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            RootTileCache::sf_hybrid_policy(
+                false,
+                std::env::var_os("FLOCK_NO_LC_GFNI_HYBRID").is_some(),
+                std::env::var_os("FLOCK_NO_LC_GFNI_HYBRID_LIN").is_some(),
+                false,
+            )
+        });
+        static HYBRID_R1: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            RootTileCache::sf_hybrid_policy(
+                true,
+                std::env::var_os("FLOCK_NO_LC_GFNI_HYBRID").is_some(),
+                false,
+                std::env::var_os("FLOCK_LC_GFNI_HYBRID_R1").is_some(),
+            )
+        });
+        if is_r1 { *HYBRID_R1 } else { *HYBRID_LIN }
+    }
+
+    /// Slice O30a (`R1C_ADAPTIVE_HYBRID_K2`): unlock 6 KiB `k=2` dual-port
+    /// hybrid (`-6.25%`, 128.1 -> 120.1 cyc/tile) on `r1: C` without adding
+    /// Port-5 or L1D contention to concurrent `r1: AB` workers:
+    /// - mode 0 (`FLOCK_NO_O30A_R1C_ADAPTIVE=1` / `FLOCK_R1C_HYBRID_K=0`): off (baseline pure-GFNI)
+    /// - mode 1 (default / `FLOCK_R1C_HYBRID_K=auto`): pure-C cores (`worker >= ab_threads`),
+    ///   finished AB helpers (`worker >= workers`), and all `c_pool` workers once
+    ///   `ab_joined >= switch_at` use `k=2`; heterogeneous `r1: C` workers stay pure-GFNI while AB runs
+    /// - mode 2 (`FLOCK_R1C_HYBRID_K=core7`): pure-C cores + helpers only
+    /// - mode 3 (`FLOCK_R1C_HYBRID_K=postab`): helpers + post-AB switch only
+    /// - mode 4 (`FLOCK_R1C_HYBRID_K=2`): force `k=2` for all `r1: C` workers from tile 0
+    #[inline(always)]
+    fn r1c_adaptive_mode() -> u8 {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        #[cold]
+        #[inline(never)]
+        fn init() -> u8 {
+            let mode = if std::env::var_os("FLOCK_NO_LC_GFNI_HYBRID").is_some()
+                || std::env::var_os("FLOCK_NO_O30A_R1C_ADAPTIVE").is_some()
+            {
+                0
+            } else {
+                match std::env::var("FLOCK_R1C_HYBRID_K").ok().as_deref() {
+                    Some("0") | Some("off") | Some("pure") => 0,
+                    Some("core7") => 2,
+                    Some("postab") => 3,
+                    Some("2") | Some("all") => 4,
+                    _ => 1,
+                }
+            };
+            CACHE.store(mode + 1, Ordering::Relaxed);
+            mode
+        }
+        let v = CACHE.load(Ordering::Relaxed);
+        if v != 0 { v - 1 } else { init() }
+    }
+
+    #[inline(always)]
+    fn r1c_switch_at() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CACHE: AtomicUsize = AtomicUsize::new(0);
+        let v = CACHE.load(Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+        let n = std::env::var("FLOCK_R1C_SWITCH_AT")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&k| k >= 1)
+            .unwrap_or(1);
+        CACHE.store(n, Ordering::Relaxed);
+        n
+    }
+
+    #[inline(always)]
+    fn worker_uses_sf_hybrid(
+        base_hybrid: bool,
+        in_r1: bool,
+        r1_assist: bool,
+        mode: u8,
+        worker: usize,
+        workers: usize,
+        ab_threads: usize,
+        ab_joined: usize,
+        switch_at: usize,
+    ) -> bool {
+        if !in_r1 {
+            return base_hybrid;
+        }
+        if base_hybrid || mode == 4 {
+            return true;
+        }
+        if mode == 0 || !r1_assist {
+            return false;
+        }
+        let is_helper = worker >= workers;
+        let is_pure_c_core = worker >= ab_threads;
+        let ab_done = ab_joined >= switch_at;
+        match mode {
+            1 => is_pure_c_core || is_helper || ab_done,
+            2 => is_pure_c_core || is_helper,
+            3 => is_helper || ab_done,
+            _ => false,
+        }
+    }
+
     fn batch_mode() -> bool {
         static BATCH: crate::KFlag = crate::KFlag(true);
         *BATCH
@@ -564,17 +686,36 @@ impl RootTileCache {
         });
         let threads = rayon::current_num_threads().max(1);
         let dynamic = dynamic_tiles_enabled();
-        let tiles_per_worker = self.tiles.div_ceil(threads);
-        let workers = self.tiles.div_ceil(tiles_per_worker);
-        let assist_helpers = if dynamic {
-            crate::r1_owner_awake::c_assist_max_helpers()
+        let shift_free = self.fold_generator.is_some();
+        let in_r1 = crate::r1_owner_awake::in_r1_both()
+            || std::thread::current()
+                .name()
+                .is_some_and(|n| n.starts_with("zcr1s"));
+        let use_sf_hybrid = Self::sf_hybrid_for_context(in_r1);
+        let r1c_mode = if in_r1 { Self::r1c_adaptive_mode() } else { 0 };
+        let r1c_switch_at = if in_r1 && r1c_mode != 0 { Self::r1c_switch_at() } else { 1 };
+        let r1_assist = dynamic
+            && shift_free
+            && crate::r1_owner_awake::in_r1_both()
+            && crate::r1_owner_awake::ab_help_c_enabled()
+            && rayon::current_thread_index().is_some();
+        let extra_helpers = if r1_assist {
+            crate::smt_split::zc_r1_pools().map_or(8, |(ab, _)| ab.current_num_threads() + 1)
         } else {
             0
         };
-        let total_slots = workers + assist_helpers;
-        let tail2 = TAIL1.map_or(0, |m| (m * 2 * total_slots).min(self.tiles));
-        let tail1 = TAIL1.map_or(0, |m| (m * total_slots).min(self.tiles));
-        let shift_free = self.fold_generator.is_some();
+        let ab_threads = extra_helpers.saturating_sub(1);
+        let ab_joined = crate::flat_par::AlignedUsize(std::sync::atomic::AtomicUsize::new(0));
+        let tail_threads = if r1_assist {
+            threads + extra_helpers.saturating_sub(1)
+        } else {
+            threads
+        };
+        let tail2 = TAIL1.map_or(0, |m| (m * 2 * tail_threads).min(self.tiles));
+        let tail1 = TAIL1.map_or(0, |m| (m * tail_threads).min(self.tiles));
+        let tiles_per_worker = self.tiles.div_ceil(threads);
+        let workers = self.tiles.div_ceil(tiles_per_worker);
+        let total_slots = workers + extra_helpers;
         let (fold_blocks, fold_gen) = match (self.fold_generator, self.generator) {
             (Some(g), Some((seed, _))) => (SHIFT_FREE_BLOCKS, Some((seed, g))),
             _ => (self.blocks, self.generator),
@@ -593,7 +734,7 @@ impl RootTileCache {
         #[cfg(test)]
         let plane_offset = plane_storage.as_ptr().align_offset(64);
         #[cfg(test)]
-        let planes = &mut plane_storage[plane_offset..plane_offset + total_slots * stride];
+        let mut planes = &mut plane_storage[plane_offset..plane_offset + total_slots * stride];
         let mut active_arr = [0u8; 64];
         let mut active_vec = Vec::new();
         let active: &mut [u8] = if total_slots <= 64 {
@@ -619,23 +760,6 @@ impl RootTileCache {
                 struct AlignedBatchMats([[u64; 128]; 4]);
                 let mut mats = [0u64; 128];
                 let mut batch_mats = BATCH_WORD_TILES.then(|| AlignedBatchMats([[0u64; 128]; 4]));
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vbmi",
-                    target_feature = "gfni"
-                ))]
-                let mut vpermb_luts =
-                    core::mem::MaybeUninit::<[kernels::VpermbTileLut; 4]>::uninit();
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "avx512bw",
-                    target_feature = "avx512vbmi",
-                    target_feature = "gfni"
-                ))]
-                let (use_sf_dualport, use_sf_dualport_v2) = (false, false);
                 let mut first = true;
                 let (mut lo, mut hi) = if dynamic {
                     (0, 0)
@@ -701,39 +825,30 @@ impl RootTileCache {
                             target_feature = "gfni"
                         ))]
                         if shift_free {
-                            unsafe {
-                                if use_sf_dualport {
-                                    let luts_ptr =
-                                        vpermb_luts.as_mut_ptr().cast::<kernels::VpermbTileLut>();
-                                    kernels::build_sf_vpermb_luts(matrices, count, luts_ptr);
-                                    if use_sf_dualport_v2 {
-                                        kernels::gfni_fold_word_tiles4_all_blocks_sf_dualport_v2(
-                                            source,
-                                            matrices.as_ptr().cast::<u64>(),
-                                            luts_ptr.cast::<u8>(),
-                                            dst.as_mut_ptr().cast::<u8>(),
-                                            count,
-                                            first,
-                                        );
-                                    } else {
-                                        kernels::gfni_fold_word_tiles4_all_blocks_sf_dualport(
-                                            source,
-                                            matrices.as_ptr().cast::<u64>(),
-                                            luts_ptr.cast::<u8>(),
-                                            dst.as_mut_ptr().cast::<u8>(),
-                                            count,
-                                            first,
-                                        );
-                                    }
+                            let batch_hybrid = Self::worker_uses_sf_hybrid(
+                                use_sf_hybrid,
+                                in_r1,
+                                r1_assist,
+                                r1c_mode,
+                                worker,
+                                workers,
+                                ab_threads,
+                                if in_r1 && r1_assist {
+                                    ab_joined.0.load(std::sync::atomic::Ordering::Relaxed)
                                 } else {
-                                    kernels::gfni_fold_word_tiles4_all_blocks_sf(
-                                        source,
-                                        matrices.as_ptr().cast::<u64>(),
-                                        dst.as_mut_ptr().cast::<u8>(),
-                                        count,
-                                        first,
-                                    );
-                                }
+                                    0
+                                },
+                                r1c_switch_at,
+                            );
+                            unsafe {
+                                kernels::gfni_fold_word_tiles4_all_blocks_sf(
+                                    source,
+                                    matrices.as_ptr().cast::<u64>(),
+                                    dst.as_mut_ptr().cast::<u8>(),
+                                    count,
+                                    first,
+                                    batch_hybrid,
+                                );
                             }
                             first = false;
                             continue;
@@ -782,6 +897,21 @@ impl RootTileCache {
                     ))]
                     if shift_free {
                         if let Some(base) = generated_base {
+                            let batch_hybrid = Self::worker_uses_sf_hybrid(
+                                use_sf_hybrid,
+                                in_r1,
+                                r1_assist,
+                                r1c_mode,
+                                worker,
+                                workers,
+                                ab_threads,
+                                if in_r1 && r1_assist {
+                                    ab_joined.0.load(std::sync::atomic::Ordering::Relaxed)
+                                } else {
+                                    0
+                                },
+                                r1c_switch_at,
+                            );
                             unsafe {
                                 kernels::gfni_fold_word_tiles4_all_blocks_sf(
                                     base,
@@ -789,6 +919,7 @@ impl RootTileCache {
                                     dst.as_mut_ptr().cast::<u8>(),
                                     1,
                                     first,
+                                    batch_hybrid,
                                 );
                             }
                             first = false;
@@ -831,45 +962,59 @@ impl RootTileCache {
         };
         static C4_FOLD_TEAM: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
-        if assist_helpers > 0 {
-            let (worker_planes, helper_planes) = planes.split_at_mut(workers * stride);
-            let (worker_active, helper_active) = active.split_at_mut(workers);
-            let assist_next = std::sync::atomic::AtomicUsize::new(0);
-            let h_planes_addr = helper_planes.as_mut_ptr() as usize;
-            let h_active_addr = helper_active.as_mut_ptr() as usize;
-            let assist_body = || {
-                let slot = assist_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if slot >= assist_helpers {
-                    return;
-                }
-                // SAFETY: `slot` is unique in `0..assist_helpers`; helper slices
-                // are disjoint from worker slices and outlive `_assist_guard`.
-                let (dst, act) = unsafe {
-                    (
-                        core::slice::from_raw_parts_mut(
-                            (h_planes_addr as *mut core::mem::MaybeUninit<u8>)
-                                .add(slot * stride),
+        if r1_assist {
+            let planes_addr = planes.as_mut_ptr() as usize;
+            let active_addr = active.as_mut_ptr() as usize;
+            let assist_body = |hid: usize| {
+                ab_joined.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let slot = workers + hid;
+                if slot < total_slots {
+                    // SAFETY: each helper gets a unique `hid` in `0..extra_helpers`
+                    // from `ASSIST_NEXT_ID`, so `slot = workers + hid` is disjoint
+                    // from `0..workers` and every other helper.
+                    unsafe {
+                        let dst = core::slice::from_raw_parts_mut(
+                            (planes_addr as *mut core::mem::MaybeUninit<u8>).add(slot * stride),
                             stride,
-                        ),
-                        &mut *(h_active_addr as *mut u8).add(slot),
-                    )
-                };
-                run_worker(workers + slot, dst, act);
+                        );
+                        let act = &mut *(active_addr as *mut u8).add(slot);
+                        run_worker(slot, dst, act);
+                    }
+                }
             };
-            let assist_ref: &(dyn Fn() + Sync) = &assist_body;
-            // SAFETY: `assist_ref` and all captured locals remain live until
-            // `_assist_guard` drops and drains every active helper.
-            let _assist_guard = unsafe { crate::r1_owner_awake::CAssistGuard::install(&assist_ref) };
-            worker_planes
-                .par_chunks_mut(stride)
-                .zip(worker_active.par_iter_mut())
-                .enumerate()
-                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
-            drop(_assist_guard);
-        } else if *C4_FOLD_TEAM
-            && crate::flat_par::team_enabled()
-            && crate::flat_par::team_ready()
-        {
+            let caller = rayon::current_thread_index();
+            let arrived = std::sync::atomic::AtomicUsize::new(0);
+            crate::r1_owner_awake::with_assist(extra_helpers, &assist_body, || {
+                rayon::broadcast(|ctx| {
+                    let worker = ctx.index();
+                    if worker < workers {
+                        unsafe {
+                            let dst = core::slice::from_raw_parts_mut(
+                                (planes_addr as *mut core::mem::MaybeUninit<u8>)
+                                    .add(worker * stride),
+                                stride,
+                            );
+                            let act = &mut *(active_addr as *mut u8).add(worker);
+                            run_worker(worker, dst, act);
+                        }
+                    }
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if Some(worker) == caller {
+                        let t0 = std::time::Instant::now();
+                        let mut spins = 0u32;
+                        while arrived.load(std::sync::atomic::Ordering::Acquire) < ctx.num_threads()
+                        {
+                            core::hint::spin_loop();
+                            spins = spins.wrapping_add(1);
+                            if spins & 63 == 0 && t0.elapsed() > std::time::Duration::from_millis(50)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            });
+        } else if *C4_FOLD_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
             let planes_addr = planes.as_mut_ptr() as usize;
             let active_addr = active.as_mut_ptr() as usize;
             crate::flat_par::team_map_reduce(
@@ -944,7 +1089,48 @@ impl RootTileCache {
             };
             static C4_RED_TEAM: std::sync::LazyLock<bool> =
                 std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_REDTEAM").is_none());
-            if *C4_RED_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            if r1_assist {
+                let next_blk = std::sync::atomic::AtomicUsize::new(0);
+                let drain_blocks = || loop {
+                    let b0 = next_blk.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+                    if b0 >= fold_blocks {
+                        break;
+                    }
+                    let b1 = (b0 + 2).min(fold_blocks);
+                    for b in b0..b1 {
+                        reduce_sf_block(b);
+                    }
+                };
+                let assist_red = |_hid: usize| {
+                    drain_blocks();
+                };
+                let caller = rayon::current_thread_index();
+                let arrived = std::sync::atomic::AtomicUsize::new(0);
+                crate::r1_owner_awake::with_assist(extra_helpers, &assist_red, || {
+                    rayon::broadcast(|ctx| {
+                        drain_blocks();
+                        arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        if Some(ctx.index()) == caller {
+                            let t0 = std::time::Instant::now();
+                            let mut spins = 0u32;
+                            while arrived.load(std::sync::atomic::Ordering::Acquire)
+                                < ctx.num_threads()
+                            {
+                                core::hint::spin_loop();
+                                spins = spins.wrapping_add(1);
+                                if spins & 63 == 0
+                                    && t0.elapsed() > std::time::Duration::from_millis(50)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                });
+            } else if *C4_RED_TEAM
+                && crate::flat_par::team_enabled()
+                && crate::flat_par::team_ready()
+            {
                 crate::flat_par::team_map_reduce(
                     fold_blocks,
                     reduce_sf_block,
@@ -1509,86 +1695,69 @@ mod indexed_weight_tests {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vbmi",
-        target_feature = "gfni"
-    ))]
     #[test]
-    fn lc_sf_dualport_matches_legacy() {
-        let mut s = 0x517c_c1b7_2722_0a95u64;
-        let mut next = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s
-        };
-        let mut src = vec![0u8; 4 * SHIFT_FREE_BLOCKS * 512];
-        for c in src.chunks_exact_mut(8) {
-            c.copy_from_slice(&next().to_le_bytes());
-        }
-        #[repr(C, align(64))]
-        struct AlignedMats([[u64; 128]; 4]);
-        let mut mats = AlignedMats([[0u64; 128]; 4]);
-        for slot in 0..4 {
-            for i in 0..128 {
-                mats.0[slot][i] = next();
+    fn sf_hybrid_split_policy_matrix() {
+        // Default env (all flags false): lin ON, r1: C OFF.
+        assert!(RootTileCache::sf_hybrid_policy(false, false, false, false));
+        assert!(!RootTileCache::sf_hybrid_policy(true, false, false, false));
+        // FLOCK_NO_LC_GFNI_HYBRID_LIN=1 disables lin without affecting r1 opt-in.
+        assert!(!RootTileCache::sf_hybrid_policy(false, false, true, false));
+        assert!(RootTileCache::sf_hybrid_policy(true, false, true, true));
+        // FLOCK_LC_GFNI_HYBRID_R1=1 opts r1 back in.
+        assert!(RootTileCache::sf_hybrid_policy(true, false, false, true));
+        // FLOCK_NO_LC_GFNI_HYBRID=1 master-disables both.
+        for is_r1 in [false, true] {
+            for no_lin in [false, true] {
+                for en_r1 in [false, true] {
+                    assert!(!RootTileCache::sf_hybrid_policy(is_r1, true, no_lin, en_r1));
+                }
             }
         }
-        let mut luts = [kernels::VpermbTileLut::ZERO; 4];
-        let mut want = vec![0u8; SHIFT_FREE_BLOCKS * 1024];
-        let mut got = vec![0u8; SHIFT_FREE_BLOCKS * 1024];
-        let mut got_v2 = vec![0u8; SHIFT_FREE_BLOCKS * 1024];
-        for count in 1..=4 {
-            for seed_zero in [true, false] {
-                if !seed_zero {
-                    for c in want.chunks_exact_mut(8) {
-                        c.copy_from_slice(&next().to_le_bytes());
-                    }
-                    got.copy_from_slice(&want);
-                    got_v2.copy_from_slice(&want);
-                } else {
-                    want.fill(0x55);
-                    got.fill(0xAA);
-                    got_v2.fill(0xCC);
-                }
-                unsafe {
-                    kernels::build_sf_vpermb_luts(&mats.0, count, luts.as_mut_ptr());
-                    kernels::gfni_fold_word_tiles4_all_blocks_sf(
-                        src.as_ptr(),
-                        mats.0.as_ptr().cast::<u64>(),
-                        want.as_mut_ptr(),
-                        count,
-                        seed_zero,
-                    );
-                    kernels::gfni_fold_word_tiles4_all_blocks_sf_dualport(
-                        src.as_ptr(),
-                        mats.0.as_ptr().cast::<u64>(),
-                        luts.as_ptr().cast::<u8>(),
-                        got.as_mut_ptr(),
-                        count,
-                        seed_zero,
-                    );
-                    kernels::gfni_fold_word_tiles4_all_blocks_sf_dualport_v2(
-                        src.as_ptr(),
-                        mats.0.as_ptr().cast::<u64>(),
-                        luts.as_ptr().cast::<u8>(),
-                        got_v2.as_mut_ptr(),
-                        count,
-                        seed_zero,
-                    );
-                }
-                assert_eq!(
-                    got, want,
-                    "lc_sf_dualport mismatch count={count} seed_zero={seed_zero}"
-                );
-                assert_eq!(
-                    got_v2, want,
-                    "lc_sf_dualport_v2 mismatch count={count} seed_zero={seed_zero}"
-                );
-            }
+    }
+
+    #[test]
+    fn o30a_r1c_adaptive_hybrid_policy_matrix() {
+        // Non-r1 (`lin`) always honors `base_hybrid` regardless of `r1c_mode`.
+        for mode in 0..=4 {
+            assert!(RootTileCache::worker_uses_sf_hybrid(true, false, false, mode, 0, 16, 0, 0, 1));
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, false, false, mode, 0, 16, 0, 0, 1));
         }
+        // `ab_w=7, c_w=9` (default 8-core split): workers 0..7 share cores with AB,
+        // workers 7..9 own Core 7 (pure C), helpers 9..17 are finished AB/owner threads.
+        for w in 0..7 {
+            // Mode 1 (auto): heterog workers stay pure while ab_joined == 0, flip once ab_joined >= 1.
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, w, 9, 7, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, w, 9, 7, 1, 1));
+            // Mode 2 (core7): heterog workers stay pure even after ab_joined >= 1.
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 2, w, 9, 7, 4, 1));
+            // Mode 3 (postab): heterog workers flip once ab_joined >= switch_at.
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 3, w, 9, 7, 1, 2));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 3, w, 9, 7, 2, 2));
+            // Mode 0 (off): always pure.
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 0, w, 9, 7, 7, 1));
+            // Mode 4 (force k=2): always hybrid.
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 4, w, 9, 7, 0, 1));
+        }
+        // Core 7 (`worker 7, 8`): auto & core7 enable k=2 immediately; postab waits for ab_joined.
+        for w in [7usize, 8] {
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, w, 9, 7, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 2, w, 9, 7, 0, 1));
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 3, w, 9, 7, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 3, w, 9, 7, 1, 1));
+        }
+        // `ab_w=8, c_w=8` (`FLOCK_ZC_R1_AB_WORKERS=8`): all 8 C workers stay pure while AB runs,
+        // then all 8 C workers + all 9 helpers immediately run k=2 once AB drains!
+        for w in 0..8 {
+            assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, w, 8, 8, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, w, 8, 8, 1, 1));
+        }
+        for h in 8..17 {
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, h, 8, 8, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 2, h, 8, 8, 0, 1));
+            assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 3, h, 8, 8, 0, 1));
+        }
+        // `ab_w=9, c_w=7`: helpers (worker >= 7) still enable k=2 even when worker < ab_threads=9.
+        assert!(RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, 7, 7, 9, 1, 1));
+        assert!(!RootTileCache::worker_uses_sf_hybrid(false, true, true, 1, 6, 7, 9, 0, 1));
     }
 }

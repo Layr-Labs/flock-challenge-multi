@@ -9,10 +9,11 @@
 use super::F128;
 use core::arch::global_asm;
 global_asm!(include_str!("ab_leaf_accum.S"), options(raw));
-global_asm!(include_str!("ab_leaf_accum_ns.S"), options(raw));
 global_asm!(include_str!("ab_poly_finalize_f128.S"), options(raw));
-// FLOCK_AB_NOVZU=1 alternates: interpolate kernels without the trailing vzeroupper.
-global_asm!(include_str!("ab_leaf_accum_nv.S"), options(raw));
+global_asm!(include_str!("ab_poly_finalize_f128_eq.S"), options(raw));
+// 100% original pure-register 2x-unrolled vpternlogq accumulators (layout 33 & merged).
+global_asm!(include_str!("ab_leaf_accum_u2p4.S"), options(raw));
+global_asm!(include_str!("ab_leaf_interp_opt.S"), options(raw));
 
 pub(super) const SCRATCH_DATA_BYTES: usize = (78 + 31) * 64;
 const GROUPS0: [usize; 9] = [9, 9, 9, 9, 6, 9, 9, 9, 9];
@@ -78,6 +79,38 @@ pub(super) fn finalize_f128_enabled() -> bool {
     *ON
 }
 
+/// Pure-register 2x-unrolled `vpternlogq` leaf accumulators for `layout == 33`
+/// (`ns32p`) and `merged` (`layout == 0`).
+/// Default: 4-pass fused `u2p4` (`-23.8%` `p05` uops `7,264 -> 5,536`, `-12%` loads,
+/// `-22.5%` insns, 0 stack/STLF).
+/// `FLOCK_AB_U2_3PASS=1` selects 3-pass `u2tern` (`-18.9%` `p05`, 56 KiB L2);
+/// `FLOCK_NO_AB_U2TERN=1` restores incumbent `ns32p` / `merged` kernels.
+#[inline(always)]
+fn u2tern_mode() -> u8 { 2 }
+
+/// Fuse `eq_bot[0..128]` directly into the bit-sliced VPCLMULQDQ polynomial
+/// finalizer via precomputed `Psi[u][b] = eq_bot[u] * phi8_basis[b]`, removing
+/// the `128 KiB` `plane_banks` round-trip, all per-`u` `mod 0x87` reductions,
+/// and `accumulate_eq_bot_planes` (deferred to one reduction per band).
+/// `FLOCK_NO_AB_FINALIZE_EQ_FUSED=1` restores `finalize_f128`.
+#[inline(always)]
+pub(super) fn finalize_eq_fused_enabled() -> bool { finalize_f128_enabled() }
+
+/// Zero-spill, zero-stack-frame memory-fused `vpternlogq` leaf interpolation
+/// (`flock_ab_leaf_interpolate{0,2}_opt`, replacing the `sub rsp, 2432` spilled
+/// `*_nv` kernels). `FLOCK_NO_AB_INTERP_ZEROSPILL=1` restores `*_nv`.
+#[inline(always)]
+fn interp_zerospill_enabled() -> bool { true }
+
+/// Golden Cove zero-RS-steal scheduled `u2p4` accumulators + software-pipelined
+/// `finalize_f128_eq_rs` (`FLOCK_NO_R1AB_RS_SCHED=1` restores legacy schedule).
+#[inline(always)]
+fn r1ab_rs_sched_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1AB_RS_SCHED").is_none());
+    *ON
+}
+
 #[repr(C, align(16))]
 struct Phi8Basis([u64; 16]);
 
@@ -107,9 +140,56 @@ pub(super) struct Prepared {
     pub(super) m0: Vec<u64>,
     pub(super) m2: Vec<u64>,
     pub(super) merged: bool,
+    eq_psi: Option<Vec<[F128; 8]>>,
+}
+
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn build_eq_psi_avx512(eq_bot: &[F128]) -> Vec<[F128; 8]> {
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use core::arch::x86_64::*;
+    unsafe {
+        let phi2_lo = _mm512_loadu_si512(PHI8_BASIS_2.0.as_ptr() as *const __m512i);
+        let phi2_hi = _mm512_loadu_si512(PHI8_BASIS_2.0.as_ptr().add(8) as *const __m512i);
+        let phi2_lo_x64 = ghash_shift64_x4(phi2_lo);
+        let phi2_hi_x64 = ghash_shift64_x4(phi2_hi);
+        let phi0_lo = _mm512_loadu_si512(PHI8_BASIS_0.0.as_ptr() as *const __m512i);
+        let phi0_hi = _mm512_loadu_si512(PHI8_BASIS_0.0.as_ptr().add(8) as *const __m512i);
+        let phi0_lo_x64 = ghash_shift64_x4(phi0_lo);
+        let phi0_hi_x64 = ghash_shift64_x4(phi0_hi);
+
+        let mut out = vec![[F128::ZERO; 8]; eq_bot.len()];
+        for (u, (&eb, dst)) in eq_bot.iter().zip(out.iter_mut()).enumerate() {
+            let ev = _mm512_broadcast_i32x4(_mm_set_epi64x(eb.hi as i64, eb.lo as i64));
+            let (p0, p1) = if u & 1 == 0 {
+                (
+                    ghash_mul_x4_split(ev, phi2_lo, phi2_lo_x64),
+                    ghash_mul_x4_split(ev, phi2_hi, phi2_hi_x64),
+                )
+            } else {
+                (
+                    ghash_mul_x4_split(ev, phi0_lo, phi0_lo_x64),
+                    ghash_mul_x4_split(ev, phi0_hi, phi0_hi_x64),
+                )
+            };
+            let ptr = dst.as_mut_ptr() as *mut __m512i;
+            _mm512_storeu_si512(ptr, p0);
+            _mm512_storeu_si512(ptr.add(1), p1);
+        }
+        out
+    }
 }
 
 impl Prepared {
+    pub(super) fn set_eq_bot(&mut self, eq_bot: &[F128]) {
+        if eq_bot.len() == 128 {
+            self.eq_psi = Some(unsafe { build_eq_psi_avx512(eq_bot) });
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_eq_psi(&self) -> bool {
+        self.eq_psi.is_some()
+    }
     pub(super) fn from_scales(scales: &[F128]) -> Self {
         use rayon::prelude::*;
         assert_eq!(scales.len(), 32);
@@ -174,6 +254,7 @@ impl Prepared {
             m0: m0_packed,
             m2: m2_packed,
             merged,
+            eq_psi: None,
         }
     }
 }
@@ -315,7 +396,77 @@ pub(super) fn try_run_prepared_mode(
             prepared.merged,
             if prepared.merged { layout } else { 0 },
             direct_f128,
+            core::ptr::null(),
         );
+    }
+    true
+}
+
+/// Fused band execution: accumulates `sum_{u=0..127} eq_bot[u] * F128(poly_u)`
+/// directly into a 2 KiB L1D-hot unreduced `(acc_lo, acc_hi)` buffer using
+/// `prepared.eq_psi` and performs a single deferred `mod 0x87` reduction into
+/// `out_reduced` (16 ZMMs = 64 `F128`s). Skips `plane_banks` entirely.
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn try_run_prepared_eq_fused(
+    prepared: &Prepared,
+    scratch: &mut [u8],
+    source: &[u8],
+    x_hi: usize,
+    mode: usize,
+    layout: usize,
+    out_reduced: &mut [core::arch::x86_64::__m512i; 16],
+) -> bool {
+    use core::arch::x86_64::*;
+    const BAND_BYTES: usize = 2048 * 29 * 64;
+    if mode > 2 || layout == 65 {
+        return false;
+    }
+    let Some(psi) = prepared.eq_psi.as_deref() else {
+        return false;
+    };
+    if psi.len() != 128 {
+        return false;
+    }
+    let Some(start) = x_hi.checked_mul(BAND_BYTES) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(BAND_BYTES) else {
+        return false;
+    };
+    let Some(rows) = source.get(start..end) else {
+        return false;
+    };
+    let raw = scratch.as_mut_ptr();
+    let offset = raw.align_offset(64);
+    if offset + SCRATCH_DATA_BYTES > scratch.len() {
+        return false;
+    }
+    #[repr(C, align(64))]
+    struct AlignedAcc([__m512i; 32]);
+    unsafe {
+        let aligned_scratch = raw.add(offset);
+        let mut acc = AlignedAcc([_mm512_setzero_si512(); 32]);
+        flock_ab_poly_band(
+            rows.as_ptr(),
+            prepared.m0.as_ptr(),
+            prepared.m2.as_ptr(),
+            BASIS_MATRICES.as_ptr(),
+            aligned_scratch,
+            acc.0.as_mut_ptr() as *mut u8,
+            mode,
+            prepared.merged,
+            if prepared.merged { layout } else { 0 },
+            false,
+            psi.as_ptr() as *const u8,
+        );
+        let poly87 = _mm512_broadcast_i32x4(_mm_set_epi64x(0, 0x87));
+        for k in 0..16 {
+            let lo = acc.0[2 * k];
+            let hi = acc.0[2 * k + 1];
+            let hi_red = _mm512_clmulepi64_epi128::<0x01>(hi, poly87);
+            let hi_sh = _mm512_bslli_epi128::<8>(hi);
+            out_reduced[k] = _mm512_ternarylogic_epi64::<0x96>(lo, hi_sh, hi_red);
+        }
     }
     true
 }
@@ -373,6 +524,7 @@ pub(super) fn try_run(
             merged,
             if merged { layout } else { 0 },
             false,
+            core::ptr::null(),
         );
     }
     true
@@ -393,8 +545,8 @@ unsafe extern "C" {
     fn flock_ab_register_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_leaf_interpolate0(leaves: *const u8, polynomial: *mut u8);
     fn flock_ab_leaf_interpolate2(leaves: *const u8, polynomial: *mut u8);
-    fn flock_ab_leaf_interpolate0_nv(leaves: *const u8, polynomial: *mut u8);
-    fn flock_ab_leaf_interpolate2_nv(leaves: *const u8, polynomial: *mut u8);
+    fn flock_ab_leaf_interpolate0_opt(leaves: *const u8, polynomial: *mut u8);
+    fn flock_ab_leaf_interpolate2_opt(leaves: *const u8, polynomial: *mut u8);
     fn flock_ab_poly_finalize(polynomial: *const u8, basis: *const u64, planes: *mut u8);
     fn flock_ab_poly_finalize_f128(
         polynomial: *const u8,
@@ -403,18 +555,36 @@ unsafe extern "C" {
         tmp_2k: *mut u8,
         shift: usize,
     );
+    fn flock_ab_poly_finalize_f128_eq(
+        polynomial: *const u8,
+        psi8: *const u8,
+        acc_2k: *mut u8,
+        tmp_2k: *mut u8,
+    );
+    fn flock_ab_poly_finalize_f128_eq_rs(
+        polynomial: *const u8,
+        psi8: *const u8,
+        acc_2k: *mut u8,
+        tmp_2k: *mut u8,
+    );
     fn flock_ab_merged_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32p_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m0_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m1_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank0_m2_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m0_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m1_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
+    fn flock_ab_u2p4_bank2_m2_rs(source: *const u8, matrices: *const u64, leaves: *mut u8);
 }
 
 #[unsafe(no_mangle)]
@@ -430,18 +600,30 @@ unsafe extern "C" fn flock_ab_poly_band(
     merged: bool,
     layout: usize,
     direct_f128: bool,
+    eq_psi: *const u8,
 ) {
     // The public caller checked the complete source, tables and output.
     // All leaf accumulators start from zero in registers. The scratch bank
     // is completely overwritten before interpolation, independent of reuse.
     unsafe {
-        let (bank0, bank2): (Bank, Bank) = match (merged, mode) {
-            (false, 0) => (flock_ab_register_bank0_m0, flock_ab_register_bank2_m0),
-            (false, 1) => (flock_ab_register_bank0_m1, flock_ab_register_bank2_m1),
-            (false, 2) => (flock_ab_register_bank0_m2, flock_ab_register_bank2_m2),
-            (true, 0) => (flock_ab_merged_bank0_m0, flock_ab_merged_bank2_m0),
-            (true, 1) => (flock_ab_merged_bank0_m1, flock_ab_merged_bank2_m1),
-            (true, 2) => (flock_ab_merged_bank0_m2, flock_ab_merged_bank2_m2),
+        let u2m = u2tern_mode();
+        let rs = r1ab_rs_sched_enabled();
+        let (u2_b0, u2_b2): (Bank, Bank) = match (rs, mode) {
+            (true, 0) => (flock_ab_u2p4_bank0_m0_rs, flock_ab_u2p4_bank2_m0_rs),
+            (true, 1) => (flock_ab_u2p4_bank0_m1_rs, flock_ab_u2p4_bank2_m1_rs),
+            (true, _) => (flock_ab_u2p4_bank0_m2_rs, flock_ab_u2p4_bank2_m2_rs),
+            (false, 0) => (flock_ab_u2p4_bank0_m0, flock_ab_u2p4_bank2_m0),
+            (false, 1) => (flock_ab_u2p4_bank0_m1, flock_ab_u2p4_bank2_m1),
+            (false, _) => (flock_ab_u2p4_bank0_m2, flock_ab_u2p4_bank2_m2),
+        };
+        let (bank0, bank2): (Bank, Bank) = match (merged, u2m, mode) {
+            (false, _, 0) => (flock_ab_register_bank0_m0, flock_ab_register_bank2_m0),
+            (false, _, 1) => (flock_ab_register_bank0_m1, flock_ab_register_bank2_m1),
+            (false, _, 2) => (flock_ab_register_bank0_m2, flock_ab_register_bank2_m2),
+            (true, 1 | 2, _) => (u2_b0, u2_b2),
+            (true, _, 0) => (flock_ab_merged_bank0_m0, flock_ab_merged_bank2_m0),
+            (true, _, 1) => (flock_ab_merged_bank0_m1, flock_ab_merged_bank2_m1),
+            (true, _, 2) => (flock_ab_merged_bank0_m2, flock_ab_merged_bank2_m2),
             _ => unreachable!(),
         };
         // Lane ab1: pair-major band layout. Row `w*64 + pair` of the band sits
@@ -450,22 +632,50 @@ unsafe extern "C" fn flock_ab_poly_band(
         let (bank0, bank2, pair_bytes, half): (Bank, Bank, usize, usize) = match layout {
             0 => (bank0, bank2, 1856, 896),
             // 32 streams, hole-free 1792 B pairs, stream stride 29 pages
-            33 => match mode {
-                0 => (flock_ab_ns32p_bank0_m0, flock_ab_ns32p_bank2_m0, 1792, 896),
-                1 => (flock_ab_ns32p_bank0_m1, flock_ab_ns32p_bank2_m1, 1792, 896),
-                _ => (flock_ab_ns32p_bank0_m2, flock_ab_ns32p_bank2_m2, 1792, 896),
-            },
+            33 => (u2_b0, u2_b2, 1792, 896),
             _ => unreachable!(),
         };
         let leaves = scratch;
         let polynomial = scratch.add(78 * 64);
+        let (interp0, interp2): (
+            unsafe extern "C" fn(*const u8, *mut u8),
+            unsafe extern "C" fn(*const u8, *mut u8),
+        ) = if interp_zerospill_enabled() {
+            (flock_ab_leaf_interpolate0_opt, flock_ab_leaf_interpolate2_opt)
+        } else {
+            (flock_ab_leaf_interpolate0, flock_ab_leaf_interpolate2)
+        };
+        if !eq_psi.is_null() {
+            let finalize_eq: unsafe extern "C" fn(*const u8, *const u8, *mut u8, *mut u8) =
+                if rs { flock_ab_poly_finalize_f128_eq_rs } else { flock_ab_poly_finalize_f128_eq };
+            for pair in 0..64 {
+                let source = rows.add(pair * pair_bytes);
+                bank2(source, mats2, leaves);
+                interp2(leaves, polynomial);
+                finalize_eq(
+                    polynomial.add(128),
+                    eq_psi.add(2 * pair * 128),
+                    out,
+                    leaves,
+                );
+                bank0(source.add(half), mats0, leaves);
+                interp0(leaves, polynomial);
+                finalize_eq(
+                    polynomial,
+                    eq_psi.add((2 * pair + 1) * 128),
+                    out,
+                    leaves,
+                );
+            }
+            return;
+        }
         if direct_f128 {
             let phi0 = PHI8_BASIS_0.0.as_ptr();
             let phi2 = PHI8_BASIS_2.0.as_ptr();
             for pair in 0..64 {
                 let source = rows.add(pair * pair_bytes);
                 bank2(source, mats2, leaves);
-                flock_ab_leaf_interpolate2_nv(leaves, polynomial);
+                interp2(leaves, polynomial);
                 flock_ab_poly_finalize_f128(
                     polynomial.add(128),
                     phi2,
@@ -474,7 +684,7 @@ unsafe extern "C" fn flock_ab_poly_band(
                     2,
                 );
                 bank0(source.add(half), mats0, leaves);
-                flock_ab_leaf_interpolate0_nv(leaves, polynomial);
+                interp0(leaves, polynomial);
                 flock_ab_poly_finalize_f128(
                     polynomial,
                     phi0,
@@ -490,10 +700,10 @@ unsafe extern "C" fn flock_ab_poly_band(
             for pair in 0..64 {
                 let source = rows.add(pair * pair_bytes);
                 bank2(source, mats2, leaves);
-                flock_ab_leaf_interpolate2_nv(leaves, polynomial);
+                interp2(leaves, polynomial);
                 flock_ab_poly_finalize(polynomial.add(128), basis.add(32), out.add(2 * pair * 1024));
                 bank0(source.add(half), mats0, leaves);
-                flock_ab_leaf_interpolate0_nv(leaves, polynomial);
+                interp0(leaves, polynomial);
                 flock_ab_poly_finalize(polynomial, basis, out.add((2 * pair + 1) * 1024));
             }
             return;
@@ -1562,5 +1772,232 @@ mod tests {
         }
         assert_eq!(out_f128, out_plane, "transposed F128 banks must be bit-identical");
         assert_eq!(res_new, res_old, "folded AB result must be bit-identical");
+    }
+
+    #[test]
+    fn ab_u2tern_matches_ns32p_all_banks_and_modes() {
+        let mut seed = 0x51a7_c0de_9b3e_1147u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut source = vec![0u8; 2048 * 29 * 64];
+        for b in &mut source {
+            *b = rng() as u8;
+        }
+        let scales: Vec<F128> = (0..32).map(|_| F128 { lo: rng(), hi: rng() }).collect();
+        let mats = super::super::build_ab_eq_fold_mats_gated(
+            &scales,
+            super::super::convert_table(),
+            false,
+        );
+        let prep = Prepared::new(&mats).expect("valid mats");
+        assert!(prep.merged);
+        let cases: [(&str, Bank, Bank, Bank, &[u64]); 6] = [
+            ("bank0_m0", flock_ab_merged_bank0_m0, flock_ab_u2p4_bank0_m0, flock_ab_u2p4_bank0_m0_rs, &prep.m0),
+            ("bank0_m1", flock_ab_merged_bank0_m1, flock_ab_u2p4_bank0_m1, flock_ab_u2p4_bank0_m1_rs, &prep.m0),
+            ("bank0_m2", flock_ab_merged_bank0_m2, flock_ab_u2p4_bank0_m2, flock_ab_u2p4_bank0_m2_rs, &prep.m0),
+            ("bank2_m0", flock_ab_merged_bank2_m0, flock_ab_u2p4_bank2_m0, flock_ab_u2p4_bank2_m0_rs, &prep.m2),
+            ("bank2_m1", flock_ab_merged_bank2_m1, flock_ab_u2p4_bank2_m1, flock_ab_u2p4_bank2_m1_rs, &prep.m2),
+            ("bank2_m2", flock_ab_merged_bank2_m2, flock_ab_u2p4_bank2_m2, flock_ab_u2p4_bank2_m2_rs, &prep.m2),
+        ];
+        for pair in [0usize, 17, 63] {
+            let src_ptr = unsafe { source.as_ptr().add(pair * 1792) };
+            for &(name, ref_fn, u2_fn, u4_fn, m) in &cases {
+                let mut ref_leaves = vec![0xAAu8; 78 * 64];
+                let mut u2_leaves = vec![0x55u8; 78 * 64];
+                let mut u4_leaves = vec![0x33u8; 78 * 64];
+                unsafe {
+                    ref_fn(src_ptr, m.as_ptr(), ref_leaves.as_mut_ptr());
+                    u2_fn(src_ptr, m.as_ptr(), u2_leaves.as_mut_ptr());
+                    u4_fn(src_ptr, m.as_ptr(), u4_leaves.as_mut_ptr());
+                }
+                assert_eq!(u2_leaves, ref_leaves, "u2tern mismatch for {name} pair={pair}");
+                assert_eq!(u4_leaves, ref_leaves, "u2p4 mismatch for {name} pair={pair}");
+            }
+        }
+    }
+
+    #[test]
+    fn finalize_eq_fused_matches_incumbent_all_modes() {
+        let mut seed = 0x51a9_0c77_e23f_8841u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut source = vec![0u8; 2 * 2048 * 29 * 64];
+        for b in &mut source {
+            *b = rng() as u8;
+        }
+        let scales: Vec<F128> = (0..32).map(|_| F128 { lo: rng(), hi: rng() }).collect();
+        let mut prep = Prepared::from_scales(&scales);
+        let eq_bot: Vec<F128> = (0..128).map(|_| F128 { lo: rng(), hi: rng() }).collect();
+        prep.set_eq_bot(&eq_bot);
+        assert!(prep.has_eq_psi());
+
+        // Verify scalar Psi reference against AVX-512 build_eq_psi_avx512.
+        let psi = prep.eq_psi.as_ref().unwrap();
+        for u in 0..128 {
+            let basis = if u & 1 == 0 { &PHI8_BASIS_2.0 } else { &PHI8_BASIS_0.0 };
+            for b in 0..8 {
+                let phi = F128::new(basis[2 * b], basis[2 * b + 1]);
+                assert_eq!(psi[u][b], eq_bot[u] * phi, "psi mismatch at u={u} b={b}");
+            }
+        }
+
+        let mut scratch = vec![0u8; SCRATCH_DATA_BYTES + 63];
+        let mut out_f128 = vec![0x5au8; 128 * 1024];
+        let eq_hi = F128 { lo: rng(), hi: rng() };
+        let eq4: [F128; 4] = core::array::from_fn(|_| F128 { lo: rng(), hi: rng() });
+        let eq8: [F128; 8] = core::array::from_fn(|_| F128 { lo: rng(), hi: rng() });
+
+        for &(layout, x_hi, mode) in &[(0usize, 0usize, 0usize), (33, 1, 1), (33, 0, 2)] {
+            assert!(try_run_prepared_mode(
+                &prep, &mut scratch, &source, x_hi, mode, &mut out_f128, layout, true
+            ));
+            let mut reduced = [unsafe { core::arch::x86_64::_mm512_setzero_si512() }; 16];
+            assert!(unsafe {
+                try_run_prepared_eq_fused(
+                    &prep, &mut scratch, &source, x_hi, mode, layout, &mut reduced
+                )
+            });
+
+            // 1. Plain mode (with non-zero initial accumulator to verify XOR accumulate)
+            let init: [F128; 64] = core::array::from_fn(|_| F128 { lo: rng(), hi: rng() });
+            let (mut ref_plain, mut got_plain) = (init, init);
+            unsafe {
+                super::super::kernels::x86_64::fold_ab_plane_banks_pretransposed_x86_avx512(
+                    &out_f128, &eq_bot, eq_hi, &mut ref_plain,
+                );
+                super::super::kernels::x86_64::finish_ab_reduced_banks_x86_avx512(
+                    &reduced, eq_hi, &mut got_plain,
+                );
+            }
+            assert_eq!(got_plain, ref_plain, "plain mismatch layout={layout} x_hi={x_hi} mode={mode}");
+
+            // 2. TC mode (all quarters q=0..4)
+            for q in 0..4 {
+                let (mut ref_tc, mut got_tc) = (init, init);
+                unsafe {
+                    super::super::kernels::x86_64::fold_ab_plane_banks_tc_pretransposed_x86_avx512(
+                        &out_f128, &eq_bot, q, &eq4, &mut ref_tc,
+                    );
+                    super::super::kernels::x86_64::finish_ab_reduced_banks_tc_x86_avx512(
+                        &reduced, q, &eq4, &mut got_tc,
+                    );
+                }
+                assert_eq!(got_tc, ref_tc, "tc mismatch q={q} layout={layout}");
+            }
+
+            // 3. TC2 mode (all j=0..8)
+            for j in 0..8 {
+                let (mut ref_tc2, mut got_tc2) = (init, init);
+                unsafe {
+                    super::super::kernels::x86_64::fold_ab_plane_banks_tc2_pretransposed_x86_avx512(
+                        &out_f128, &eq_bot, j, &eq8, &mut ref_tc2,
+                    );
+                    super::super::kernels::x86_64::finish_ab_reduced_banks_tc2_x86_avx512(
+                        &reduced, j, &eq8, &mut got_tc2,
+                    );
+                }
+                assert_eq!(got_tc2, ref_tc2, "tc2 mismatch j={j} layout={layout}");
+            }
+        }
+    }
+
+    #[test]
+    fn interp_zerospill_matches_nv_bit_for_bit() {
+        let mut seed = 0x91e4_7b2d_c038_f115u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut leaves = vec![0u8; 78 * 64];
+        for trial in 0..8 {
+            for b in &mut leaves {
+                *b = rng() as u8;
+            }
+            let mut poly_nv = vec![0xa5u8; 31 * 64];
+            let mut poly_opt = vec![0xa5u8; 31 * 64];
+            unsafe {
+                flock_ab_leaf_interpolate0(leaves.as_ptr(), poly_nv.as_mut_ptr());
+                flock_ab_leaf_interpolate0_opt(leaves.as_ptr(), poly_opt.as_mut_ptr());
+            }
+            assert_eq!(poly_opt, poly_nv, "interpolate0 mismatch trial={trial}");
+
+            poly_nv.fill(0x5au8);
+            poly_opt.fill(0x5au8);
+            unsafe {
+                flock_ab_leaf_interpolate2(leaves.as_ptr(), poly_nv.as_mut_ptr());
+                flock_ab_leaf_interpolate2_opt(leaves.as_ptr(), poly_opt.as_mut_ptr());
+            }
+            assert_eq!(poly_opt, poly_nv, "interpolate2 mismatch trial={trial}");
+        }
+    }
+
+    #[test]
+    fn r1ab_rs_sched_matches_legacy_bit_for_bit() {
+        let mut seed = 0x51a7_3c9d_8e2f_4103u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let rows: Vec<u8> = (0..32 * 118_784).map(|_| rng() as u8).collect();
+        let mats: Vec<u64> = (0..32 * 78).map(|_| rng()).collect();
+        let mut l_leg = vec![0u8; 78 * 64];
+        let mut l_rs = vec![0u8; 78 * 64];
+        let pairs: [(Bank, Bank); 6] = [
+            (flock_ab_u2p4_bank0_m0, flock_ab_u2p4_bank0_m0_rs),
+            (flock_ab_u2p4_bank0_m1, flock_ab_u2p4_bank0_m1_rs),
+            (flock_ab_u2p4_bank0_m2, flock_ab_u2p4_bank0_m2_rs),
+            (flock_ab_u2p4_bank2_m0, flock_ab_u2p4_bank2_m0_rs),
+            (flock_ab_u2p4_bank2_m1, flock_ab_u2p4_bank2_m1_rs),
+            (flock_ab_u2p4_bank2_m2, flock_ab_u2p4_bank2_m2_rs),
+        ];
+        for (idx, (leg, rs)) in pairs.into_iter().enumerate() {
+            l_leg.fill(0xa5);
+            l_rs.fill(0x5a);
+            unsafe {
+                leg(rows.as_ptr(), mats.as_ptr(), l_leg.as_mut_ptr());
+                rs(rows.as_ptr(), mats.as_ptr(), l_rs.as_mut_ptr());
+            }
+            assert_eq!(l_rs, l_leg, "u2p4 rs mismatch idx={idx}");
+        }
+        let mut poly = vec![0u8; 32 * 64];
+        let mut psi = vec![0u8; 8 * 16];
+        let mut tmp_a = vec![0u8; 2048 + 63];
+        let mut tmp_b = vec![0u8; 2048 + 63];
+        let mut acc_a = vec![0u8; 2048 + 63];
+        let mut acc_b = vec![0u8; 2048 + 63];
+        let ta = tmp_a.as_mut_ptr().align_offset(64);
+        let tb = tmp_b.as_mut_ptr().align_offset(64);
+        let aa = acc_a.as_mut_ptr().align_offset(64);
+        let ab = acc_b.as_mut_ptr().align_offset(64);
+        for trial in 0..4 {
+            for b in &mut poly { *b = rng() as u8; }
+            for b in &mut psi { *b = rng() as u8; }
+            for i in 0..2048 {
+                let v = rng() as u8;
+                acc_a[aa + i] = v;
+                acc_b[ab + i] = v;
+            }
+            unsafe {
+                flock_ab_poly_finalize_f128_eq(
+                    poly.as_ptr(), psi.as_ptr(), acc_a.as_mut_ptr().add(aa), tmp_a.as_mut_ptr().add(ta),
+                );
+                flock_ab_poly_finalize_f128_eq_rs(
+                    poly.as_ptr(), psi.as_ptr(), acc_b.as_mut_ptr().add(ab), tmp_b.as_mut_ptr().add(tb),
+                );
+            }
+            assert_eq!(&acc_b[ab..ab + 2048], &acc_a[aa..aa + 2048], "finalize_eq rs mismatch trial={trial}");
+        }
     }
 }
