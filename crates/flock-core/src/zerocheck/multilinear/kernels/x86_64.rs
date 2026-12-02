@@ -1731,6 +1731,40 @@ unsafe fn fold32_oct_regs_to_4(
     }
 }
 
+/// Interpolate at the eight Boolean corners. The eight equality weights sum
+/// to one, so the corner at zero can be added directly after the seven
+/// weighted differences have been reduced.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline(always)]
+unsafe fn fold32_oct_barycentric(
+    x: [core::arch::x86_64::__m512i; 8],
+    weights: &[core::arch::x86_64::__m512i; 7],
+    mixed_weights: &[core::arch::x86_64::__m512i; 7],
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    unsafe {
+        let product = |i: usize| {
+            let d = _mm512_xor_si512(x[0], x[i + 1]);
+            let mixed = _mm512_xor_si512(d, _mm512_shuffle_epi32::<0x4e>(d));
+            WideGhashX4 {
+                lo: _mm512_clmulepi64_epi128::<0x00>(d, weights[i]),
+                hi: _mm512_clmulepi64_epi128::<0x11>(d, weights[i]),
+                mid: _mm512_clmulepi64_epi128::<0x00>(mixed, mixed_weights[i]),
+            }
+        };
+        let mut acc = product(0);
+        for i in [1, 3, 5] {
+            let p = product(i);
+            let q = product(i + 1);
+            acc.lo = _mm512_ternarylogic_epi64::<0x96>(acc.lo, p.lo, q.lo);
+            acc.hi = _mm512_ternarylogic_epi64::<0x96>(acc.hi, p.hi, q.hi);
+            acc.mid = _mm512_ternarylogic_epi64::<0x96>(acc.mid, p.mid, q.mid);
+        }
+        acc.mid = _mm512_ternarylogic_epi64::<0x96>(acc.mid, acc.lo, acc.hi);
+        _mm512_xor_si512(x[0], acc.reduce_lanes())
+    }
+}
+
 /// Deeper-cascade plain level: folds `X_a, X_b, X_c` of octet-layout inputs
 /// (eight inputs per output) and accumulates the next round's message plus its
 /// deferred quadratic exactly like [`fold2_and_message_lookahead_defer_wtab_x86`]
@@ -1763,6 +1797,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
     const OUT_LM: bool,
     const B7: bool,
     const A31: bool,
+    const KARA: bool,
 >(
     a_in: *const F128,
     b_in: *const F128,
@@ -1793,6 +1828,25 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
             bc(rb * rc),
             bc(ra * rb * rc),
         ];
+        let weights = if KARA {
+            core::array::from_fn(|i| {
+                let corner = i + 1;
+                let coordinate = |bit: usize, v: F128| {
+                    if (corner & (1usize << bit)) != 0usize { v } else { F128::ONE + v }
+                };
+                bc(coordinate(0, ra) * coordinate(1, rb) * coordinate(2, rc))
+            })
+        } else {
+            [_mm512_setzero_si512(); 7]
+        };
+        let mixed = weights.map(|w| _mm512_xor_si512(w, _mm512_shuffle_epi32::<0x4e>(w)));
+        let fold = |x| {
+            if KARA {
+                fold32_oct_barycentric(x, &weights, &mixed)
+            } else {
+                fold32_oct_regs_to_4(x, &r)
+            }
+        };
         let mut acc = [WideGhashX4::zero(); 8];
         let wt_ptr = wt.as_ptr();
         const PF_OFF: usize = 2 * ZC_TAIL_PF_TILES * 64 * core::mem::size_of::<F128>();
@@ -1815,7 +1869,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                     let x: [__m512i; 8] = core::array::from_fn(|j| {
                         if j == 7 { z7 } else { _mm512_loadu_si512(p.add(4 * j).cast::<__m512i>()) }
                     });
-                    fold32_oct_regs_to_4(x, &r)
+                    fold(x)
                 };
                 let (oa0, oa1, oa2, oa3) = if A31 {
                     let z7 = a31_unpack(a_src.add(112));
@@ -1837,7 +1891,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                         _mm_prefetch(pb.wrapping_add(64 * (step * k + j)), _MM_HINT_T0);
                     }
                     if B7 {
-                        fold32_oct_regs_to_4(b7_unpack(b_src.add(28 * k), kv, kv6, kv7), &r)
+                        fold(b7_unpack(b_src.add(28 * k), kv, kv6, kv7))
                     } else {
                         fold32_oct_to_4(b_src.add(32 * k), &r)
                     }
@@ -10539,10 +10593,10 @@ mod r4_canonical_pair_tests {
                 let mut bo = vec![F128::ZERO; 2 * lo];
                 let sums = unsafe {
                     if b7 {
-                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, true, false>(
+                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, true, false, false>(
                             a.as_ptr(), b7_ref.as_ptr(), ao.as_mut_ptr(), bo.as_mut_ptr(), rho, lo, &wt, &kc)
                     } else {
-                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, false, false>(
+                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, false, false, false>(
                             a.as_ptr(), b.as_ptr(), ao.as_mut_ptr(), bo.as_mut_ptr(), rho, lo, &wt, &kc)
                     }
                 };
