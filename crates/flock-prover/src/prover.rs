@@ -1067,9 +1067,15 @@ pub fn prove_fast_core_with_codeword<Ch: Challenger>(
 fn build_root_source(
     z_packed: &mut Vec<F128>,
     k_log: usize,
-    plan: Option<&'static lincheck::LinearFoldPlan>,
+    circuit: &dyn lincheck::LincheckCircuit,
     ab_inner: &mut zerocheck::univariate_skip_optimized::Round1AbInner,
 ) -> Option<std::sync::Arc<lincheck::RootFoldSource>> {
+    let plan = circuit.root_fold_plan();
+    let new_source = |z: &[F128], plan| {
+        let reconstruct = (circuit.n_cols() == 1 << k_log)
+            .then(|| circuit.root_reconstruct()).flatten();
+        lincheck::RootFoldSource::with_reconstruct(z, k_log, plan, reconstruct)
+    };
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -1091,7 +1097,7 @@ fn build_root_source(
             // This buffer is dense: no stale registration may shadow it.
             flock_core::pcs::elided_z::forget(z_packed.as_ptr() as usize, z_packed.len());
             return plan.map(|plan| {
-                let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+                let source = new_source(z_packed, plan);
                 if let Some(tiles) = ab_inner.take_witness_root_tiles() {
                     source.install_witness_root_tiles(z_packed, tiles);
                 }
@@ -1110,7 +1116,7 @@ fn build_root_source(
             TileRegen::owned(tiles.take().expect("elided z keeps its tiles")).materialize(z_packed);
         }
         flock_core::rstrace::ev("br:eligible", 0);
-        let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+        let source = new_source(z_packed, plan);
         flock_core::rstrace::ev("br:new", 0);
         let mut installed = false;
         if let Some(tiles) = tiles {
@@ -1143,7 +1149,7 @@ fn build_root_source(
     )))]
     {
         plan.map(|plan| {
-            let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+            let source = new_source(z_packed, plan);
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1265,7 +1271,7 @@ fn prove_fast_core_with_codeword_inner<Ch: Challenger>(
         build_root_source(
             &mut z_packed,
             r1cs.k_log,
-            lincheck_circuit.root_fold_plan(),
+            lincheck_circuit,
             &mut ab_inner,
         )
     } else {

@@ -6,7 +6,6 @@ struct FoldWeights {
     sum: [V16; 64],
 }
 impl FoldWeights {
-    #[cfg(test)]
     fn new(w: &[flock_core::field::F128; 64]) -> Box<Self> {
         unsafe {
             Box::new(Self {
@@ -438,6 +437,34 @@ unsafe fn generate_folded(init: u64, tile: usize, pair: usize, w: &FoldWeights, 
         let input = prepare16(init, base);
         recompute_folded16(&input, w, out);
     }
+}
+
+/// Generate exactly four adjacent L1 message rows per SIMD batch. The two
+/// halves of each compression are the same dot products as the tile fold.
+pub(crate) fn row_folder(init: u64, w: &[flock_core::field::F128; 64]) -> flock_core::pcs::elided_z::Fold64Rows {
+    let weights = FoldWeights::new(w);
+    Box::new(move |row, out| {
+        assert!(row.is_multiple_of(4) && out.len().is_multiple_of(32));
+        assert!(row <= 1 << 16 && out.len() / 8 <= (1 << 16) - row);
+        for (batch, chunk) in out.chunks_exact_mut(32).enumerate() {
+            // SAFETY: these are the sixteen canonical compressions of the
+            // four rows. The fold initializes all eight output vectors.
+            unsafe {
+                let input = prepare16_fused::prepare::<false>(init, 4 * row + 16 * batch);
+                let mut folded = core::mem::MaybeUninit::<[V16; 8]>::uninit();
+                recompute_folded16(&input, &weights, folded.as_mut_ptr().cast());
+                let folded = folded.assume_init();
+                let low = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+                let high = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+                for group in 0..4 {
+                    let dst = chunk.as_mut_ptr().add(8 * group).cast::<V16>();
+                    let (a, b) = (folded[group], folded[4 + group]);
+                    _mm512_storeu_si512(dst, _mm512_permutex2var_epi64(a, low, b));
+                    _mm512_storeu_si512(dst.add(1), _mm512_permutex2var_epi64(a, high, b));
+                }
+            }
+        }
+    })
 }
 #[cfg(test)]
 #[repr(C, align(64))]

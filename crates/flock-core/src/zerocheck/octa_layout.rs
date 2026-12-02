@@ -17,6 +17,39 @@
 //!   ([`B_KNOWN_ONES`]); such a qword is all ones in every octa and is not
 //!   stored.
 
+/// Keep full streaming leaves until the drain. A quarter-leaf boundary
+/// must cover whole four-octa A31 output groups in the cascade reader.
+#[derive(Clone, Copy)]
+pub(crate) struct OctaTail {
+    full: usize,
+    octas: usize,
+    pub tasks: usize,
+}
+
+impl OctaTail {
+    pub fn new(groups: usize, octas: usize) -> Self {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var_os("FLOCK_NO_OVL_OCTA_TAIL").is_none()
+        );
+        let tail = if *ENABLED && octas.is_multiple_of(16) {
+            groups.min(2 * rayon::current_num_threads())
+        } else {
+            0
+        };
+        Self { full: groups - tail, octas, tasks: groups + 3 * tail }
+    }
+
+    /// Original group, first octa within it, and number of octas.
+    pub fn range(self, task: usize) -> (usize, usize, usize) {
+        if task < self.full {
+            return (task, 0, self.octas);
+        }
+        let part = task - self.full;
+        let size = self.octas / 4;
+        (self.full + part / 4, (part % 4) * size, size)
+    }
+}
+
 /// Bytes of one octa in the A stream (30 full blocks + 64-byte row-group 0 of block 30).
 pub const A_OCTA_BYTES: usize = 30 * 512 + 64;
 /// Number of live qword slots stored for each B window `w` (`[w - 2]`, `w` in 2..=29).
@@ -51,6 +84,27 @@ pub const B_WIN_OFF: [usize; 29] = {
 };
 /// Bytes of one octa in the B stream (windows 2..=29 tightly packed, padded to 64B = 10,880 B).
 pub const B_OCTA_BYTES: usize = (B_WIN_OFF[28] + 63) & !63;
+/// Exact non-overlapping 64B cache-line start byte and line count for each B
+/// window (`sum(B_WIN_PF_LINES) == B_OCTA_BYTES / 64 == 170`).
+pub const B_WIN_PF_START: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut i = 0;
+    while i < 28 {
+        t[i] = (B_WIN_OFF[i] / 64) * 64;
+        i += 1;
+    }
+    t
+};
+pub const B_WIN_PF_LINES: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut i = 0;
+    while i < 28 {
+        let next_line = if i == 27 { B_OCTA_BYTES / 64 } else { B_WIN_OFF[i + 1] / 64 };
+        t[i] = next_line - (B_WIN_OFF[i] / 64);
+        i += 1;
+    }
+    t
+};
 
 /// Bit `8g + j` set: byte `j` of row-group `g` of B's window `w` is `0xff` in
 /// every compression (a constant-one wire of the BLAKE3 circuit). Windows 0,
