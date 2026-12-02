@@ -2553,11 +2553,27 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
     #[inline(always)]
     unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+        unsafe { self.publish_octa_dense_impl::<BLK, true>(j, zv, av, br, rw, stage) }
+    }
+
+    /// [`Self::publish_octa_dense`] without the z line (already published by
+    /// [`Self::publish_octa_z_only`]); every other store is identical.
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    unsafe fn publish_octa_dense_noz<const BLK: usize>(&self, j: usize, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+        unsafe { self.publish_octa_dense_impl::<BLK, false>(j, _mm512_setzero_si512(), av, br, rw, stage) }
+    }
+
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    unsafe fn publish_octa_dense_impl<const BLK: usize, const Z: bool>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
         use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
         unsafe {
             debug_assert!(self.octa);
-            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
-            self.publish_z(j, self.z.add(o), zv);
+            if Z {
+                let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+                self.publish_z(j, self.z.add(o), zv);
+            }
             stream_ranked_line(self.a.add(16 * j), av);
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];
