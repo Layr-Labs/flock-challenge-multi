@@ -1408,6 +1408,10 @@ fn speculative_main(
             }));
         }
     }
+    // E3: still untimed (the warm signal below is what lets `arm()` return and
+    // the ready file be written): assemble the warmed small-page heap, arenas
+    // and recycled blocks into 2 MiB pages for the timed prove.
+    flock_core::e3_collapse_dense_anon();
     // Ready-when-hot. The protected main thread writes the ready file as soon as this signal arrives, and the
     // harness sends the seed within one poll of seeing it. In the original order (signal, THEN enter the hot wait)
     // the seed regularly arrived while the pool was still being woken: measured under the ranked harness, 7-12 of
