@@ -1395,7 +1395,7 @@ mod low_twiddle_tests {
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-pub(super) use x86_64::{prepare_four, row_prepared};
+pub(super) use x86_64::{PreparedFour, prepare_four, row_prepared};
 
 /// Raw twiddles plus an optional immutable target-specific preparation.
 /// Built per block, never inside a row task or Rayon closure.
@@ -1482,4 +1482,7 @@ pub(super) use x86_64::RAW7_PACK_HITS;
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-pub(super) use x86_64::{raw7_pack4_field56, rows_raw7_s8};
+pub(super) use x86_64::{
+    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, raw7_pack4_field56, rows_raw7_s8,
+    v2_sweep1_s2048_range,
+};

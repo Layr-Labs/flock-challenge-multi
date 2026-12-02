@@ -4971,11 +4971,35 @@ fn lc_capture_move_enabled() -> bool {
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
+/// Slice O28b (`FLOCK_NO_O28B_LIN_SC_CLMUL=1`): keep the 2x `mul_acc2` unroll
+/// while replacing the 7-uop GFNI `0x87` reductions with pure 2-uop CLMUL
+/// reductions (`71.1 -> 64.0` cyc/8 = `-10.0%` SPR cycles, `-38` uops/iter,
+/// `12 -> 0` ZMM spills in `gl1_bind_both_and_eval_next_team_zout`).
+/// Modes: 2 = O28b pure-CLMUL 2x unroll (default), 1 = O1a hybrid GFNI,
+/// 0 = legacy `f128_slice` (`FLOCK_NO_LC_SC_GFNI=1`).
 #[inline(always)]
-fn lc_sc_gfni_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_SC_GFNI").is_none());
-    *ON
+fn lc_sc_mode() -> u8 {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> u8 {
+        let mode = if std::env::var_os("FLOCK_NO_LC_SC_GFNI").is_some() {
+            0
+        } else if std::env::var_os("FLOCK_NO_O28B_LIN_SC_CLMUL").is_some() {
+            1
+        } else {
+            2
+        };
+        CACHE.store(mode + 1, Ordering::Relaxed);
+        mode
+    }
+    let v = CACHE.load(Ordering::Relaxed);
+    if v != 0 {
+        v - 1
+    } else {
+        init()
+    }
 }
 
 #[cfg(all(
@@ -5049,8 +5073,9 @@ unsafe fn lc_msg_split_half_avx512(
     }
 }
 
-/// 2x-unrolled fused quarter bind + `WideGhashX4::mul_acc2` message accumulate
-/// with optimal 2+2 hybrid GFNI/CLMUL reduction (`P5: 64->60`, `-14` XORs per 8 slots).
+/// 2x-unrolled fused quarter bind + `WideGhashX4::mul_acc2` message accumulate.
+/// `GFNI_RED = false` (default O28b) uses pure 2-uop CLMUL reductions (`64.0` cyc/8,
+/// `0` spills); `GFNI_RED = true` (`FLOCK_NO_O28B_LIN_SC_CLMUL=1`) restores O1a GFNI.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -5066,7 +5091,7 @@ unsafe fn lc_msg_split_half_avx512(
 )]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn lc_bind_both_and_msg_split_avx512(
+unsafe fn lc_bind_both_and_msg_split_avx512<const GFNI_RED: bool>(
     cq0: &mut [F128],
     cq1: &mut [F128],
     cq2: &[F128],
@@ -5096,13 +5121,13 @@ unsafe fn lc_bind_both_and_msg_split_avx512(
             let c1_0 = _mm512_loadu_si512(cq1.as_ptr().add(i) as *const __m512i);
             let c2_0 = _mm512_loadu_si512(cq2.as_ptr().add(i) as *const __m512i);
             let c3_0 = _mm512_loadu_si512(cq3.as_ptr().add(i) as *const __m512i);
-            let lo0 = ghash_mul_xor_x4_split_sel::<true>(
+            let lo0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c2_0, c0_0),
                 r_bcast,
                 r_x64,
                 c0_0,
             );
-            let hi0 = ghash_mul_xor_x4_split_sel::<true>(
+            let hi0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c3_0, c1_0),
                 r_bcast,
                 r_x64,
@@ -5136,13 +5161,13 @@ unsafe fn lc_bind_both_and_msg_split_avx512(
             let c1_1 = _mm512_loadu_si512(cq1.as_ptr().add(i + 4) as *const __m512i);
             let c2_1 = _mm512_loadu_si512(cq2.as_ptr().add(i + 4) as *const __m512i);
             let c3_1 = _mm512_loadu_si512(cq3.as_ptr().add(i + 4) as *const __m512i);
-            let lo1 = ghash_mul_xor_x4_split_sel::<true>(
+            let lo1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c2_1, c0_1),
                 r_bcast,
                 r_x64,
                 c0_1,
             );
-            let hi1 = ghash_mul_xor_x4_split_sel::<true>(
+            let hi1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c3_1, c1_1),
                 r_bcast,
                 r_x64,
@@ -5186,9 +5211,9 @@ unsafe fn lc_bind_both_and_msg_split_avx512(
             let z2 = _mm512_loadu_si512(zq2.as_ptr().add(i) as *const __m512i);
             let z3 = _mm512_loadu_si512(zq3.as_ptr().add(i) as *const __m512i);
             let lo =
-                ghash_mul_xor_x4_split_sel::<true>(_mm512_xor_si512(c2, c0), r_bcast, r_x64, c0);
+                ghash_mul_xor_x4_split_sel::<GFNI_RED>(_mm512_xor_si512(c2, c0), r_bcast, r_x64, c0);
             let hi =
-                ghash_mul_xor_x4_split_sel::<true>(_mm512_xor_si512(c3, c1), r_bcast, r_x64, c1);
+                ghash_mul_xor_x4_split_sel::<GFNI_RED>(_mm512_xor_si512(c3, c1), r_bcast, r_x64, c1);
             let zlo =
                 ghash_mul_xor_x4_split_sel::<false>(_mm512_xor_si512(z2, z0), r_bcast, r_x64, z0);
             let zhi =
@@ -5222,6 +5247,34 @@ unsafe fn lc_bind_both_and_msg_split_avx512(
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lc_bind_both_and_msg_split_alt(
+    mode: u8,
+    cq0: &mut [F128],
+    cq1: &mut [F128],
+    cq2: &[F128],
+    cq3: &[F128],
+    zq0: &mut [F128],
+    zq1: &mut [F128],
+    zq2: &[F128],
+    zq3: &[F128],
+    r: F128,
+    n: usize,
+) -> (F128, F128) {
+    if mode == 1 {
+        unsafe { lc_bind_both_and_msg_split_avx512::<true>(cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, r, n) }
+    } else {
+        crate::field::f128_slice::bind_both_and_msg_split(cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, r, n)
+    }
+}
+
 /// Out-of-place `z` twin of [`lc_bind_both_and_msg_split_avx512`].
 #[cfg(all(
     target_arch = "x86_64",
@@ -5238,7 +5291,7 @@ unsafe fn lc_bind_both_and_msg_split_avx512(
 )]
 #[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn lc_bind_both_and_msg_split_zout_avx512(
+unsafe fn lc_bind_both_and_msg_split_zout_avx512<const GFNI_RED: bool>(
     cq0: &mut [F128],
     cq1: &mut [F128],
     cq2: &[F128],
@@ -5270,13 +5323,13 @@ unsafe fn lc_bind_both_and_msg_split_zout_avx512(
             let c1_0 = _mm512_loadu_si512(cq1.as_ptr().add(i) as *const __m512i);
             let c2_0 = _mm512_loadu_si512(cq2.as_ptr().add(i) as *const __m512i);
             let c3_0 = _mm512_loadu_si512(cq3.as_ptr().add(i) as *const __m512i);
-            let lo0 = ghash_mul_xor_x4_split_sel::<true>(
+            let lo0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c2_0, c0_0),
                 r_bcast,
                 r_x64,
                 c0_0,
             );
-            let hi0 = ghash_mul_xor_x4_split_sel::<true>(
+            let hi0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c3_0, c1_0),
                 r_bcast,
                 r_x64,
@@ -5310,13 +5363,13 @@ unsafe fn lc_bind_both_and_msg_split_zout_avx512(
             let c1_1 = _mm512_loadu_si512(cq1.as_ptr().add(i + 4) as *const __m512i);
             let c2_1 = _mm512_loadu_si512(cq2.as_ptr().add(i + 4) as *const __m512i);
             let c3_1 = _mm512_loadu_si512(cq3.as_ptr().add(i + 4) as *const __m512i);
-            let lo1 = ghash_mul_xor_x4_split_sel::<true>(
+            let lo1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c2_1, c0_1),
                 r_bcast,
                 r_x64,
                 c0_1,
             );
-            let hi1 = ghash_mul_xor_x4_split_sel::<true>(
+            let hi1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
                 _mm512_xor_si512(c3_1, c1_1),
                 r_bcast,
                 r_x64,
@@ -5360,9 +5413,9 @@ unsafe fn lc_bind_both_and_msg_split_zout_avx512(
             let z2 = _mm512_loadu_si512(zq2.as_ptr().add(i) as *const __m512i);
             let z3 = _mm512_loadu_si512(zq3.as_ptr().add(i) as *const __m512i);
             let lo =
-                ghash_mul_xor_x4_split_sel::<true>(_mm512_xor_si512(c2, c0), r_bcast, r_x64, c0);
+                ghash_mul_xor_x4_split_sel::<GFNI_RED>(_mm512_xor_si512(c2, c0), r_bcast, r_x64, c0);
             let hi =
-                ghash_mul_xor_x4_split_sel::<true>(_mm512_xor_si512(c3, c1), r_bcast, r_x64, c1);
+                ghash_mul_xor_x4_split_sel::<GFNI_RED>(_mm512_xor_si512(c3, c1), r_bcast, r_x64, c1);
             let zlo =
                 ghash_mul_xor_x4_split_sel::<false>(_mm512_xor_si512(z2, z0), r_bcast, r_x64, z0);
             let zhi =
@@ -5396,6 +5449,42 @@ unsafe fn lc_bind_both_and_msg_split_zout_avx512(
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn lc_bind_both_and_msg_split_zout_alt(
+    mode: u8,
+    cq0: &mut [F128],
+    cq1: &mut [F128],
+    cq2: &[F128],
+    cq3: &[F128],
+    zq0: &[F128],
+    zq1: &[F128],
+    zq2: &[F128],
+    zq3: &[F128],
+    zo0: &mut [F128],
+    zo1: &mut [F128],
+    r: F128,
+    n: usize,
+) -> (F128, F128) {
+    if mode == 1 {
+        unsafe {
+            lc_bind_both_and_msg_split_zout_avx512::<true>(
+                cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, zo0, zo1, r, n,
+            )
+        }
+    } else {
+        crate::field::f128_slice::bind_both_and_msg_split_zout(
+            cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, zo0, zo1, r, n,
+        )
+    }
+}
+
 fn gl1_bind_both_and_eval_next_team_zout(
     comb: &mut Vec<F128>,
     z: &[F128],
@@ -5413,7 +5502,7 @@ fn gl1_bind_both_and_eval_next_team_zout(
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
-    let use_gfni = lc_sc_gfni_enabled();
+    let mode = lc_sc_mode();
     let out = crate::flat_par::team_map_reduce(
         GL1_LC_CHUNKS,
         |i| {
@@ -5430,14 +5519,27 @@ fn gl1_bind_both_and_eval_next_team_zout(
                     target_feature = "avx512f",
                     target_feature = "vpclmulqdq"
                 ))]
-                if use_gfni {
-                    return lc_bind_both_and_msg_split_zout_avx512(
+                if mode == 2 {
+                    return lc_bind_both_and_msg_split_zout_avx512::<false>(
+                        m(c, s), m(c, half2 + s), r_(c as *const F128, half + s), r_(c as *const F128, half + half2 + s),
+                        r_(zz, s), r_(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
+                        m(o, s), m(o, half2 + s),
+                        r, ch,
+                    );
+                } else {
+                    return lc_bind_both_and_msg_split_zout_alt(
+                        mode,
                         m(c, s), m(c, half2 + s), r_(c as *const F128, half + s), r_(c as *const F128, half + half2 + s),
                         r_(zz, s), r_(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
                         m(o, s), m(o, half2 + s),
                         r, ch,
                     );
                 }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "vpclmulqdq"
+                )))]
                 crate::field::f128_slice::bind_both_and_msg_split_zout(
                     m(c, s), m(c, half2 + s), r_(c as *const F128, half + s), r_(c as *const F128, half + half2 + s),
                     r_(zz, s), r_(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
@@ -5465,7 +5567,7 @@ fn gl1_round_eval_team(c: &[F128], z: &[F128]) -> (F128, F128) {
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
-    let use_gfni = lc_sc_gfni_enabled();
+    let use_unroll2 = lc_sc_mode() != 0;
     crate::flat_par::team_map_reduce(
         GL1_LC_CHUNKS,
         |i| {
@@ -5475,7 +5577,7 @@ fn gl1_round_eval_team(c: &[F128], z: &[F128]) -> (F128, F128) {
                 target_feature = "avx512f",
                 target_feature = "vpclmulqdq"
             ))]
-            if use_gfni {
+            if use_unroll2 {
                 return unsafe {
                     lc_msg_split_half_avx512(
                         &chi[s..s + ch], &clo[s..s + ch], &zhi[s..s + ch], &zlo[s..s + ch], ch,
@@ -5504,7 +5606,7 @@ fn gl1_bind_both_and_eval_next_team(comb: &mut Vec<F128>, z: &mut Vec<F128>, r: 
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
-    let use_gfni = lc_sc_gfni_enabled();
+    let mode = lc_sc_mode();
     let out = crate::flat_par::team_map_reduce(
         GL1_LC_CHUNKS,
         |i| {
@@ -5522,13 +5624,25 @@ fn gl1_bind_both_and_eval_next_team(comb: &mut Vec<F128>, z: &mut Vec<F128>, r: 
                     target_feature = "avx512f",
                     target_feature = "vpclmulqdq"
                 ))]
-                if use_gfni {
-                    return lc_bind_both_and_msg_split_avx512(
+                if mode == 2 {
+                    return lc_bind_both_and_msg_split_avx512::<false>(
+                        m(c, s), m(c, half2 + s), r_(c, half + s), r_(c, half + half2 + s),
+                        m(zz, s), m(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
+                        r, ch,
+                    );
+                } else {
+                    return lc_bind_both_and_msg_split_alt(
+                        mode,
                         m(c, s), m(c, half2 + s), r_(c, half + s), r_(c, half + half2 + s),
                         m(zz, s), m(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
                         r, ch,
                     );
                 }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "vpclmulqdq"
+                )))]
                 crate::field::f128_slice::bind_both_and_msg_split(
                     m(c, s), m(c, half2 + s), r_(c, half + s), r_(c, half + half2 + s),
                     m(zz, s), m(zz, half2 + s), r_(zz, half + s), r_(zz, half + half2 + s),
@@ -5677,22 +5791,22 @@ fn sumcheck_bind_both_and_eval_next(
             target_feature = "avx512f",
             target_feature = "vpclmulqdq"
         ))]
-        let use_gfni = lc_sc_gfni_enabled();
+        let mode = lc_sc_mode();
         if par_gate < SUMCHECK_X4_PAR_THRESHOLD {
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
                 target_feature = "vpclmulqdq"
             ))]
-            if use_gfni {
+            if mode == 2 {
                 unsafe {
-                    lc_bind_both_and_msg_split_avx512(
+                    lc_bind_both_and_msg_split_avx512::<false>(
                         cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, r, half2,
                     )
                 }
             } else {
-                crate::field::f128_slice::bind_both_and_msg_split(
-                    cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, r, half2,
+                lc_bind_both_and_msg_split_alt(
+                    mode, cq0, cq1, cq2, cq3, zq0, zq1, zq2, zq3, r, half2,
                 )
             }
             #[cfg(not(all(
@@ -5722,11 +5836,22 @@ fn sumcheck_bind_both_and_eval_next(
                         target_feature = "avx512f",
                         target_feature = "vpclmulqdq"
                     ))]
-                    if use_gfni {
+                    if mode == 2 {
                         return unsafe {
-                            lc_bind_both_and_msg_split_avx512(c0, c1, c2, c3, z0, z1, z2, z3, r, n)
+                            lc_bind_both_and_msg_split_avx512::<false>(
+                                c0, c1, c2, c3, z0, z1, z2, z3, r, n,
+                            )
                         };
+                    } else {
+                        return lc_bind_both_and_msg_split_alt(
+                            mode, c0, c1, c2, c3, z0, z1, z2, z3, r, n,
+                        );
                     }
+                    #[cfg(not(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "vpclmulqdq"
+                    )))]
                     crate::field::f128_slice::bind_both_and_msg_split(
                         c0, c1, c2, c3, z0, z1, z2, z3, r, n,
                     )
@@ -8401,7 +8526,7 @@ fn lc_sc_gfni_matches_legacy() {
             &mut ac0, &mut ac1, &c2, &c3, &mut az0, &mut az1, &z2, &z3, r, n,
         );
         let got = unsafe {
-            lc_bind_both_and_msg_split_avx512(
+            lc_bind_both_and_msg_split_avx512::<true>(
                 &mut bc0, &mut bc1, &c2, &c3, &mut bz0, &mut bz1, &z2, &z3, r, n,
             )
         };
@@ -8411,16 +8536,35 @@ fn lc_sc_gfni_matches_legacy() {
         assert_eq!(bz0, az0, "inplace z0 mismatch n={n}");
         assert_eq!(bz1, az1, "inplace z1 mismatch n={n}");
 
+        let (mut cc0, mut cc1, mut cz0, mut cz1) = (
+            c0_orig.clone(),
+            c1_orig.clone(),
+            z0_orig.clone(),
+            z1_orig.clone(),
+        );
+        let got_clmul = unsafe {
+            lc_bind_both_and_msg_split_avx512::<false>(
+                &mut cc0, &mut cc1, &c2, &c3, &mut cz0, &mut cz1, &z2, &z3, r, n,
+            )
+        };
+        assert_eq!(got_clmul, want, "o28b inplace clmul msg mismatch n={n}");
+        assert_eq!(cc0, ac0, "o28b inplace clmul c0 mismatch n={n}");
+        assert_eq!(cc1, ac1, "o28b inplace clmul c1 mismatch n={n}");
+        assert_eq!(cz0, az0, "o28b inplace clmul z0 mismatch n={n}");
+        assert_eq!(cz1, az1, "o28b inplace clmul z1 mismatch n={n}");
+
         // 2. Out-of-place zout
         let (mut ac0, mut ac1) = (c0_orig.clone(), c1_orig.clone());
         let (mut bc0, mut bc1) = (c0_orig.clone(), c1_orig.clone());
+        let (mut cc0, mut cc1) = (c0_orig.clone(), c1_orig.clone());
         let (mut ao0, mut ao1) = (vec![F128::ZERO; n], vec![F128::ZERO; n]);
         let (mut bo0, mut bo1) = (vec![F128::ZERO; n], vec![F128::ZERO; n]);
+        let (mut co0, mut co1) = (vec![F128::ZERO; n], vec![F128::ZERO; n]);
         let want_z = crate::field::f128_slice::bind_both_and_msg_split_zout(
             &mut ac0, &mut ac1, &c2, &c3, &z0_orig, &z1_orig, &z2, &z3, &mut ao0, &mut ao1, r, n,
         );
         let got_z = unsafe {
-            lc_bind_both_and_msg_split_zout_avx512(
+            lc_bind_both_and_msg_split_zout_avx512::<true>(
                 &mut bc0, &mut bc1, &c2, &c3, &z0_orig, &z1_orig, &z2, &z3, &mut bo0, &mut bo1, r,
                 n,
             )
@@ -8431,9 +8575,87 @@ fn lc_sc_gfni_matches_legacy() {
         assert_eq!(bo0, ao0, "zout zo0 mismatch n={n}");
         assert_eq!(bo1, ao1, "zout zo1 mismatch n={n}");
 
+        let got_zc = unsafe {
+            lc_bind_both_and_msg_split_zout_avx512::<false>(
+                &mut cc0, &mut cc1, &c2, &c3, &z0_orig, &z1_orig, &z2, &z3, &mut co0, &mut co1, r,
+                n,
+            )
+        };
+        assert_eq!(got_zc, want_z, "o28b zout clmul msg mismatch n={n}");
+        assert_eq!(cc0, ac0, "o28b zout clmul c0 mismatch n={n}");
+        assert_eq!(cc1, ac1, "o28b zout clmul c1 mismatch n={n}");
+        assert_eq!(co0, ao0, "o28b zout clmul zo0 mismatch n={n}");
+        assert_eq!(co1, ao1, "o28b zout clmul zo1 mismatch n={n}");
+
         // 3. Round-0 msg_split_half
         let want_m = crate::field::f128_slice::msg_split_half(&c2, &c0_orig, &z2, &z0_orig, n);
         let got_m = unsafe { lc_msg_split_half_avx512(&c2, &c0_orig, &z2, &z0_orig, n) };
         assert_eq!(got_m, want_m, "msg_split_half mismatch n={n}");
+    }
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[test]
+fn o28b_lin_sc_pure_clmul_matches_legacy() {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut rf = || F128::new(next(), next());
+    for &n in &[0usize, 1, 3, 4, 7, 8, 12, 15, 16, 23, 64, 131] {
+        let r = rf();
+        let c0_orig: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let c1_orig: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let c2: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let c3: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let z0_orig: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let z1_orig: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let z2: Vec<F128> = (0..n).map(|_| rf()).collect();
+        let z3: Vec<F128> = (0..n).map(|_| rf()).collect();
+
+        let (mut ac0, mut ac1, mut az0, mut az1) = (
+            c0_orig.clone(),
+            c1_orig.clone(),
+            z0_orig.clone(),
+            z1_orig.clone(),
+        );
+        let (mut bc0, mut bc1, mut bz0, mut bz1) = (
+            c0_orig.clone(),
+            c1_orig.clone(),
+            z0_orig.clone(),
+            z1_orig.clone(),
+        );
+        let want = crate::field::f128_slice::bind_both_and_msg_split(
+            &mut ac0, &mut ac1, &c2, &c3, &mut az0, &mut az1, &z2, &z3, r, n,
+        );
+        let got = unsafe {
+            lc_bind_both_and_msg_split_avx512::<false>(
+                &mut bc0, &mut bc1, &c2, &c3, &mut bz0, &mut bz1, &z2, &z3, r, n,
+            )
+        };
+        assert_eq!((got, bc0, bc1, bz0, bz1), (want, ac0, ac1, az0, az1), "inplace n={n}");
+
+        let (mut ac0, mut ac1) = (c0_orig.clone(), c1_orig.clone());
+        let (mut bc0, mut bc1) = (c0_orig.clone(), c1_orig.clone());
+        let (mut ao0, mut ao1) = (vec![F128::ZERO; n], vec![F128::ZERO; n]);
+        let (mut bo0, mut bo1) = (vec![F128::ZERO; n], vec![F128::ZERO; n]);
+        let want_z = crate::field::f128_slice::bind_both_and_msg_split_zout(
+            &mut ac0, &mut ac1, &c2, &c3, &z0_orig, &z1_orig, &z2, &z3, &mut ao0, &mut ao1, r, n,
+        );
+        let got_z = unsafe {
+            lc_bind_both_and_msg_split_zout_avx512::<false>(
+                &mut bc0, &mut bc1, &c2, &c3, &z0_orig, &z1_orig, &z2, &z3, &mut bo0, &mut bo1, r,
+                n,
+            )
+        };
+        assert_eq!((got_z, bc0, bc1, bo0, bo1), (want_z, ac0, ac1, ao0, ao1), "zout n={n}");
     }
 }

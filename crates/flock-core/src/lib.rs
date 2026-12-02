@@ -695,7 +695,7 @@ fn advise_hugepages(_ptr: *mut u8, _bytes: usize) {}
 /// nothing runs on a CPU the C arm uses) until the caller releases them at the end of round one,
 /// bounded at 1.5 ms. The thread that shares the caller's CPU is left out.
 pub mod r1_owner_awake {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::LazyLock;
     use std::time::{Duration, Instant};
 
@@ -708,6 +708,107 @@ pub mod r1_owner_awake {
         *ON
     }
 
+    /// Slice O24b (`FLOCK_NO_R1_AB_HELP_C=1`): let finished AB threads and the
+    /// waiting owner thread immediately help drain round one's C arm
+    /// (`RootTileCache` tile fold + `reduce_sf_block`) during the `r1: C`
+    /// overhang instead of spinning idly.
+    pub fn ab_help_c_enabled() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_AB_HELP_C").is_none());
+        *ON
+    }
+
+    static IN_R1_BOTH: AtomicBool = AtomicBool::new(false);
+
+    /// True while [`run_both`] is executing round one's two arms concurrently.
+    #[inline]
+    pub fn in_r1_both() -> bool {
+        IN_R1_BOTH.load(Ordering::Acquire)
+    }
+
+    // ---- Slice O24b: scoped lock-free C-arm assist slot ----
+    //
+    // Odd `ASSIST_SEQ` = open epoch; even `ASSIST_SEQ` = closed.
+    // Dekker `SeqCst` handshake (`ASSIST_ACTIVE` vs `ASSIST_SEQ`) guarantees
+    // `with_assist` never returns while any helper still holds a reference to
+    // the stack-borrowed closure. Per-thread `ASSIST_LAST_SEQ` guarantees each
+    // helper enters each open epoch at most once, bounding claimed `hid` values
+    // by the number of distinct non-C threads.
+    static ASSIST_SEQ: AtomicU64 = AtomicU64::new(0);
+    static ASSIST_BODY: AtomicUsize = AtomicUsize::new(0);
+    static ASSIST_MAX: AtomicUsize = AtomicUsize::new(0);
+    static ASSIST_NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    static ASSIST_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+    std::thread_local! {
+        static ASSIST_LAST_SEQ: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Expose `body(helper_id)` (`helper_id` in `0..max_helpers`) to waiting
+    /// AB/owner threads for the duration of `run()`, then close and drain all
+    /// active helpers before returning. Single poster at a time.
+    pub fn with_assist<R>(
+        max_helpers: usize,
+        body: &(dyn Fn(usize) + Sync),
+        run: impl FnOnce() -> R,
+    ) -> R {
+        struct CloseGuard<'a, 'b> {
+            seq: u64,
+            _keep: &'a &'b (dyn Fn(usize) + Sync),
+        }
+        impl Drop for CloseGuard<'_, '_> {
+            fn drop(&mut self) {
+                ASSIST_SEQ.store(self.seq.wrapping_add(1), Ordering::SeqCst);
+                while ASSIST_ACTIVE.load(Ordering::SeqCst) != 0 {
+                    core::hint::spin_loop();
+                }
+                core::hint::black_box(self._keep);
+            }
+        }
+        let fat: &(dyn Fn(usize) + Sync) = body;
+        let fat_ptr = (&fat as *const &(dyn Fn(usize) + Sync)) as usize;
+        let prev = ASSIST_SEQ.load(Ordering::Relaxed);
+        debug_assert!(prev & 1 == 0, "nested with_assist is unsupported");
+        let open_seq = prev.wrapping_add(1);
+        ASSIST_BODY.store(fat_ptr, Ordering::Relaxed);
+        ASSIST_MAX.store(max_helpers, Ordering::Relaxed);
+        ASSIST_NEXT_ID.store(0, Ordering::Relaxed);
+        ASSIST_SEQ.store(open_seq, Ordering::SeqCst);
+        let _close = CloseGuard { seq: open_seq, _keep: &fat };
+        run()
+    }
+
+    /// Join an open `r1: C` assist epoch once per epoch on this thread.
+    #[inline]
+    pub fn c_assist_poll() -> bool {
+        let s = ASSIST_SEQ.load(Ordering::Acquire);
+        if s & 1 == 0 {
+            return false;
+        }
+        let seen = ASSIST_LAST_SEQ.with(|c| c.get());
+        if s == seen {
+            return false;
+        }
+        ASSIST_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        let mut entered = false;
+        if ASSIST_SEQ.load(Ordering::SeqCst) == s {
+            ASSIST_LAST_SEQ.with(|c| c.set(s));
+            let id = ASSIST_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            if id < ASSIST_MAX.load(Ordering::Relaxed) {
+                // SAFETY: `with_assist` keeps `fat` alive until `ASSIST_SEQ`
+                // moves past `s` (SeqCst) and `ASSIST_ACTIVE` drains to 0
+                // (SeqCst); we raised `ASSIST_ACTIVE` before checking `s`.
+                let body = unsafe {
+                    &**(ASSIST_BODY.load(Ordering::Acquire) as *const &(dyn Fn(usize) + Sync))
+                };
+                body(id);
+                entered = true;
+            }
+        }
+        ASSIST_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        entered
+    }
+
     /// Bumped by the caller when round one's last arm has ended; releases the holders.
     static HOLD_EPOCH: AtomicU64 = AtomicU64::new(0);
     const HOLD_LIMIT: Duration = Duration::from_micros(1500);
@@ -716,130 +817,6 @@ pub mod r1_owner_awake {
         static ON: LazyLock<bool> =
             LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_EXIT_COREWARM").is_none());
         *ON
-    }
-
-    /// `FLOCK_NO_R1_C_ASSIST=1` keeps finished R1 AB workers and the waiting
-    /// owner spinning in `hold()` instead of helping C's `roots.fold` drain
-    /// remaining tiles.
-    pub fn c_assist_enabled() -> bool {
-        #[cfg(test)]
-        if C_ASSIST_TEST_OFF.load(Ordering::Relaxed) {
-            return false;
-        }
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_C_ASSIST").is_none());
-        *ON
-    }
-
-    #[cfg(test)]
-    pub static C_ASSIST_TEST_OFF: AtomicBool = AtomicBool::new(false);
-    #[cfg(test)]
-    pub static C_ASSIST_HITS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    #[repr(align(64))]
-    struct CAssistState {
-        seq: AtomicU64,
-        body: std::sync::atomic::AtomicUsize,
-    }
-    #[repr(align(64))]
-    struct CAssistActive(std::sync::atomic::AtomicUsize);
-
-    static C_ASSIST: CAssistState = CAssistState {
-        seq: AtomicU64::new(0),
-        body: std::sync::atomic::AtomicUsize::new(0),
-    };
-    static C_ASSIST_ACTIVE: CAssistActive =
-        CAssistActive(std::sync::atomic::AtomicUsize::new(0));
-    static R1_ASSIST_HELPERS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    /// Maximum number of AB/owner helpers that may join C's `roots.fold`
-    /// while `run_both` is active (0 outside `run_both` or when disabled).
-    #[inline]
-    pub fn c_assist_max_helpers() -> usize {
-        R1_ASSIST_HELPERS.load(Ordering::Acquire)
-    }
-
-    /// Scoped publisher for a C-arm `roots.fold` assist closure. Closes the
-    /// gate and drains all active helpers before returning on `Drop`.
-    pub struct CAssistGuard<'a> {
-        active: bool,
-        _marker: core::marker::PhantomData<&'a ()>,
-    }
-
-    impl<'a> CAssistGuard<'a> {
-        /// Publish `body` to finished R1 AB workers and the waiting owner.
-        ///
-        /// # Safety
-        /// `body` must remain valid until the returned guard is dropped
-        /// (guaranteed by lifetime `'a` as long as the guard is not forgotten).
-        pub unsafe fn install(body: &'a &'a (dyn Fn() + Sync)) -> Self {
-            loop {
-                let s = C_ASSIST.seq.load(Ordering::Acquire);
-                if s & 1 != 0 {
-                    // Another assist scope is already live; safely degrade.
-                    return Self {
-                        active: false,
-                        _marker: core::marker::PhantomData,
-                    };
-                }
-                while C_ASSIST_ACTIVE.0.load(Ordering::SeqCst) != 0 {
-                    core::hint::spin_loop();
-                }
-                C_ASSIST
-                    .body
-                    .store(body as *const &(dyn Fn() + Sync) as usize, Ordering::Relaxed);
-                if C_ASSIST
-                    .seq
-                    .compare_exchange(s, s + 1, Ordering::SeqCst, Ordering::Acquire)
-                    .is_ok()
-                {
-                    return Self {
-                        active: true,
-                        _marker: core::marker::PhantomData,
-                    };
-                }
-            }
-        }
-    }
-
-    impl Drop for CAssistGuard<'_> {
-        fn drop(&mut self) {
-            if !self.active {
-                return;
-            }
-            C_ASSIST.seq.fetch_add(1, Ordering::SeqCst);
-            while C_ASSIST_ACTIVE.0.load(Ordering::SeqCst) != 0 {
-                core::hint::spin_loop();
-            }
-            C_ASSIST.body.store(0, Ordering::Relaxed);
-        }
-    }
-
-    /// Poll for an active C-arm assist closure; runs at most once per odd `seq`.
-    #[inline]
-    pub fn c_assist_poll(last: &mut u64) -> bool {
-        let s = C_ASSIST.seq.load(Ordering::Acquire);
-        if s & 1 == 0 || s == *last {
-            return false;
-        }
-        *last = s;
-        C_ASSIST_ACTIVE.0.fetch_add(1, Ordering::SeqCst);
-        let ran = if C_ASSIST.seq.load(Ordering::SeqCst) == s {
-            #[cfg(test)]
-            C_ASSIST_HITS.fetch_add(1, Ordering::Relaxed);
-            // SAFETY: publisher keeps `body` alive until `seq` advances and
-            // `C_ASSIST_ACTIVE` drains to zero; we incremented first.
-            let body =
-                unsafe { &**(C_ASSIST.body.load(Ordering::Acquire) as *const &(dyn Fn() + Sync)) };
-            body();
-            true
-        } else {
-            false
-        };
-        C_ASSIST_ACTIVE.0.fetch_sub(1, Ordering::SeqCst);
-        ran
     }
 
     fn hold(epoch: u64) {
@@ -851,11 +828,12 @@ pub mod r1_owner_awake {
     /// keeps another runnable thread (one still finishing the commit, or the
     /// serial path into zerocheck) off its CPU.
     fn hold_for(epoch: u64, limit: Duration, yielding: bool) {
-        let mut t0 = Instant::now();
-        let mut assist_last = 0u64;
+        let t0 = Instant::now();
+        let help = !yielding && ab_help_c_enabled();
+        let mut lap = 0u32;
         while HOLD_EPOCH.load(Ordering::Relaxed) == epoch {
-            if !yielding && c_assist_poll(&mut assist_last) {
-                t0 = Instant::now();
+            if help {
+                c_assist_poll();
             }
             side_poll();
             if yielding {
@@ -864,7 +842,8 @@ pub mod r1_owner_awake {
             for _ in 0..32 {
                 core::hint::spin_loop();
             }
-            if t0.elapsed() > limit {
+            lap = lap.wrapping_add(1);
+            if (yielding || (lap & 63 == 0)) && t0.elapsed() > limit {
                 break;
             }
         }
@@ -1078,6 +1057,13 @@ pub mod r1_owner_awake {
         }
     }
 
+    struct R1BothGuard;
+    impl Drop for R1BothGuard {
+        fn drop(&mut self) {
+            IN_R1_BOTH.store(false, Ordering::Release);
+        }
+    }
+
     pub fn run_both<A, B, RA, RB>(
         ab_pool: &rayon::ThreadPool,
         c_pool: &rayon::ThreadPool,
@@ -1090,23 +1076,13 @@ pub mod r1_owner_awake {
         RA: Send,
         RB: Send,
     {
+        IN_R1_BOTH.store(true, Ordering::Release);
+        let _r1_both = R1BothGuard;
         let c_done = AtomicBool::new(false);
         let mut ra = None;
         let mut rb = None;
         let spin = v1_spin_enabled();
-        struct ResetAssistHelpers;
-        impl Drop for ResetAssistHelpers {
-            fn drop(&mut self) {
-                R1_ASSIST_HELPERS.store(0, Ordering::Release);
-            }
-        }
-        let max_helpers = if c_assist_enabled() {
-            ab_pool.current_num_threads()
-        } else {
-            0
-        };
-        R1_ASSIST_HELPERS.store(max_helpers, Ordering::Release);
-        let _assist_helpers_guard = ResetAssistHelpers;
+        let help_c = ab_help_c_enabled();
         if spin {
             AB_DRAIN.store(false, Ordering::Release);
             AB_DONE.store(false, Ordering::Release);
@@ -1126,7 +1102,7 @@ pub mod r1_owner_awake {
                 ab_pool.in_place_scope(|sa| {
                     sa.spawn(move |_| {
                         *ra_slot = Some(ab());
-                        if corewarm_enabled() {
+                        if corewarm_enabled() || help_c {
                             let epoch = HOLD_EPOCH.load(Ordering::Acquire);
                             ab_pool.spawn_broadcast(move |ctx| {
                                 if Some(ctx.index()) != owner_idx {
@@ -1161,18 +1137,19 @@ pub mod r1_owner_awake {
                         }
                     }
                 });
-                let mut t0 = Instant::now();
-                let mut assist_last = 0u64;
+                let t0 = Instant::now();
+                let mut lap = 0u32;
                 while !c_done_ref.load(Ordering::Acquire) {
-                    if c_assist_poll(&mut assist_last) {
-                        t0 = Instant::now();
+                    if help_c {
+                        c_assist_poll();
                     }
                     side_poll();
                     std::thread::yield_now();
                     for _ in 0..32 {
                         core::hint::spin_loop();
                     }
-                    if t0.elapsed() > SPIN_LIMIT {
+                    lap = lap.wrapping_add(1);
+                    if (lap & 31 == 0) && t0.elapsed() > SPIN_LIMIT {
                         break;
                     }
                 }
@@ -1191,76 +1168,86 @@ pub mod r1_owner_awake {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::atomic::AtomicUsize;
 
         #[test]
-        fn r1_c_assist_helpers_join_and_drain_cleanly() {
+        fn assist_slot_multi_epoch_exact_and_race_free() {
             let ab_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-            let c_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
-            const N: usize = 4096;
-            let expected: u64 = (0..N)
-                .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678)
-                .fold(0u64, |a, b| a ^ b);
+            let c_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+            for round in 0..8usize {
+                let n_items = 256usize + round * 13;
+                let (ra, rb) = run_both(
+                    &ab_pool,
+                    &c_pool,
+                    || {
+                        ab_pool.broadcast(|_| {
+                            c_assist_poll();
+                        });
+                        round
+                    },
+                    || {
+                        let mut phase1_acc = [0u64; 10];
+                        let next1 = AtomicUsize::new(0);
+                        let p1_addr = phase1_acc.as_mut_ptr() as usize;
+                        let body1 = |hid: usize| {
+                            let slot = 4 + hid;
+                            let mut sum = 0u64;
+                            loop {
+                                let i = next1.fetch_add(1, Ordering::Relaxed);
+                                if i >= n_items {
+                                    break;
+                                }
+                                sum ^= (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1;
+                            }
+                            unsafe { *(p1_addr as *mut u64).add(slot) = sum };
+                        };
+                        with_assist(6, &body1, || {
+                            c_pool.broadcast(|ctx| {
+                                let mut sum = 0u64;
+                                loop {
+                                    let i = next1.fetch_add(1, Ordering::Relaxed);
+                                    if i >= n_items {
+                                        break;
+                                    }
+                                    sum ^= (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1;
+                                }
+                                unsafe { *(p1_addr as *mut u64).add(ctx.index()) = sum };
+                            });
+                        });
+                        let got1 = phase1_acc.iter().fold(0u64, |a, &b| a ^ b);
 
-            let hits_before = C_ASSIST_HITS.load(Ordering::Relaxed);
-            let (ra, rb) = run_both(
-                &ab_pool,
-                &c_pool,
-                || 42usize,
-                || {
-                    let max_h = c_assist_max_helpers();
-                    assert_eq!(max_h, 4, "expected ab_pool width as helper budget");
-                    let workers = 2usize;
-                    let slots: Vec<AtomicU64> =
-                        (0..workers + max_h).map(|_| AtomicU64::new(0)).collect();
-                    let next = AtomicUsize::new(0);
-                    let helper_id = AtomicUsize::new(0);
-                    let run_slot = |slot: usize| {
-                        let mut acc = 0u64;
-                        loop {
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            if i >= N {
+                        // Back-to-back Phase 2 epoch immediately after Phase 1.
+                        let mut out2 = vec![0u64; n_items];
+                        let next2 = AtomicUsize::new(0);
+                        let out2_addr = out2.as_mut_ptr() as usize;
+                        let body2 = |_hid: usize| loop {
+                            let i = next2.fetch_add(1, Ordering::Relaxed);
+                            if i >= n_items {
                                 break;
                             }
-                            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                                ^ 0xCAFE_BABE_1234_5678;
-                            // Brief work so AB helpers reliably arrive before C finishes.
-                            for _ in 0..8 {
-                                core::hint::spin_loop();
+                            unsafe {
+                                *(out2_addr as *mut u64).add(i) =
+                                    (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                             }
-                            x ^= 0;
-                            acc ^= x;
-                        }
-                        slots[slot].store(acc, Ordering::Release);
-                    };
-                    let assist_body = || {
-                        let h = helper_id.fetch_add(1, Ordering::Relaxed);
-                        if h < max_h {
-                            run_slot(workers + h);
-                        }
-                    };
-                    let assist_ref: &(dyn Fn() + Sync) = &assist_body;
-                    let _guard = unsafe { CAssistGuard::install(&assist_ref) };
-                    rayon::broadcast(|ctx| {
-                        let w = ctx.index();
-                        if w < workers {
-                            run_slot(w);
-                        }
-                    });
-                    drop(_guard);
-                    slots
-                        .iter()
-                        .map(|s| s.load(Ordering::Acquire))
-                        .fold(0u64, |a, b| a ^ b)
-                },
-            );
-            assert_eq!(ra, 42);
-            assert_eq!(rb, expected);
-            assert_eq!(c_assist_max_helpers(), 0);
-            assert!(
-                C_ASSIST_HITS.load(Ordering::Relaxed) > hits_before,
-                "expected at least one AB/owner helper to assist C"
-            );
+                        };
+                        with_assist(6, &body2, || {
+                            c_pool.broadcast(|_| body2(0));
+                        });
+                        (got1, out2)
+                    },
+                );
+                assert_eq!(ra, round);
+                let expected1 = (0..n_items).fold(0u64, |a, i| {
+                    a ^ ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1)
+                });
+                assert_eq!(rb.0, expected1, "phase 1 mismatch on round {round}");
+                for (i, &v) in rb.1.iter().enumerate() {
+                    assert_eq!(
+                        v,
+                        (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                        "phase 2 mismatch round {round} idx {i}"
+                    );
+                }
+            }
         }
     }
 }
