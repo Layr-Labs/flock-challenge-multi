@@ -2953,7 +2953,6 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch(
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-#[allow(clippy::too_many_arguments)]
 /// Bookkeeping for scratch a/b buffers that held an octa-major pass.
 ///
 /// A provenance-tag hit lets a canonical writer skip the content-independent
@@ -3106,6 +3105,8 @@ mod octa_scratch {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[allow(clippy::too_many_arguments)]
 fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
     blocks: crate::seed_pipe::BlockSource<'_>,
     skip_blocks: usize,

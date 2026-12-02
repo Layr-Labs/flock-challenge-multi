@@ -4747,12 +4747,6 @@ impl AdditiveNttF128 {
                 target_feature = "avx512f",
                 target_feature = "vpclmulqdq"
             ))]
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "vpclmulqdq"
-            ))]
             let half_fold = |bufp: *mut F128, r: usize, second: bool| {
                 unsafe {
                     if r & 1 == 1 {
@@ -4764,6 +4758,12 @@ impl AdditiveNttF128 {
                     st_fmp_fold4_groups(bufp, row_len, sub_stride, r, lanes4_tail, stage_perm, &tw4, if second { 2..4 } else { 0..2 });
                 }
             };
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "vpclmulqdq"
+            ))]
             if direct_publish && st_fmp_run(
                 sub_stride, row_len, &seed, &fold4, &publish2,
                 Some(&|bufp, r, helper| unsafe {

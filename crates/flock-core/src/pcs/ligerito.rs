@@ -1593,6 +1593,61 @@ fn transpose_butterfly(top_h: &mut [F128], bot: &mut [F128], t: F128) {
     }
 }
 
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn transpose_butterfly_pair<const ZERO: bool>(
+    a: &mut [F128],
+    b: &mut [F128],
+    c: &mut [F128],
+    d: &mut [F128],
+    left: F128,
+    right: F128,
+    parent: F128,
+) {
+    use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split};
+    use core::arch::x86_64::*;
+    debug_assert!(a.len() == b.len() && b.len() == c.len() && c.len() == d.len());
+    debug_assert!(a.len().is_multiple_of(4));
+    unsafe {
+        let (r, rx) = ghash_broadcast_split(right);
+        let (l, lx) = ghash_broadcast_split(left);
+        let (p, px) = ghash_broadcast_split(parent);
+        let a_ptr = a.as_mut_ptr().cast::<__m512i>();
+        let b_ptr = b.as_mut_ptr().cast::<__m512i>();
+        let c_ptr = c.as_mut_ptr().cast::<__m512i>();
+        let d_ptr = d.as_mut_ptr().cast::<__m512i>();
+        for i in 0..a.len() / 4 {
+            let va = _mm512_loadu_si512(a_ptr.add(i));
+            let vb = _mm512_loadu_si512(b_ptr.add(i));
+            let vc = _mm512_loadu_si512(c_ptr.add(i));
+            let vd = _mm512_loadu_si512(d_ptr.add(i));
+            let left_sum = _mm512_xor_si512(va, vb);
+            let right_sum = _mm512_xor_si512(vc, vd);
+            let sum = _mm512_xor_si512(left_sum, right_sum);
+            let left_bottom = if ZERO {
+                vb
+            } else {
+                _mm512_xor_si512(vb, ghash_mul_x4_split(left_sum, l, lx))
+            };
+            let right_bottom = _mm512_xor_si512(vd, ghash_mul_x4_split(right_sum, r, rx));
+            let bottom_sum = _mm512_xor_si512(left_bottom, right_bottom);
+            let (out_c, out_d) = if ZERO {
+                (right_sum, right_bottom)
+            } else {
+                (
+                    _mm512_xor_si512(right_sum, ghash_mul_x4_split(sum, p, px)),
+                    _mm512_xor_si512(right_bottom, ghash_mul_x4_split(bottom_sum, p, px)),
+                )
+            };
+            _mm512_storeu_si512(a_ptr.add(i), sum);
+            _mm512_storeu_si512(b_ptr.add(i), bottom_sum);
+            _mm512_storeu_si512(c_ptr.add(i), out_c);
+            _mm512_storeu_si512(d_ptr.add(i), out_d);
+        }
+    }
+}
+
 #[inline]
 fn tnt_pass_b_zero_selected(disabled: bool) -> bool {
     !disabled
@@ -1814,6 +1869,71 @@ fn opus_tntt_test_override() -> Option<usize> {
     None
 }
 
+fn transpose_live_chunk(
+    ntt: &AdditiveNttF128,
+    chunk: &mut [F128],
+    log_d: usize,
+    split: usize,
+    top: usize,
+    chunk_index: usize,
+) {
+    let mut remaining = top;
+    while remaining > split {
+        let layer = remaining - 1;
+        let block_size = 1usize << (log_d - layer);
+        let half = block_size >> 1;
+        #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+        if layer > split && half >= 4 {
+            let parent_layer = layer - 1;
+            let base = chunk_index << (parent_layer - split);
+            for (j, group) in chunk.chunks_exact_mut(2 * block_size).enumerate() {
+                let i = base + j;
+                let (ab, cd) = group.split_at_mut(block_size);
+                let (a, b) = ab.split_at_mut(half);
+                let (c, d) = cd.split_at_mut(half);
+                unsafe {
+                    transpose_butterfly_pair::<false>(
+                        a,
+                        b,
+                        c,
+                        d,
+                        ntt.twiddle(layer, 2 * i),
+                        ntt.twiddle(layer, 2 * i + 1),
+                        ntt.twiddle(parent_layer, i),
+                    );
+                }
+            }
+            remaining -= 2;
+            continue;
+        }
+        let base = chunk_index << (layer - split);
+        for (j, block) in chunk.chunks_exact_mut(block_size).enumerate() {
+            let (a, b) = block.split_at_mut(half);
+            transpose_butterfly(a, b, ntt.twiddle(layer, base + j));
+        }
+        remaining -= 1;
+    }
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+fn transpose_tile_pair<const ZERO: bool>(
+    group: &mut [&mut [F128]],
+    stride: usize,
+    left: F128,
+    right: F128,
+    parent: F128,
+) {
+    let (ab, cd) = group.split_at_mut(2 * stride);
+    let (a, b) = ab.split_at_mut(stride);
+    let (c, d) = cd.split_at_mut(stride);
+    for i in 0..stride {
+        unsafe {
+            transpose_butterfly_pair::<ZERO>(a[i], b[i], c[i], d[i], left, right, parent);
+        }
+    }
+}
+
 fn transpose_forward_ntt_dense_layers_blocked_dead(
     ntt: &AdditiveNttF128,
     data: &mut [F128],
@@ -1869,19 +1989,7 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
         let chunk_len = 1usize << (log_d - split);
         data.par_chunks_mut(chunk_len)
             .enumerate()
-            .for_each(|(c, chunk)| {
-                for layer in (split..top).rev() {
-                    let nb = 1usize << (layer - split); // blocks inside this chunk
-                    let block_size = 1usize << (log_d - layer);
-                    let bsh = block_size >> 1;
-                    for jb in 0..nb {
-                        let t = ntt.twiddle(layer, (c << (layer - split)) + jb);
-                        let (top_h, bot) =
-                            chunk[jb * block_size..(jb + 1) * block_size].split_at_mut(bsh);
-                        transpose_butterfly(top_h, bot, t);
-                    }
-                }
-            });
+            .for_each(|(c, chunk)| transpose_live_chunk(ntt, chunk, log_d, split, top, c));
     }
 
     if split > 0 {
@@ -1939,9 +2047,25 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
             transpose_pass_b_block_zero_general
         };
         tiles.into_par_iter().for_each(|mut cols| {
-            for b in 0..split {
+            let mut b = 0;
+            while b < split {
                 let layer = split - 1 - b;
                 let stride = 1usize << b;
+                #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+                if tile >= 4 && layer > dead_top {
+                    for (i, group) in cols.chunks_exact_mut(4 * stride).enumerate() {
+                        let right = ntt.twiddle(layer, 2 * i + 1);
+                        if i == 0 && block_zero_xor {
+                            transpose_tile_pair::<true>(group, stride, F128::ZERO, right, F128::ZERO);
+                        } else {
+                            let left = ntt.twiddle(layer, 2 * i);
+                            let parent = ntt.twiddle(layer - 1, i);
+                            transpose_tile_pair::<false>(group, stride, left, right, parent);
+                        }
+                    }
+                    b += 2;
+                    continue;
+                }
                 if layer < dead_top {
                     let mut j = 0;
                     while j < nseg {
@@ -1951,6 +2075,7 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
                         }
                         j += stride << 1;
                     }
+                    b += 1;
                     continue;
                 }
                 block_zero(&mut cols, stride, layer, ntt);
@@ -1963,6 +2088,7 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
                     }
                     j += stride << 1;
                 }
+                b += 1;
             }
         });
     }
@@ -4553,17 +4679,7 @@ fn transpose_forward_ntt_sparse_inner_dead(
                     }
                 }
                 if fuse_pass_a {
-                    for layer in (split..top).rev() {
-                        let nb = 1usize << (layer - split);
-                        let block_size = 1usize << (log_d - layer);
-                        let bsh = block_size >> 1;
-                        for jb in 0..nb {
-                            let t = ntt.twiddle(layer, (c << (layer - split)) + jb);
-                            let (top_h, bot) =
-                                chunk[jb * block_size..(jb + 1) * block_size].split_at_mut(bsh);
-                            transpose_butterfly(top_h, bot, t);
-                        }
-                    }
+                    transpose_live_chunk(ntt, chunk, log_d, split, top, c);
                 }
             });
         let dens_ms = _td.elapsed().as_secs_f64() * 1e3;
@@ -5659,11 +5775,6 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "vpclmulqdq"
-))]
 fn c4_eq_reuse_enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_EQREUSE").is_none());

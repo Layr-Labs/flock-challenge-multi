@@ -551,6 +551,13 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
             Some(build_w_pair_table_casc(eq_lo))
         }
     }).flatten();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
     let wtab_casc: Option<&[F128]> = if casc {
         wtab_casc_owned.as_deref().or_else(|| pre_wtab_casc.filter(|w| w.len() == eq_lo.len()))
     } else {
