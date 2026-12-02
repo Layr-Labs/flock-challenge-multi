@@ -5285,6 +5285,7 @@ unsafe extern "C" {
     fn flock_gfni_c8_octa_g0_register_result();
     fn flock_gfni_c8_octa_single_register_result();
     fn flock_gfni_c8_octa_b25_register_result();
+    fn flock_r2_octa_b_window_soa();
 }
 
 #[cfg(all(
@@ -5296,6 +5297,16 @@ unsafe extern "C" {
     target_feature = "gfni"
 ))]
 core::arch::global_asm!(include_str!("gfni_c4_octa.S"));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+core::arch::global_asm!(include_str!("gfni_r2_octa_b.S"));
 
 #[cfg(all(
     target_os = "linux",
@@ -9053,85 +9064,38 @@ unsafe fn gfni_fold_octa_b_window_rows(
     kappa: *const F128,
     out: &mut [[core::arch::x86_64::__m512i; 2]; 8],
 ) {
+    use crate::zerocheck::octa_layout::B_GROUPS;
     use core::arch::x86_64::*;
-    // One row-group with its literal layout `(slot, n, j0)`, checked against
-    // `octa_layout::B_GROUPS` at compile time. `n` is a literal so that the
-    // fold is straight-line code: a run length read from the table at run
-    // time costs a nine-way dispatch per row-group (224 per octa).
-    macro_rules! octa_b_group {
-        ($w:literal, $g:literal; $q:ident, $mats:ident, $bt:ident, $kappa:ident; ($slot:literal, 8, $j0:literal)) => {{
-            const _: () = {
-                let d = crate::zerocheck::octa_layout::B_GROUPS[$w - 2][$g];
-                assert!(d.slot == $slot && d.n == 8 && d.j0 == $j0);
-            };
-            gfni_fold_octa_run::<8>($q.add($slot), $mats.add(16 * $j0), $bt)
-        }};
-        ($w:literal, $g:literal; $q:ident, $mats:ident, $bt:ident, $kappa:ident; ($slot:literal, 0, $j0:literal)) => {{
-            const _: () = {
-                let d = crate::zerocheck::octa_layout::B_GROUPS[$w - 2][$g];
-                assert!(d.slot == $slot && d.n == 0 && d.j0 == $j0);
-            };
-            let k = _mm512_broadcast_i32x4(_mm_loadu_si128($kappa.add($g).cast::<__m128i>()));
-            [k, k]
-        }};
-        ($w:literal, $g:literal; $q:ident, $mats:ident, $bt:ident, $kappa:ident; ($slot:literal, $n:literal, $j0:literal)) => {{
-            const _: () = {
-                let d = crate::zerocheck::octa_layout::B_GROUPS[$w - 2][$g];
-                assert!(d.slot == $slot && d.n == $n && d.j0 == $j0);
-            };
-            let v = gfni_fold_octa_run::<$n>($q.add($slot), $mats.add(16 * $j0), $bt);
-            let k = _mm512_broadcast_i32x4(_mm_loadu_si128($kappa.add($g).cast::<__m128i>()));
-            [_mm512_xor_si512(v[0], k), _mm512_xor_si512(v[1], k)]
-        }};
-    }
-    macro_rules! octa_b_window {
-        ($w:literal; $q:ident, $mats:ident, $bt:ident, $kappa:ident, $out:ident;
-         $g0:tt $g1:tt $g2:tt $g3:tt $g4:tt $g5:tt $g6:tt $g7:tt) => {{
-            $out[0] = octa_b_group!($w, 0; $q, $mats, $bt, $kappa; $g0);
-            $out[1] = octa_b_group!($w, 1; $q, $mats, $bt, $kappa; $g1);
-            $out[2] = octa_b_group!($w, 2; $q, $mats, $bt, $kappa; $g2);
-            $out[3] = octa_b_group!($w, 3; $q, $mats, $bt, $kappa; $g3);
-            $out[4] = octa_b_group!($w, 4; $q, $mats, $bt, $kappa; $g4);
-            $out[5] = octa_b_group!($w, 5; $q, $mats, $bt, $kappa; $g5);
-            $out[6] = octa_b_group!($w, 6; $q, $mats, $bt, $kappa; $g6);
-            $out[7] = octa_b_group!($w, 7; $q, $mats, $bt, $kappa; $g7);
-        }};
-    }
     unsafe {
         let bt = _mm512_loadu_si512(OCTA_PLANE_OUT.as_ptr().cast::<__m512i>());
         let q = win.cast::<u64>();
-        // (slot, n, j0) per row-group, one arm per stored window.
-        match w {
-            2 => octa_b_window!(2; q, mats, bt, kappa, out; (0, 0, 0) (0, 0, 0) (0, 8, 0) (8, 8, 0) (16, 8, 0) (24, 1, 7) (25, 8, 0) (33, 8, 0)),
-            3 => octa_b_window!(3; q, mats, bt, kappa, out; (0, 7, 0) (7, 2, 6) (9, 8, 0) (17, 8, 0) (25, 6, 0) (31, 3, 5) (34, 8, 0) (42, 8, 0)),
-            4 => octa_b_window!(4; q, mats, bt, kappa, out; (0, 6, 0) (6, 3, 5) (9, 8, 0) (17, 8, 0) (25, 5, 0) (30, 4, 4) (34, 8, 0) (42, 8, 0)),
-            5 => octa_b_window!(5; q, mats, bt, kappa, out; (0, 4, 0) (4, 5, 3) (9, 8, 0) (17, 8, 0) (25, 3, 0) (28, 6, 2) (34, 8, 0) (42, 8, 0)),
-            6 => octa_b_window!(6; q, mats, bt, kappa, out; (0, 3, 0) (3, 6, 2) (9, 8, 0) (17, 8, 0) (25, 2, 0) (27, 7, 1) (34, 8, 0) (42, 8, 0)),
-            7 => octa_b_window!(7; q, mats, bt, kappa, out; (0, 1, 0) (1, 8, 0) (9, 8, 0) (17, 8, 0) (25, 1, 7) (26, 8, 0) (34, 8, 0) (42, 8, 0)),
-            8 => octa_b_window!(8; q, mats, bt, kappa, out; (0, 1, 7) (1, 8, 0) (9, 8, 0) (17, 7, 0) (24, 2, 6) (26, 8, 0) (34, 8, 0) (42, 6, 0)),
-            9 => octa_b_window!(9; q, mats, bt, kappa, out; (0, 3, 5) (3, 8, 0) (11, 8, 0) (19, 5, 0) (24, 4, 4) (28, 8, 0) (36, 8, 0) (44, 5, 0)),
-            10 => octa_b_window!(10; q, mats, bt, kappa, out; (0, 4, 4) (4, 8, 0) (12, 8, 0) (20, 4, 0) (24, 5, 3) (29, 8, 0) (37, 8, 0) (45, 3, 0)),
-            11 => octa_b_window!(11; q, mats, bt, kappa, out; (0, 6, 2) (6, 8, 0) (14, 8, 0) (22, 2, 0) (24, 7, 1) (31, 8, 0) (39, 8, 0) (47, 2, 0)),
-            12 => octa_b_window!(12; q, mats, bt, kappa, out; (0, 7, 1) (7, 8, 0) (15, 8, 0) (23, 1, 0) (24, 8, 0) (32, 8, 0) (40, 8, 0) (48, 1, 7)),
-            13 => octa_b_window!(13; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 7, 0) (23, 2, 6) (25, 8, 0) (33, 8, 0) (41, 7, 0) (48, 2, 6)),
-            14 => octa_b_window!(14; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 6, 0) (22, 3, 5) (25, 8, 0) (33, 8, 0) (41, 5, 0) (46, 4, 4)),
-            15 => octa_b_window!(15; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 4, 0) (20, 5, 3) (25, 8, 0) (33, 8, 0) (41, 4, 0) (45, 5, 3)),
-            16 => octa_b_window!(16; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 3, 0) (19, 6, 2) (25, 8, 0) (33, 8, 0) (41, 2, 0) (43, 7, 1)),
-            17 => octa_b_window!(17; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 1, 0) (17, 8, 0) (25, 8, 0) (33, 8, 0) (41, 1, 0) (42, 8, 0)),
-            18 => octa_b_window!(18; q, mats, bt, kappa, out; (0, 8, 0) (8, 8, 0) (16, 1, 7) (17, 8, 0) (25, 8, 0) (33, 7, 0) (40, 2, 6) (42, 8, 0)),
-            19 => octa_b_window!(19; q, mats, bt, kappa, out; (0, 8, 0) (8, 6, 0) (14, 3, 5) (17, 8, 0) (25, 8, 0) (33, 6, 0) (39, 3, 5) (42, 8, 0)),
-            20 => octa_b_window!(20; q, mats, bt, kappa, out; (0, 8, 0) (8, 5, 0) (13, 4, 4) (17, 8, 0) (25, 8, 0) (33, 4, 0) (37, 5, 3) (42, 8, 0)),
-            21 => octa_b_window!(21; q, mats, bt, kappa, out; (0, 8, 0) (8, 3, 0) (11, 6, 2) (17, 8, 0) (25, 8, 0) (33, 3, 0) (36, 6, 2) (42, 8, 0)),
-            22 => octa_b_window!(22; q, mats, bt, kappa, out; (0, 8, 0) (8, 2, 0) (10, 7, 1) (17, 8, 0) (25, 8, 0) (33, 1, 0) (34, 8, 0) (42, 8, 0)),
-            23 => octa_b_window!(23; q, mats, bt, kappa, out; (0, 8, 0) (8, 1, 7) (9, 8, 0) (17, 8, 0) (25, 8, 0) (33, 1, 7) (34, 8, 0) (42, 8, 0)),
-            24 => octa_b_window!(24; q, mats, bt, kappa, out; (0, 7, 0) (7, 2, 6) (9, 8, 0) (17, 8, 0) (25, 6, 0) (31, 3, 5) (34, 8, 0) (42, 8, 0)),
-            25 => octa_b_window!(25; q, mats, bt, kappa, out; (0, 5, 0) (5, 4, 4) (9, 8, 0) (17, 8, 0) (25, 5, 0) (30, 4, 4) (34, 8, 0) (42, 8, 0)),
-            26 => octa_b_window!(26; q, mats, bt, kappa, out; (0, 4, 0) (4, 5, 3) (9, 8, 0) (17, 8, 0) (25, 3, 0) (28, 6, 2) (34, 8, 0) (42, 8, 0)),
-            27 => octa_b_window!(27; q, mats, bt, kappa, out; (0, 2, 0) (2, 7, 1) (9, 8, 0) (17, 8, 0) (25, 2, 0) (27, 7, 1) (34, 8, 0) (42, 8, 0)),
-            28 => octa_b_window!(28; q, mats, bt, kappa, out; (0, 1, 0) (1, 8, 0) (9, 8, 0) (17, 8, 0) (25, 1, 7) (26, 8, 0) (34, 8, 0) (42, 7, 0)),
-            29 => octa_b_window!(29; q, mats, bt, kappa, out; (0, 2, 6) (2, 8, 0) (10, 8, 0) (18, 7, 0) (25, 0, 0) (25, 0, 0) (25, 0, 0) (25, 0, 0)),
-            // SAFETY: callers pass stored windows only (2..=29).
-            _ => core::hint::unreachable_unchecked(),
+        let groups = B_GROUPS.get_unchecked(w - 2);
+        for g in 0..8usize {
+            core::arch::asm!("", options(nomem, nostack, preserves_flags));
+            let d = *groups.get_unchecked(g);
+            let qp = q.add(d.slot as usize);
+            let mp = mats.add(16 * d.j0 as usize);
+            *out.get_unchecked_mut(g) = match d.n {
+                8 => gfni_fold_octa_run::<8>(qp, mp, bt),
+                0 => {
+                    let k = _mm512_broadcast_i32x4(_mm_loadu_si128(kappa.add(g).cast::<__m128i>()));
+                    [k, k]
+                }
+                n => {
+                    let v = match n {
+                        1 => gfni_fold_octa_run::<1>(qp, mp, bt),
+                        2 => gfni_fold_octa_run::<2>(qp, mp, bt),
+                        3 => gfni_fold_octa_run::<3>(qp, mp, bt),
+                        4 => gfni_fold_octa_run::<4>(qp, mp, bt),
+                        5 => gfni_fold_octa_run::<5>(qp, mp, bt),
+                        6 => gfni_fold_octa_run::<6>(qp, mp, bt),
+                        7 => gfni_fold_octa_run::<7>(qp, mp, bt),
+                        _ => core::hint::unreachable_unchecked(),
+                    };
+                    let k = _mm512_broadcast_i32x4(_mm_loadu_si128(kappa.add(g).cast::<__m128i>()));
+                    [_mm512_xor_si512(v[0], k), _mm512_xor_si512(v[1], k)]
+                }
+            };
         }
     }
 }
@@ -9146,7 +9110,7 @@ unsafe fn gfni_fold_octa_b_window_rows(
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-pub(crate) fn octa_r2_b_kappa(cols: &[F128; 64], scale: &[F128]) -> Vec<[F128; 8]> {
+pub(crate) fn octa_r2_b_kappa_base(cols: &[F128; 64]) -> [[F128; 8]; 28] {
     use crate::zerocheck::octa_layout::B_KNOWN_ONES;
     let mut c = [[F128::ZERO; 8]; 28];
     for w in 2..30usize {
@@ -9158,20 +9122,52 @@ pub(crate) fn octa_r2_b_kappa(cols: &[F128; 64], scale: &[F128]) -> Vec<[F128; 8
             }
         }
     }
-    let mut out = vec![[F128::ZERO; 8]; 8 * scale.len()];
-    for (set, e) in scale.iter().enumerate() {
-        for wl in 0..8usize {
-            let w = 8 * (set & 3) + wl;
-            if (2..30).contains(&w) {
-                for g in 0..8 {
-                    if c[w - 2][g] != F128::ZERO {
-                        out[8 * set + wl][g] = *e * c[w - 2][g];
-                    }
+    c
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline]
+pub(crate) fn octa_r2_b_kappa_fill_set(
+    base: &[[F128; 8]; 28],
+    set: usize,
+    e: F128,
+    dst: &mut [core::mem::MaybeUninit<[F128; 8]>; 8],
+) {
+    for wl in 0..8usize {
+        let w = 8 * (set & 3) + wl;
+        let mut row = [F128::ZERO; 8];
+        if (2..30).contains(&w) {
+            for g in 0..8 {
+                let v = base[w - 2][g];
+                if v != F128::ZERO {
+                    row[g] = e * v;
                 }
             }
         }
+        dst[wl].write(row);
     }
-    out
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+pub(crate) fn octa_r2_b_kappa(cols: &[F128; 64], scale: &[F128]) -> Vec<[F128; 8]> {
+    let base = octa_r2_b_kappa_base(cols);
+    let n = scale.len();
+    let mut out: Vec<core::mem::MaybeUninit<[F128; 8]>> = Vec::with_capacity(8 * n);
+    unsafe { out.set_len(8 * n) };
+    for (set, e) in scale.iter().enumerate() {
+        let dst: &mut [core::mem::MaybeUninit<[F128; 8]>; 8] =
+            (&mut out[8 * set..8 * set + 8]).try_into().unwrap();
+        octa_r2_b_kappa_fill_set(&base, set, *e, dst);
+    }
+    unsafe { core::mem::transmute::<_, Vec<[F128; 8]>>(out) }
 }
 
 /// Octa-major form of [`round2_lookahead_chunk_baked_elide_r4_red_x86`] for
@@ -9207,7 +9203,7 @@ pub(crate) fn octa_r2_b_kappa(cols: &[F128; 64], scale: &[F128]) -> Vec<[F128; 8
 ))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
 #[inline(never)]
-pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
+unsafe fn round2_octa_blocks_r4_red_schoolbook(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
@@ -9221,7 +9217,7 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
     debug_assert!(bk.b_mats.len() >= lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
     assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     unsafe {
         // [lane half][row-quad h][accumulator]: both windows of a 16-row set
         // land in the same accumulators (the odd one pre-scaled).
@@ -9243,13 +9239,15 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
                 // Two window pairs ahead, one block (eight lines) per fold: a
                 // burst of misses larger than the line-fill buffers stalls.
                 let ahead = if w + 4 >= 30 { A_OCTA_BYTES + (w + 4 - 28) * 512 } else { (w + 4) * 512 };
-                // B's stored windows are tightly packed across octas: two pairs
-                // ahead, seven lines per window.
+                // B's stored windows are tightly packed across octas: exact
+                // non-overlapping cache lines two pairs ahead (170 lines/octa).
                 macro_rules! pf_b {
                     ($win:expr) => {{
                         let wf = $win + 4;
-                        let off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
-                        for l in 0..7usize {
+                        let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                        let off = base_off + B_WIN_PF_START[wi];
+                        let nlines = B_WIN_PF_LINES[wi];
+                        for l in 0..nlines {
                             _mm_prefetch(bb.wrapping_add(off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
                     }};
@@ -9357,6 +9355,556 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
             f128x4_loadu(lanes.as_ptr())
         });
         (red, red4)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn clmul_acc2_dual(
+    acc: &mut [core::arch::x86_64::__m512i; 2],
+    a: core::arch::x86_64::__m512i,
+    b: core::arch::x86_64::__m512i,
+    c: core::arch::x86_64::__m512i,
+    d: core::arch::x86_64::__m512i,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let p0 = _mm512_clmulepi64_epi128::<0x00>(a, b);
+        let q0 = _mm512_clmulepi64_epi128::<0x00>(c, d);
+        acc[0] = _mm512_ternarylogic_epi64::<0x96>(acc[0], p0, q0);
+        let p1 = _mm512_clmulepi64_epi128::<0x11>(a, b);
+        let q1 = _mm512_clmulepi64_epi128::<0x11>(c, d);
+        acc[1] = _mm512_ternarylogic_epi64::<0x96>(acc[1], p1, q1);
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn r2_accum_quad_soa(
+    acc_h: &mut [[core::arch::x86_64::__m512i; 2]; 8],
+    a: [core::arch::x86_64::__m512i; 4],
+    b: [core::arch::x86_64::__m512i; 4],
+    c: [core::arch::x86_64::__m512i; 4],
+    d: [core::arch::x86_64::__m512i; 4],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let x = |u: __m512i, v: __m512i| _mm512_xor_si512(u, v);
+        clmul_acc2_dual(&mut acc_h[0], a[1], b[1], c[1], d[1]);
+        clmul_acc2_dual(&mut acc_h[1], x(a[0], a[1]), x(b[0], b[1]), x(c[0], c[1]), x(d[0], d[1]));
+        clmul_acc2_dual(&mut acc_h[2], a[3], b[3], c[3], d[3]);
+        clmul_acc2_dual(&mut acc_h[3], x(a[2], a[3]), x(b[2], b[3]), x(c[2], c[3]), x(d[2], d[3]));
+        clmul_acc2_dual(&mut acc_h[4], a[2], b[2], c[2], d[2]);
+        let (e_a, e_b, o_a, o_b) = (x(a[0], a[2]), x(b[0], b[2]), x(a[1], a[3]), x(b[1], b[3]));
+        let (e_c, e_d, o_c, o_d) = (x(c[0], c[2]), x(d[0], d[2]), x(c[1], c[3]), x(d[1], d[3]));
+        clmul_acc2_dual(&mut acc_h[5], e_a, e_b, e_c, e_d);
+        clmul_acc2_dual(&mut acc_h[6], o_a, o_b, o_c, o_d);
+        clmul_acc2_dual(&mut acc_h[7], x(e_a, o_a), x(e_b, o_b), x(e_c, o_c), x(e_d, o_d));
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn r2_accum_soa_plane(
+    ra: &[[core::arch::x86_64::__m512i; 8]; 2],
+    rb: &[[core::arch::x86_64::__m512i; 8]; 2],
+    acc: &mut [[[core::arch::x86_64::__m512i; 2]; 8]; 2],
+    acc4: &mut [[core::arch::x86_64::__m512i; 2]; 10],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let x = |u: __m512i, v: __m512i| _mm512_xor_si512(u, v);
+        let a0: [__m512i; 4] = [ra[0][0], ra[0][1], ra[0][2], ra[0][3]];
+        let b0: [__m512i; 4] = [rb[0][0], rb[0][1], rb[0][2], rb[0][3]];
+        let c0: [__m512i; 4] = [ra[1][0], ra[1][1], ra[1][2], ra[1][3]];
+        let d0: [__m512i; 4] = [rb[1][0], rb[1][1], rb[1][2], rb[1][3]];
+        r2_accum_quad_soa(&mut acc[0], a0, b0, c0, d0);
+        let a1: [__m512i; 4] = [ra[0][4], ra[0][5], ra[0][6], ra[0][7]];
+        let b1: [__m512i; 4] = [rb[0][4], rb[0][5], rb[0][6], rb[0][7]];
+        let c1: [__m512i; 4] = [ra[1][4], ra[1][5], ra[1][6], ra[1][7]];
+        let d1: [__m512i; 4] = [rb[1][4], rb[1][5], rb[1][6], rb[1][7]];
+        clmul_acc2_dual(&mut acc4[0], a1[0], b1[0], c1[0], d1[0]);
+        r2_accum_quad_soa(&mut acc[1], a1, b1, c1, d1);
+        let qa: [__m512i; 4] = core::array::from_fn(|m| x(ra[0][m], a1[m]));
+        let qb: [__m512i; 4] = core::array::from_fn(|m| x(rb[0][m], b1[m]));
+        let qc: [__m512i; 4] = core::array::from_fn(|m| x(ra[1][m], c1[m]));
+        let qd: [__m512i; 4] = core::array::from_fn(|m| x(rb[1][m], d1[m]));
+        clmul_acc2_dual(&mut acc4[1], qa[0], qb[0], qc[0], qd[0]);
+        clmul_acc2_dual(&mut acc4[2], qa[1], qb[1], qc[1], qd[1]);
+        clmul_acc2_dual(&mut acc4[4], qa[2], qb[2], qc[2], qd[2]);
+        clmul_acc2_dual(&mut acc4[5], qa[3], qb[3], qc[3], qd[3]);
+        let (ea, eb, ec, ed) = (x(qa[0], qa[1]), x(qb[0], qb[1]), x(qc[0], qc[1]), x(qd[0], qd[1]));
+        let (fa, fb, fc, fd) = (x(qa[2], qa[3]), x(qb[2], qb[3]), x(qc[2], qc[3]), x(qd[2], qd[3]));
+        clmul_acc2_dual(&mut acc4[3], ea, eb, ec, ed);
+        clmul_acc2_dual(&mut acc4[6], fa, fb, fc, fd);
+        clmul_acc2_dual(&mut acc4[7], x(qa[0], qa[2]), x(qb[0], qb[2]), x(qc[0], qc[2]), x(qd[0], qd[2]));
+        clmul_acc2_dual(&mut acc4[8], x(qa[1], qa[3]), x(qb[1], qb[3]), x(qc[1], qc[3]), x(qd[1], qd[3]));
+        clmul_acc2_dual(&mut acc4[9], x(ea, fa), x(eb, fb), x(ec, fc), x(ed, fd));
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct R2PairBuf {
+    ra_lo: [[core::arch::x86_64::__m512i; 8]; 2],
+    ra_hi: [[core::arch::x86_64::__m512i; 8]; 2],
+    rb_lo: [[core::arch::x86_64::__m512i; 8]; 2],
+    rb_hi: [[core::arch::x86_64::__m512i; 8]; 2],
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn gfni_fold_octa_block_rows_soa_lohi(
+    block: *const u8,
+    mats: *const u64,
+    bt: core::arch::x86_64::__m512i,
+    out_lo: &mut [core::arch::x86_64::__m512i; 8],
+    out_hi: &mut [core::arch::x86_64::__m512i; 8],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let m_lo: [__m512i; 8] =
+            core::array::from_fn(|j| _mm512_loadu_si512(mats.add(16 * j).cast::<__m512i>()));
+        let m_hi: [__m512i; 8] =
+            core::array::from_fn(|j| _mm512_loadu_si512(mats.add(16 * j + 8).cast::<__m512i>()));
+        let q = block.cast::<u64>();
+        for g in 0..8usize {
+            let b: [__m512i; 8] =
+                core::array::from_fn(|j| _mm512_set1_epi64(q.add(8 * g + j).read_unaligned() as i64));
+            let fold = |ms: &[__m512i; 8]| {
+                let aff = |j: usize| _mm512_gf2p8affine_epi64_epi8::<0>(b[j], ms[j]);
+                let v1 = _mm512_ternarylogic_epi64::<0x96>(aff(0), aff(1), aff(2));
+                let v2 = _mm512_ternarylogic_epi64::<0x96>(aff(3), aff(4), aff(5));
+                let v3 = _mm512_ternarylogic_epi64::<0x96>(aff(6), aff(7), v1);
+                _mm512_permutexvar_epi8(bt, _mm512_xor_si512(v2, v3))
+            };
+            out_lo[g] = fold(&m_lo);
+            out_hi[g] = fold(&m_hi);
+        }
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn gfni_fold_octa_b_window_rows_soa_v2(
+    win: *const u8,
+    w: usize,
+    mats: *const u64,
+    kappa: *const F128,
+    bt: core::arch::x86_64::__m512i,
+    out_lo: *mut core::arch::x86_64::__m512i,
+    out_hi: *mut core::arch::x86_64::__m512i,
+) {
+    debug_assert!((2..30).contains(&w));
+    unsafe {
+        core::arch::asm!(
+            "call {kernel}",
+            kernel = sym flock_r2_octa_b_window_soa,
+            inout("rdi") win => _,
+            inout("rsi") (w - 2) => _,
+            in("rdx") mats,
+            inout("rcx") kappa => _,
+            inout("r8") out_lo => _,
+            inout("r9") out_hi => _,
+            out("rax") _,
+            in("zmm16") bt,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
+            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
+            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
+            out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        );
+    }
+}
+
+/// Computes `comp = 2` (`mm = lo ^ hi`) for row-quad `h = 0`, saving `mm[0..4]`
+/// into the now-dead `lo[0..4]` slots so `r2_accum_soa_plane_mm_h1_acc4` can
+/// reuse them for `acc4` with a single load and zero extra XORs.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn r2_accum_soa_plane_mm_h0(
+    buf: &mut R2PairBuf,
+    acc_h0: &mut [[core::arch::x86_64::__m512i; 2]; 8],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let a0: [__m512i; 4] = core::array::from_fn(|m| {
+            let v = _mm512_xor_si512(buf.ra_lo[0][m], buf.ra_hi[0][m]);
+            buf.ra_lo[0][m] = v;
+            v
+        });
+        let b0: [__m512i; 4] = core::array::from_fn(|m| {
+            let v = _mm512_xor_si512(buf.rb_lo[0][m], buf.rb_hi[0][m]);
+            buf.rb_lo[0][m] = v;
+            v
+        });
+        let c0: [__m512i; 4] = core::array::from_fn(|m| {
+            let v = _mm512_xor_si512(buf.ra_lo[1][m], buf.ra_hi[1][m]);
+            buf.ra_lo[1][m] = v;
+            v
+        });
+        let d0: [__m512i; 4] = core::array::from_fn(|m| {
+            let v = _mm512_xor_si512(buf.rb_lo[1][m], buf.rb_hi[1][m]);
+            buf.rb_lo[1][m] = v;
+            v
+        });
+        r2_accum_quad_soa(acc_h0, a0, b0, c0, d0);
+    }
+}
+
+/// Completes `comp = 2` (`mm`) for row-quad `h = 1` and `acc4`, reading
+/// `mm[0..4]` from `buf.ra_lo`/`buf.rb_lo` (saved by `r2_accum_soa_plane_mm_h0`).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn r2_accum_soa_plane_mm_h1_acc4(
+    buf: &R2PairBuf,
+    acc_h1: &mut [[core::arch::x86_64::__m512i; 2]; 8],
+    acc4: &mut [[core::arch::x86_64::__m512i; 2]; 10],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let x = |u: __m512i, v: __m512i| _mm512_xor_si512(u, v);
+        let a1: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[0][4 + m], buf.ra_hi[0][4 + m]));
+        let b1: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[0][4 + m], buf.rb_hi[0][4 + m]));
+        let c1: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[1][4 + m], buf.ra_hi[1][4 + m]));
+        let d1: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[1][4 + m], buf.rb_hi[1][4 + m]));
+        clmul_acc2_dual(&mut acc4[0], a1[0], b1[0], c1[0], d1[0]);
+        r2_accum_quad_soa(acc_h1, a1, b1, c1, d1);
+        let qa: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[0][m], a1[m]));
+        let qb: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[0][m], b1[m]));
+        let qc: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[1][m], c1[m]));
+        let qd: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[1][m], d1[m]));
+        clmul_acc2_dual(&mut acc4[1], qa[0], qb[0], qc[0], qd[0]);
+        clmul_acc2_dual(&mut acc4[2], qa[1], qb[1], qc[1], qd[1]);
+        clmul_acc2_dual(&mut acc4[4], qa[2], qb[2], qc[2], qd[2]);
+        clmul_acc2_dual(&mut acc4[5], qa[3], qb[3], qc[3], qd[3]);
+        let (ea, eb, ec, ed) = (x(qa[0], qa[1]), x(qb[0], qb[1]), x(qc[0], qc[1]), x(qd[0], qd[1]));
+        let (fa, fb, fc, fd) = (x(qa[2], qa[3]), x(qb[2], qb[3]), x(qc[2], qc[3]), x(qd[2], qd[3]));
+        clmul_acc2_dual(&mut acc4[3], ea, eb, ec, ed);
+        clmul_acc2_dual(&mut acc4[6], fa, fb, fc, fd);
+        clmul_acc2_dual(&mut acc4[7], x(qa[0], qa[2]), x(qb[0], qb[2]), x(qc[0], qc[2]), x(qd[0], qd[2]));
+        clmul_acc2_dual(&mut acc4[8], x(qa[1], qa[3]), x(qb[1], qb[3]), x(qc[1], qc[3]), x(qd[1], qd[3]));
+        clmul_acc2_dual(&mut acc4[9], x(ea, fa), x(eb, fb), x(ec, fc), x(ed, fd));
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn r2_kara_v2_pipe_step(
+    cur: &mut R2PairBuf,
+    nxt: &mut R2PairBuf,
+    ab_nxt: *const u8,
+    bb_nxt: *const u8,
+    t_nxt: usize,
+    w_nxt: usize,
+    a_even: *const u64,
+    a_odd: *const u64,
+    b_mats: *const R2FoldMats,
+    b_kappa: *const [F128; 8],
+    bt: core::arch::x86_64::__m512i,
+    acc: &mut [[[[core::arch::x86_64::__m512i; 2]; 8]; 2]; 3],
+    acc4: &mut [[[core::arch::x86_64::__m512i; 2]; 10]; 3],
+) {
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use core::arch::x86_64::*;
+    unsafe {
+        let ahead = if w_nxt + 4 >= 30 { A_OCTA_BYTES + (w_nxt + 4 - 28) * 512 } else { (w_nxt + 4) * 512 };
+        let set = 128 * ((w_nxt >> 1) & 3);
+        let bm_idx = 4 * t_nxt + (w_nxt >> 3);
+        let bm = (*b_mats.add(bm_idx)).0.as_ptr();
+        let kp = b_kappa.add(8 * bm_idx + (w_nxt & 7));
+        macro_rules! pf_b {
+            ($win:expr) => {{
+                let wf = $win + 4;
+                let off = if wf >= 30 {
+                    B_OCTA_BYTES + *B_WIN_OFF.get_unchecked(wf - 30)
+                } else {
+                    *B_WIN_OFF.get_unchecked(wf - 2)
+                };
+                let lines = if wf == 29 { 4usize } else { 7usize };
+                for l in 0..lines {
+                    _mm_prefetch(bb_nxt.wrapping_add(off + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                }
+            }};
+        }
+
+        // Stage 1: A(w_nxt) fold (128 p0 GFNI) <-> comp=0 lo accum (104 p5 clmul)
+        gfni_fold_octa_block_rows_soa_lohi(ab_nxt.add(w_nxt * 512), a_even.add(set), bt, &mut nxt.ra_lo[0], &mut nxt.ra_hi[0]);
+        for l in 0..8usize {
+            _mm_prefetch(ab_nxt.wrapping_add(ahead + 64 * l).cast::<i8>(), _MM_HINT_T0);
+        }
+        r2_accum_soa_plane(&cur.ra_lo, &cur.rb_lo, &mut acc[0], &mut acc4[0]);
+
+        // Stage 2: A(w_nxt+1) fold (128 p0 GFNI) <-> comp=1 hi accum (104 p5 clmul)
+        gfni_fold_octa_block_rows_soa_lohi(ab_nxt.add((w_nxt + 1) * 512), a_odd.add(set), bt, &mut nxt.ra_lo[1], &mut nxt.ra_hi[1]);
+        for l in 0..8usize {
+            _mm_prefetch(ab_nxt.wrapping_add(ahead + 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+        }
+        r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut acc[1], &mut acc4[1]);
+
+        // Stage 3: B(w_nxt) fold (~97 p0 GFNI, 0 vzeroupper, 4.5 KiB DSB) <-> comp=2 mm h=0 accum (32 p5 clmul)
+        gfni_fold_octa_b_window_rows_soa_v2(
+            bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 2)),
+            w_nxt,
+            bm,
+            kp.cast::<F128>(),
+            bt,
+            nxt.rb_lo[0].as_mut_ptr(),
+            nxt.rb_hi[0].as_mut_ptr(),
+        );
+        pf_b!(w_nxt);
+        r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
+
+        // Stage 4: B(w_nxt+1) fold (~97 p0 GFNI) <-> comp=2 mm h=1+acc4 accum (72 p5 clmul)
+        gfni_fold_octa_b_window_rows_soa_v2(
+            bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 1)),
+            w_nxt + 1,
+            bm,
+            kp.add(1).cast::<F128>(),
+            bt,
+            nxt.rb_lo[1].as_mut_ptr(),
+            nxt.rb_hi[1].as_mut_ptr(),
+        );
+        pf_b!(w_nxt + 1);
+        r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
+#[inline(never)]
+unsafe fn round2_octa_blocks_r4_red_kara_v2(
+    a_blk: *const u8,
+    b_blk: *const u8,
+    lo_size: usize,
+    bk: &R2EqBake,
+    eq_hi: &[F128; 8],
+) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
+    crate::realign_frame64!();
+    use crate::field::gf2_128::x86_64::{KaraGhashX4, f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use core::arch::x86_64::*;
+    debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
+    debug_assert!(bk.b_mats.len() >= lo_size / 32);
+    assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
+    assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let mut acc = [[[[zero; 2]; 8]; 2]; 3];
+        let mut acc4 = [[[zero; 2]; 10]; 3];
+        let a_even = bk.a_mats.as_ptr().cast::<u64>();
+        let a_odd = bk.a_odd.as_ptr().cast::<u64>();
+        let b_mats = bk.b_mats.as_ptr();
+        let b_kappa = bk.b_kappa.as_ptr();
+        let n_octas = lo_size / 128;
+        if n_octas > 0 {
+            let bt = _mm512_loadu_si512(OCTA_PLANE_OUT.as_ptr().cast::<__m512i>());
+            let mut bufs = [R2PairBuf {
+                ra_lo: [[zero; 8]; 2],
+                ra_hi: [[zero; 8]; 2],
+                rb_lo: [[zero; 8]; 2],
+                rb_hi: [[zero; 8]; 2],
+            }; 2];
+            let (b0, b1) = bufs.split_at_mut(1);
+            let mut cur: &mut R2PairBuf = &mut b0[0];
+            let mut nxt: &mut R2PairBuf = &mut b1[0];
+            // Prologue: fold (t = 0, w = 2..3) into `cur`.
+            {
+                let bm0 = (*b_mats).0.as_ptr();
+                let kp0 = b_kappa.add(2);
+                gfni_fold_octa_block_rows_soa_lohi(a_blk.add(2 * 512), a_even.add(128), bt, &mut cur.ra_lo[0], &mut cur.ra_hi[0]);
+                for l in 0..8usize {
+                    _mm_prefetch(a_blk.wrapping_add(6 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                }
+                gfni_fold_octa_block_rows_soa_lohi(a_blk.add(3 * 512), a_odd.add(128), bt, &mut cur.ra_lo[1], &mut cur.ra_hi[1]);
+                for l in 0..8usize {
+                    _mm_prefetch(a_blk.wrapping_add(7 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                }
+                gfni_fold_octa_b_window_rows_soa_v2(
+                    b_blk,
+                    2,
+                    bm0,
+                    kp0.cast::<F128>(),
+                    bt,
+                    cur.rb_lo[0].as_mut_ptr(),
+                    cur.rb_hi[0].as_mut_ptr(),
+                );
+                for l in 0..7usize {
+                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[4] + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                }
+                gfni_fold_octa_b_window_rows_soa_v2(
+                    b_blk.add(B_WIN_OFF[1]),
+                    3,
+                    bm0,
+                    kp0.add(1).cast::<F128>(),
+                    bt,
+                    cur.rb_lo[1].as_mut_ptr(),
+                    cur.rb_hi[1].as_mut_ptr(),
+                );
+                for l in 0..7usize {
+                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[5] + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                }
+            }
+            let mut t_nxt = 0usize;
+            let mut w_nxt = 4usize;
+            let mut ab = a_blk;
+            let mut bb = b_blk;
+            loop {
+                r2_kara_v2_pipe_step(
+                    cur, nxt, ab, bb, t_nxt, w_nxt, a_even, a_odd, b_mats, b_kappa, bt, &mut acc, &mut acc4,
+                );
+                core::mem::swap(&mut cur, &mut nxt);
+                w_nxt += 2;
+                if w_nxt == 30 {
+                    t_nxt += 1;
+                    if t_nxt == n_octas {
+                        break;
+                    }
+                    w_nxt = 2;
+                    ab = ab.add(A_OCTA_BYTES);
+                    bb = bb.add(B_OCTA_BYTES);
+                }
+            }
+            // Epilogue: accumulate the final pair (n_octas - 1, w = 28..29).
+            r2_accum_soa_plane(&cur.ra_lo, &cur.rb_lo, &mut acc[0], &mut acc4[0]);
+            r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut acc[1], &mut acc4[1]);
+            r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
+            r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
+        }
+        let wv = [f128x4_loadu(eq_hi.as_ptr()), f128x4_loadu(eq_hi.as_ptr().add(4))];
+        let wv64 = [ghash_shift64_x4(wv[0]), ghash_shift64_x4(wv[1])];
+        let lane_sum = |lo: KaraGhashX4, hi: KaraGhashX4| -> F128 {
+            let v = _mm512_xor_si512(
+                ghash_mul_x4_split(lo.reduce_lanes(), wv[0], wv64[0]),
+                ghash_mul_x4_split(hi.reduce_lanes(), wv[1], wv64[1]),
+            );
+            let l = f128x4_extract(v);
+            l[0] + l[1] + l[2] + l[3]
+        };
+        let red: [__m512i; 8] = core::array::from_fn(|i| {
+            let k = |h: usize, ch: usize| KaraGhashX4::from_limbs(acc[0][h][i][ch], acc[1][h][i][ch], acc[2][h][i][ch]);
+            let lanes = [lane_sum(k(0, 0), k(0, 1)), lane_sum(k(1, 0), k(1, 1)), F128::ZERO, F128::ZERO];
+            f128x4_loadu(lanes.as_ptr())
+        });
+        let red4: [__m512i; 10] = core::array::from_fn(|i| {
+            let k = |ch: usize| KaraGhashX4::from_limbs(acc4[0][i][ch], acc4[1][i][ch], acc4[2][i][ch]);
+            let lanes = [lane_sum(k(0), k(1)), F128::ZERO, F128::ZERO, F128::ZERO];
+            f128x4_loadu(lanes.as_ptr())
+        });
+        (red, red4)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
+pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
+    a_blk: *const u8,
+    b_blk: *const u8,
+    lo_size: usize,
+    bk: &R2EqBake,
+    eq_hi: &[F128; 8],
+) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
+    static USE_KARA_V2: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_KARA_V2").is_none());
+    unsafe {
+        if *USE_KARA_V2 {
+            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, bk, eq_hi)
+        } else {
+            round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, bk, eq_hi)
+        }
     }
 }
 
@@ -9499,8 +10047,10 @@ mod octa_round2_tests {
                         for i in 0..10 { want4[i] = _mm512_xor_si512(want4[i], ghash_mul_x4_split(red4[i], w, w64)); }
                     }
                 }
-                let (got, got4) = round2_octa_blocks_r4_red_x86(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
-                assert_eq!(r2_r4_finish(&got, &got4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "case={case}");
+                let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                assert_eq!(r2_r4_finish(&got, &got4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "schoolbook case={case}");
+                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                assert_eq!(r2_r4_finish(&got_v2, &got4_v2, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2 case={case}");
             }
         }
     }
@@ -9554,7 +10104,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
 ) -> ([F128; 8], [F128; 18]) {
     crate::realign_frame64!();
     use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     debug_assert!(lo_size.is_multiple_of(16));
     debug_assert!(!A31 || (B7 && lo_size.is_multiple_of(64)));
@@ -9592,8 +10142,10 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 let w = $w;
                 if (2..30).contains(&w) {
                     let wf = w + 4;
-                    let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
-                    for l in 0..7usize {
+                    let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                    let pf_off = base_off + B_WIN_PF_START[wi];
+                    let nlines = B_WIN_PF_LINES[wi];
+                    for l in 0..nlines {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     rb[w] = gfni_fold_octa_b25_c8_registers(
