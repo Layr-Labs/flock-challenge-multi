@@ -736,12 +736,19 @@ fn prove_packed_padded_inner<C: Challenger>(
             // interleaved recovers the fused kernel's stream-level
             // parallelism over the same total bytes.
             let t_r1 = std::time::Instant::now();
+            let volunteer = || {
+                if let Some(source) = roots {
+                    source.help_round_one();
+                }
+            };
+            let help = (roots.is_some() && !hoisted_flag!("FLOCK_NO_OVL_ASSIST"))
+                .then_some(&volunteer as &(dyn Fn() + Sync));
             #[allow(unused_mut)]
             let mut ab_closure = || {
                 crate::rstrace::ev("r1:ab0", 0);
                 let t = std::time::Instant::now();
-                let ab = crate::zerocheck::univariate_skip_optimized::round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
-                    ab_inner, a_packed, b_packed, m, k_skip, &r, inv_table, padding, peq_idle_arg,
+                let ab = crate::zerocheck::univariate_skip_optimized::round1_ab_with_helpers(
+                    ab_inner, a_packed, b_packed, m, k_skip, &r, inv_table, padding, peq_idle_arg, help,
                 );
                 crate::gaptime::mark("r1: AB closure end");
                 crate::rstrace::ev("r1:ab1", 0);
