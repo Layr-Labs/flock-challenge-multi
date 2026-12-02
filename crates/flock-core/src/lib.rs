@@ -1142,7 +1142,7 @@ pub mod flat_par {
                 if cur >= n {
                     break;
                 }
-                let take = ((n - cur) / (2 * claimers)).max(1);
+                let take = ((n - cur) / (guided_div() * claimers)).max(1);
                 match next.compare_exchange_weak(cur, cur + take, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         for i in cur..cur + take {
@@ -1212,6 +1212,19 @@ pub mod flat_par {
     pub(crate) static TEAM_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     /// Kill switch, read once per process; callers resolve it once per phase.
+    /// Guided-claim divisor: a claimer takes `remaining / (div * claimers)`
+    /// items (min 1). 4 (default) tapers to single-item claims over the last
+    /// 4*claimers items instead of 2*claimers, so the final in-flight items
+    /// are smaller and the end-of-region skew drops. Items and their XOR/sum
+    /// reductions are unchanged. `FLOCK_NO_TAIL_FIX=1` restores 2.
+    #[inline]
+    pub(crate) fn guided_div() -> usize {
+        static D: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            if std::env::var_os("FLOCK_NO_TAIL_FIX").is_some() { 2 } else { 4 }
+        });
+        *D
+    }
+
     pub fn team_enabled() -> bool {
         static ON: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_TEAM").is_none());
@@ -1391,7 +1404,7 @@ pub mod flat_par {
                 if cur >= n {
                     break;
                 }
-                let take = ((n - cur) / (2 * claimers)).max(1);
+                let take = ((n - cur) / (guided_div() * claimers)).max(1);
                 match next.compare_exchange_weak(cur, cur + take, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         for i in cur..cur + take {
@@ -2040,3 +2053,4 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+// ks 123746

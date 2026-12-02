@@ -8490,6 +8490,199 @@ unsafe fn casc_block<const NT_OUT: bool, const B7: bool, const A31: bool>(
     }
 }
 
+/// Memory-resident accumulator update (spill-fix from f6ea73a4).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn wide_ld(p: &WideGhashX4) -> WideGhashX4 {
+    unsafe {
+        WideGhashX4 {
+            lo: core::ptr::read_volatile(&p.lo),
+            hi: core::ptr::read_volatile(&p.hi),
+            mid: core::ptr::read_volatile(&p.mid),
+        }
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn wide_st(p: &mut WideGhashX4, v: WideGhashX4) {
+    unsafe {
+        core::ptr::write_volatile(&mut p.lo, v.lo);
+        core::ptr::write_volatile(&mut p.hi, v.hi);
+        core::ptr::write_volatile(&mut p.mid, v.mid);
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn acc_mul<const MEM: bool>(p: &mut WideGhashX4, x: core::arch::x86_64::__m512i, y: core::arch::x86_64::__m512i) {
+    unsafe {
+        if MEM {
+            let mut a = wide_ld(p);
+            a.mul_acc(x, y);
+            wide_st(p, a);
+        } else {
+            p.mul_acc(x, y);
+        }
+    }
+}
+fn f3_spillfix_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F3_SPILLFIX").is_none());
+    *ON
+}
+
+/// [`casc_block`] with the even/odd window halves handed in directly (formed
+/// by the fused transposes of `fold3_octa_blocks_casc_impl`): `a_e[k]` /
+/// `a_o[k]` are exactly `ev(a_t0[k], a_t1[k])` / `od(a_t0[k], a_t1[k])` of
+/// the tile form, and likewise `aw_*` (lane weights permuted to match) and
+/// `b_*`. Every stored byte and every acc7 operand is identical to
+/// [`casc_block`]'s.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn casc_block_eo<const NT_OUT: bool, const B7: bool, const A31: bool, const MEM: bool>(
+    a_e: [core::arch::x86_64::__m512i; 4],
+    a_o: [core::arch::x86_64::__m512i; 4],
+    aw_e: [core::arch::x86_64::__m512i; 4],
+    aw_o: [core::arch::x86_64::__m512i; 4],
+    eb: [core::arch::x86_64::__m512i; 4],
+    ob: [core::arch::x86_64::__m512i; 4],
+    ap: *mut F128,
+    bp: *mut F128,
+    acc7: &mut [WideGhashX4; 10],
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    unsafe {
+        const { assert!(!A31 || B7) };
+        if A31 {
+            if NT_OUT {
+                stream_tile_as_xmm16(ap, a_e[0], a_e[1], a_e[2], a_e[3]);
+                stream_tile3_as_xmm12(ap.add(16), a_o[0], a_o[1], a_o[2]);
+            } else {
+                for k in 0..4 {
+                    _mm512_storeu_si512(ap.add(4 * k).cast::<__m512i>(), a_e[k]);
+                }
+                for k in 0..3 {
+                    _mm512_storeu_si512(ap.add(16 + 4 * k).cast::<__m512i>(), a_o[k]);
+                }
+            }
+        } else if NT_OUT {
+            stream_tile_as_xmm16(ap, a_e[0], a_e[1], a_e[2], a_e[3]);
+            stream_tile_as_xmm16(ap.add(16), a_o[0], a_o[1], a_o[2], a_o[3]);
+            if !B7 {
+                stream_tile_as_xmm16(bp, eb[0], eb[1], eb[2], eb[3]);
+                stream_tile_as_xmm16(bp.add(16), ob[0], ob[1], ob[2], ob[3]);
+            }
+        } else {
+            for k in 0..4 {
+                _mm512_storeu_si512(ap.add(4 * k).cast::<__m512i>(), a_e[k]);
+                _mm512_storeu_si512(ap.add(16 + 4 * k).cast::<__m512i>(), a_o[k]);
+                if !B7 {
+                    _mm512_storeu_si512(bp.add(4 * k).cast::<__m512i>(), eb[k]);
+                    _mm512_storeu_si512(bp.add(16 + 4 * k).cast::<__m512i>(), ob[k]);
+                }
+            }
+        }
+        if B7 {
+            let p = b7_pack(eb, ob);
+            if NT_OUT {
+                stream_tile_as_xmm16(bp, p[0], p[1], p[2], p[3]);
+                stream_tile3_as_xmm12(bp.add(16), p[4], p[5], p[6]);
+            } else {
+                for (k, v) in p.iter().enumerate() {
+                    _mm512_storeu_si512(bp.add(4 * k).cast::<__m512i>(), *v);
+                }
+            }
+        }
+        acc_mul::<MEM>(&mut acc7[0], aw_o[0], ob[0]);
+        let z0 = _mm512_xor_si512(aw_e[0], aw_o[0]);
+        let z1 = _mm512_xor_si512(aw_e[1], aw_o[1]);
+        let z2 = _mm512_xor_si512(aw_e[2], aw_o[2]);
+        let z3 = _mm512_xor_si512(aw_e[3], aw_o[3]);
+        let y0 = _mm512_xor_si512(eb[0], ob[0]);
+        let y1 = _mm512_xor_si512(eb[1], ob[1]);
+        let y2 = _mm512_xor_si512(eb[2], ob[2]);
+        let y3 = _mm512_xor_si512(eb[3], ob[3]);
+        let z01 = _mm512_xor_si512(z0, z1);
+        let z23 = _mm512_xor_si512(z2, z3);
+        let y01 = _mm512_xor_si512(y0, y1);
+        let y23 = _mm512_xor_si512(y2, y3);
+        acc_mul::<MEM>(&mut acc7[1], z0, y0);
+        acc_mul::<MEM>(&mut acc7[2], z1, y1);
+        acc_mul::<MEM>(&mut acc7[3], z01, y01);
+        acc_mul::<MEM>(&mut acc7[4], z2, y2);
+        acc_mul::<MEM>(&mut acc7[5], z3, y3);
+        acc_mul::<MEM>(&mut acc7[6], z23, y23);
+        acc_mul::<MEM>(&mut acc7[7], _mm512_xor_si512(z0, z2), _mm512_xor_si512(y0, y2));
+        acc_mul::<MEM>(&mut acc7[8], _mm512_xor_si512(z1, z3), _mm512_xor_si512(y1, y3));
+        acc_mul::<MEM>(&mut acc7[9], _mm512_xor_si512(z01, z23), _mm512_xor_si512(y01, y23));
+        a_o[3]
+    }
+}
+
+/// [`casc_finish`] for the fused-transpose pass, whose message accumulators
+/// are split by window parity instead of by lane parity: `acc_e` holds what
+/// the tile form kept in lanes 0 and 2 (even window groups), `acc_o` lanes 1
+/// and 3. Sums every lane of each.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn casc_finish_eo(
+    acc_e: &[WideGhashX4; 8],
+    acc_o: &[WideGhashX4; 8],
+    acc7: &[WideGhashX4; 10],
+    kappa: F128,
+) -> ([F128; 8], [F128; 18]) {
+    use crate::field::gf2_128::x86_64::f128x4_extract;
+    unsafe {
+        let sums = |acc: &[WideGhashX4; 8]| -> [F128; 8] {
+            let x = f128x4_extract(WideGhashX4::fold4_and_reduce(acc[0], acc[1], acc[2], acc[3]));
+            let y = f128x4_extract(WideGhashX4::fold4_and_reduce(acc[4], acc[5], acc[6], acc[7]));
+            [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]
+        };
+        let odd = sums(acc_o);
+        let even = sums(acc_e);
+        let msg: [F128; 8] = core::array::from_fn(|k| odd[k] + kappa * even[k]);
+        let z = WideGhashX4::zero();
+        let q0 = f128x4_extract(WideGhashX4::fold4_and_reduce(acc7[0], acc7[1], acc7[2], acc7[3]));
+        let q1 = f128x4_extract(WideGhashX4::fold4_and_reduce(acc7[4], acc7[5], acc7[6], acc7[7]));
+        let q2 = f128x4_extract(WideGhashX4::fold4_and_reduce(acc7[8], acc7[9], z, z));
+        (
+            msg,
+            [
+                q0[0], odd[0], odd[1], odd[4], odd[2], odd[3], odd[5], odd[6], odd[7],
+                q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3], q2[0], q2[1],
+            ],
+        )
+    }
+}
+
+/// `FLOCK_NO_F3_FUSEDTR=1` restores the original tile-form route of the
+/// octa-block cascade pass.
+pub(crate) fn f3_fusedtr_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F3_FUSEDTR").is_none());
+    *ON
+}
+
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -9264,7 +9457,7 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     debug_assert!(bk.b_mats.len() >= lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
     assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     unsafe {
         // [lane half][row-quad h][accumulator]: both windows of a 16-row set
         // land in the same accumulators (the odd one pre-scaled).
@@ -9727,7 +9920,7 @@ unsafe fn r2_kara_v2_pipe_step(
     acc: &mut [[[[core::arch::x86_64::__m512i; 2]; 8]; 2]; 3],
     acc4: &mut [[[core::arch::x86_64::__m512i; 2]; 10]; 3],
 ) {
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     unsafe {
         let ahead = if w_nxt + 4 >= 30 { A_OCTA_BYTES + (w_nxt + 4 - 28) * 512 } else { (w_nxt + 4) * 512 };
@@ -9812,7 +10005,7 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
     crate::realign_frame64!();
     use crate::field::gf2_128::x86_64::{KaraGhashX4, f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
     debug_assert!(bk.b_mats.len() >= lo_size / 32);
@@ -10147,9 +10340,60 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
     b_canon: &[F128; 4],
     kappa6: F128,
 ) -> ([F128; 8], [F128; 18]) {
+    unsafe {
+        if f3_fusedtr_enabled() {
+            if f3_spillfix_enabled() {
+                fold3_octa_blocks_casc_impl::<NT_OUT, B7, A31, true, true>(
+                    a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
+                )
+            } else {
+                fold3_octa_blocks_casc_impl::<NT_OUT, B7, A31, true, false>(
+                    a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
+                )
+            }
+        } else {
+            fold3_octa_blocks_casc_impl::<NT_OUT, B7, A31, false, false>(
+                a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
+            )
+        }
+    }
+}
+
+/// `FUSED` forms the even/odd window-half registers straight from the fold
+/// outputs (see [`casc_block_eo`]); otherwise the original tile route.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn fold3_octa_blocks_casc_impl<
+    const NT_OUT: bool,
+    const B7: bool,
+    const A31: bool,
+    const FUSED: bool,
+    const MEM: bool,
+>(
+    a_blk: *const u8,
+    b_blk: *const u8,
+    outs: &[(*mut F128, *mut F128); 8],
+    eq_hi: &[F128; 8],
+    lo_size: usize,
+    cfold8: &CFoldMats8,
+    b_kappa8: &OctaBC8Kappa,
+    wt: &[F128],
+    b_canon: &[F128; 4],
+    kappa6: F128,
+) -> ([F128; 8], [F128; 18]) {
     crate::realign_frame64!();
     use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     debug_assert!(lo_size.is_multiple_of(16));
     debug_assert!(!A31 || (B7 && lo_size.is_multiple_of(64)));
@@ -10159,6 +10403,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         // lane's chunk weight `eq_hi` is folded into that weight and all
         // eight chunks share one accumulator set.
         let mut acc = [WideGhashX4::zero(); 8];
+        let mut acc_o = [WideGhashX4::zero(); 8];
         let mut acc7 = [WideGhashX4::zero(); 10];
         let mut a7s = [[_mm512_setzero_si512(); 4]; 8];
         let eqs: [(__m512i, __m512i); 8] = core::array::from_fn(|lane| ghash_broadcast_split(eq_hi[lane]));
@@ -10186,9 +10431,11 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($bb:expr, $w:expr) => {{
                 let w = $w;
                 if (2..30).contains(&w) {
-                    let wf = w + 4;
-                    let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
-                    for l in 0..7usize {
+                    let wf = w + 1;
+                    let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                    let pf_off = base_off + B_WIN_PF_START[wi];
+                    let nlines = B_WIN_PF_LINES[wi];
+                    for l in 0..nlines {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     rb[w] = gfni_fold_octa_b25_c8_registers(
@@ -10204,7 +10451,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 for l in 0..16usize {
-                    _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch($ab.wrapping_add((w0 + 2) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 let [a0, a1, a2, a3] = gfni_fold_octa_block_pair2_c8_registers($ab.add(w0 * 512), cfold8);
                 ra[w0] = [a0, a1];
@@ -10213,14 +10460,14 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 fold_b_win!($bb, w0 + 1);
                 if w0 + 3 < 31 {
                     for l in 0..16usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     let [a4, a5, a6, a7] = gfni_fold_octa_block_pair2_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                     ra[w0 + 2] = [a4, a5];
                     ra[w0 + 3] = [a6, a7];
                 } else {
                     for l in 0..8usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     ra[w0 + 2] = gfni_fold_octa_block_g0_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                 }
@@ -10234,15 +10481,36 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         let mut tiles = [[_mm512_setzero_si512(); 16]; 8];
         macro_rules! build_tiles {
             () => {
-                for half in 0..2usize {
+                if FUSED {
+                    // [0..4] = A even windows (k, k+8, k+16, k+24 in lanes
+                    // 0..3), [4..8] = A odd windows (k+4, k+12, ...), [8..12]
+                    // / [12..16] = B even / odd: exactly the tile form's
+                    // ev/od shuffle outputs.
                     for k in 0..4usize {
-                        let w0 = 16 * half + k;
                         for ch in 0..2usize {
-                            let t = transpose4_lanes(ra[w0][ch], ra[w0 + 4][ch], ra[w0 + 8][ch], ra[w0 + 12][ch]);
-                            let u = transpose4_lanes(rb[w0][ch], rb[w0 + 4][ch], rb[w0 + 8][ch], rb[w0 + 12][ch]);
+                            let ae = transpose4_lanes(ra[k][ch], ra[k + 8][ch], ra[k + 16][ch], ra[k + 24][ch]);
+                            let ao = transpose4_lanes(ra[k + 4][ch], ra[k + 12][ch], ra[k + 20][ch], ra[k + 28][ch]);
+                            let be = transpose4_lanes(rb[k][ch], rb[k + 8][ch], rb[k + 16][ch], rb[k + 24][ch]);
+                            let bo = transpose4_lanes(rb[k + 4][ch], rb[k + 12][ch], rb[k + 20][ch], rb[k + 28][ch]);
                             for c in 0..4usize {
-                                tiles[4 * ch + c][4 * half + k] = t[c];
-                                tiles[4 * ch + c][8 + 4 * half + k] = u[c];
+                                tiles[4 * ch + c][k] = ae[c];
+                                tiles[4 * ch + c][4 + k] = ao[c];
+                                tiles[4 * ch + c][8 + k] = be[c];
+                                tiles[4 * ch + c][12 + k] = bo[c];
+                            }
+                        }
+                    }
+                } else {
+                    for half in 0..2usize {
+                        for k in 0..4usize {
+                            let w0 = 16 * half + k;
+                            for ch in 0..2usize {
+                                let t = transpose4_lanes(ra[w0][ch], ra[w0 + 4][ch], ra[w0 + 8][ch], ra[w0 + 12][ch]);
+                                let u = transpose4_lanes(rb[w0][ch], rb[w0 + 4][ch], rb[w0 + 8][ch], rb[w0 + 12][ch]);
+                                for c in 0..4usize {
+                                    tiles[4 * ch + c][4 * half + k] = t[c];
+                                    tiles[4 * ch + c][8 + 4 * half + k] = u[c];
+                                }
                             }
                         }
                     }
@@ -10263,17 +10531,83 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             let more = octa + 1 < n_octas;
             let ab = a_blk.add((octa + 1) * A_OCTA_BYTES);
             let bb = b_blk.add((octa + 1) * B_OCTA_BYTES);
+            // Fused route: the lane weights in even/odd window order,
+            // [w0, w2, w8, w10] and [w1, w3, w9, w11] of this octa's table.
+            let (wev, wod) = if FUSED {
+                use super::super::lane_select;
+                const IE: [u64; 8] = lane_select([(0, 0), (0, 2), (1, 0), (1, 2)]);
+                const IO: [u64; 8] = lane_select([(0, 1), (0, 3), (1, 1), (1, 3)]);
+                let wl = _mm512_loadu_si512(wt_ptr.add(x_lo) as *const __m512i);
+                let wh = _mm512_loadu_si512(wt_ptr.add(x_lo + 8) as *const __m512i);
+                let ie = _mm512_loadu_si512(IE.as_ptr().cast::<__m512i>());
+                let io = _mm512_loadu_si512(IO.as_ptr().cast::<__m512i>());
+                (_mm512_permutex2var_epi64(wl, ie, wh), _mm512_permutex2var_epi64(wl, io, wh))
+            } else {
+                (_mm512_setzero_si512(), _mm512_setzero_si512())
+            };
             for lane in 0..8usize {
                 if more {
                     fold_windows4!(ab, bb, 4 * lane);
                 }
                 let t = &tiles[lane];
+                let (a_out_ptr, b_out_ptr) = outs[lane];
+                let (e, e64) = eqs[lane];
+                let j = (x_lo / 16) % 4;
+                let group = a_out_ptr.add(124 * (x_lo / 64));
+                if FUSED {
+                    let (ae, ao) = ([t[0], t[1], t[2], t[3]], [t[4], t[5], t[6], t[7]]);
+                    let (be, bo) = ([t[8], t[9], t[10], t[11]], [t[12], t[13], t[14], t[15]]);
+                    let w = ghash_mul_x4_split(wev, e, e64);
+                    let w64 = ghash_shift64_x4(w);
+                    let ew = [0, 1, 2, 3].map(|k| ghash_mul_x4_split(ae[k], w, w64));
+                    let w = ghash_mul_x4_split(wod, e, e64);
+                    let w64 = ghash_shift64_x4(w);
+                    let ow = [0, 1, 2, 3].map(|k| ghash_mul_x4_split(ao[k], w, w64));
+                    let z7 = casc_block_eo::<NT_OUT, B7, A31, MEM>(
+                        ae, ao, ew, ow, be, bo,
+                        if A31 { group.add(28 * j) } else { a_out_ptr.add(2 * x_lo) },
+                        if B7 { b_out_ptr.add(7 * x_lo / 4) } else { b_out_ptr.add(2 * x_lo) },
+                        &mut acc7,
+                    );
+                    if A31 {
+                        a7s[lane][j] = z7;
+                        if j == 3 {
+                            let p = a31_pack(a7s[lane]);
+                            if NT_OUT {
+                                stream_tile3_as_xmm12(group.add(112), p[0], p[1], p[2]);
+                            } else {
+                                for (k, v) in p.iter().enumerate() {
+                                    _mm512_storeu_si512(group.add(112 + 4 * k).cast::<__m512i>(), *v);
+                                }
+                            }
+                        }
+                    }
+                    // Same combinations as the tile route, split by window
+                    // parity: even windows into `acc`, odd into `acc_o`.
+                    macro_rules! msg {
+                        ($acc:ident, $a:ident, $b:ident) => {{
+                            let (a0, a1, a2, a3) = ($a[0], $a[1], $a[2], $a[3]);
+                            let (b0, b1, b2, b3) = ($b[0], $b[1], $b[2], $b[3]);
+                            acc_mul::<MEM>(&mut $acc[0], a1, b1);
+                            acc_mul::<MEM>(&mut $acc[1], _mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1));
+                            acc_mul::<MEM>(&mut $acc[2], a3, b3);
+                            acc_mul::<MEM>(&mut $acc[3], _mm512_xor_si512(a2, a3), _mm512_xor_si512(b2, b3));
+                            acc_mul::<MEM>(&mut $acc[4], a2, b2);
+                            let (ea, eb) = (_mm512_xor_si512(a0, a2), _mm512_xor_si512(b0, b2));
+                            let (oa, ob) = (_mm512_xor_si512(a1, a3), _mm512_xor_si512(b1, b3));
+                            acc_mul::<MEM>(&mut $acc[5], ea, eb);
+                            acc_mul::<MEM>(&mut $acc[6], oa, ob);
+                            acc_mul::<MEM>(&mut $acc[7], _mm512_xor_si512(ea, oa), _mm512_xor_si512(eb, ob));
+                        }};
+                    }
+                    msg!(acc, ew, be);
+                    msg!(acc_o, ow, bo);
+                    continue;
+                }
                 let a_tile = [t[0], t[1], t[2], t[3]];
                 let c_tile = [t[4], t[5], t[6], t[7]];
                 let [b0, b1, b2, b3] = [t[8], t[9], t[10], t[11]];
                 let [d0, d1, d2, d3] = [t[12], t[13], t[14], t[15]];
-                let (a_out_ptr, b_out_ptr) = outs[lane];
-                let (e, e64) = eqs[lane];
                 let w = ghash_mul_x4_split(_mm512_loadu_si512(wt_ptr.add(x_lo) as *const __m512i), e, e64);
                 let w64 = ghash_shift64_x4(w);
                 let a0w = ghash_mul_x4_split(a_tile[0], w, w64);
@@ -10287,8 +10621,6 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 let c2w = ghash_mul_x4_split(c_tile[2], w, w64);
                 let c3w = ghash_mul_x4_split(c_tile[3], w, w64);
 
-                let j = (x_lo / 16) % 4;
-                let group = a_out_ptr.add(124 * (x_lo / 64));
                 let z7 = casc_block::<NT_OUT, B7, A31>(
                     a_tile, c_tile, [a0w, a1w, a2w, a3w], [c0w, c1w, c2w, c3w],
                     [b0, b1, b2, b3], [d0, d1, d2, d3],
@@ -10351,7 +10683,11 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
         if NT_OUT {
             _mm_sfence();
         }
-        casc_finish(&acc, &acc7, kappa6)
+        if FUSED {
+            casc_finish_eo(&acc, &acc_o, &acc7, kappa6)
+        } else {
+            casc_finish(&acc, &acc7, kappa6)
+        }
     }
 }
 
@@ -10479,6 +10815,36 @@ mod octa_casc_tests {
             }
             assert_eq!(got.0, sums, "sums case={case}");
             assert_eq!(got.1, la7, "la7 case={case}");
+
+            // Fused-transpose route against the original tile route, over
+            // every output layout the pass supports (bytes and returns).
+            macro_rules! fused_vs_orig {
+                ($nt:literal, $b7:literal, $a31:literal) => {{
+                    let (al, bl) = if $a31 { (alen, blen) } else if $b7 { (2 * lo, blen) } else { (2 * lo, 2 * lo) };
+                    let mut oa = [vec![vec![F128::ZERO; al + 8]; 8], vec![vec![F128::ZERO; al + 8]; 8]];
+                    let mut ob = [vec![vec![F128::ZERO; bl + 8]; 8], vec![vec![F128::ZERO; bl + 8]; 8]];
+                    let mut res = Vec::new();
+                    for f in 0..2 {
+                        let outs: [(*mut F128, *mut F128); 8] =
+                            std::array::from_fn(|l| (oa[f][l].as_mut_ptr(), ob[f][l].as_mut_ptr()));
+                        res.push(unsafe {
+                            if f == 0 {
+                                fold3_octa_blocks_casc_impl::<$nt, $b7, $a31, false, false>(
+                                    blk_a.as_ptr(), blk_b.as_ptr(), &outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt, &b_canon, kappa6)
+                            } else {
+                                fold3_octa_blocks_casc_impl::<$nt, $b7, $a31, true, true>(
+                                    blk_a.as_ptr(), blk_b.as_ptr(), &outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt, &b_canon, kappa6)
+                            }
+                        });
+                    }
+                    assert_eq!(res[0], res[1], "fused returns case={case} nt={} b7={} a31={}", $nt, $b7, $a31);
+                    assert_eq!(oa[0], oa[1], "fused a_out case={case} nt={} b7={} a31={}", $nt, $b7, $a31);
+                    assert_eq!(ob[0], ob[1], "fused b_out case={case} nt={} b7={} a31={}", $nt, $b7, $a31);
+                }};
+            }
+            fused_vs_orig!(false, true, true);
+            fused_vs_orig!(false, true, false);
+            fused_vs_orig!(false, false, false);
         }
     }
 }
