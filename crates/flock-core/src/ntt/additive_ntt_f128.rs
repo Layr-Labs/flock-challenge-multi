@@ -170,13 +170,35 @@ fn cached_standard_twiddles(dim: usize, evals: &[Vec<F128>]) -> Option<Arc<[F128
     Some(
         tables[dim]
             .get_or_init(|| {
-                Arc::from(
+                let twiddles: Arc<[F128]> = Arc::from(
                     precompute_twiddles(evals)
                         .expect("standard production domain should fit twiddle cache"),
-                )
+                );
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                promote_twiddle_pages(&twiddles);
+                twiddles
             })
             .clone(),
     )
+}
+
+/// The deep NTT interleaves reads from several layers of this persistent
+/// table with its codeword stream. Promote only full 2 MiB frames of the
+/// final Arc allocation, after the Vec-to-Arc copy and before publication.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn promote_twiddle_pages(twiddles: &[F128]) {
+    const HUGE: usize = 2 << 20;
+    let base = twiddles.as_ptr() as usize;
+    let start = base.next_multiple_of(HUGE);
+    let end = (base + std::mem::size_of_val(twiddles)) & !(HUGE - 1);
+    if start >= end
+        || std::env::var_os("FLOCK_NO_TWIDDLE_THP").is_some()
+        || std::env::var_os("FLOCK_NO_HUGEPAGES").is_some()
+    {
+        return;
+    }
+    crate::advise_hugepages(start as *mut u8, end - start);
+    crate::collapse_hugepages(start as *mut u8, end - start);
 }
 
 /// Interleaved lane count of the ranked production commitment.
@@ -1425,6 +1447,27 @@ fn select_st_fmp_bufs(requested: Option<usize>) -> usize {
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
+fn st_fmp_bufs_gen() -> usize {
+    // Generated-input schedule: four staging slots (lookahead, see `look` in
+    // `st_fmp_run_claimed`) unless FLOCK_NO_ST4 restores the three-slot ring.
+    static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        let dflt = if std::env::var_os("FLOCK_NO_ST4").is_some() { 3 } else { 4 };
+        select_st_fmp_bufs(
+            std::env::var("FLOCK_NTT_ST_FMP_BUFS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .or(Some(dflt)),
+        )
+    });
+    *N
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 fn st_fmp_bufs() -> usize {
     static N: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         select_st_fmp_bufs(
@@ -1471,6 +1514,15 @@ fn st_fmp_balanced_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 const ST_FMP_BALANCED_BUFS: usize = 3;
+/// The four-slot ring also supports the balanced hand-off (a superset of the
+/// three-slot free-slot conditions), plus the lookahead schedule.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+const ST_FMP_LOOK_BUFS: usize = 4;
 
 /// Handoff state for one physical core under the `F ‖ (M+P)` split.
 ///
@@ -1795,7 +1847,7 @@ fn st_fmp_run(
         return false;
     };
     let n_pairs = pairs.len();
-    let nbuf = st_fmp_bufs();
+    let nbuf = if produce.is_some() { st_fmp_bufs_gen() } else { st_fmp_bufs() };
     // The broadcast must cover the whole pool, this call must own the pool
     // (not be nested inside another rayon region), and there must be enough
     // tasks for the pipeline to fill.
@@ -1839,7 +1891,7 @@ fn st_fmp_run_claimed(
     assert_eq!(n_pairs * 2, rayon::current_num_threads());
     assert!((2..=ST_FMP_CAP).contains(&nbuf));
     assert!(produce.is_none() || (n_tasks == 2048 && row_len == 64));
-    let balanced = balanced && produce.is_some() && nbuf == ST_FMP_BALANCED_BUFS;
+    let balanced = balanced && produce.is_some() && (nbuf == ST_FMP_BALANCED_BUFS || nbuf == ST_FMP_LOOK_BUFS);
     static ASSIST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var_os("FLOCK_NO_LD_FOLD_ASSIST").is_none()
     });
@@ -1861,8 +1913,16 @@ fn st_fmp_run_claimed(
         std::env::var_os("FLOCK_NO_NTT_ST_FMP_FANN").is_none()
     });
     let fann = balanced && *FANN;
-    let assist_first = fann;
-    let half = half.filter(|_| fann && assist.is_some() && st2_half_enabled());
+    // Four-slot lookahead (default for generated input): F announces and
+    // produces group g+1 (p0 witness work) as soon as group g is seeded, while
+    // M+P folds g's second task (p5), and folds its own task afterwards, so the
+    // two SMT siblings run complementary work. `FLOCK_NO_ST4` restores the
+    // three-slot schedule.
+    let look = fann && nbuf == ST_FMP_LOOK_BUFS && produce.is_some();
+    // M+P's publish of its old task frees the slot F's lookahead announce
+    // waits for, so under lookahead it goes before the assist.
+    let assist_first = fann && !look;
+    let half = half.filter(|_| fann && !look && assist.is_some() && st2_half_enabled());
     crate::rstrace::ev("st:setup", 0);
     // Engagement is PRINTED, never inferred. Diagnostics only: the ranked
     // worker runs under `env_clear()`, so this is compiled in and dead there.
@@ -1898,7 +1958,7 @@ fn st_fmp_run_claimed(
             .ok().and_then(|s| s.parse().ok())
             .filter(|n| *n < 64).unwrap_or(15)
     });
-    let huge_stage = produce.is_some() && nbuf == 3 && row_len == 64 && *HUGE_STAGE;
+    let huge_stage = produce.is_some() && (nbuf == 3 || nbuf == 4) && row_len == 64 && *HUGE_STAGE;
     let states: Vec<StFmpPair> = (0..n_pairs).map(|_| StFmpPair::new()).collect();
     static HELP: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_HELP").is_none());
@@ -1972,9 +2032,50 @@ fn st_fmp_run_claimed(
                     std::hint::spin_loop();
                 }
             }
+            // Lookahead: claim, announce and produce the group whose first
+            // task has per-pair index `gi`. Returns false when no group is
+            // left. Four slots: the group's slots held tasks `gi - 4` (F's,
+            // published by F in program order) and `gi - 3` (M+P's, published
+            // at its `mp_pub` release, awaited here); F's own task `gi - 2`
+            // is still unfolded and its slot is NOT among them.
+            let announce = |gi: usize, epoch: &mut usize| -> bool {
+                let produce = produce.unwrap();
+                let first_r = next.fetch_add(2, Ordering::Relaxed);
+                if first_r >= n_tasks {
+                    return false;
+                }
+                if gi >= 4 {
+                    while st.mp_pub.load(Ordering::Acquire) < gi - 2 {
+                        if st.mp_gone.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        std::hint::spin_loop();
+                    }
+                }
+                let b = f_bufp as *mut F128;
+                // SAFETY: both slots lie inside M+P's staging, which lives
+                // until DrainGuard has observed `f_gone`.
+                let (o0, o1) = unsafe {
+                    (b.add((gi % nbuf) * stride), b.add(((gi + 1) % nbuf) * stride))
+                };
+                st.producer_output[0].store(o0 as usize, Ordering::Relaxed);
+                st.producer_output[1].store(o1 as usize, Ordering::Relaxed);
+                st.group.store(first_r / 2, Ordering::Release);
+                *epoch += 1;
+                st.announced.store(*epoch, Ordering::Release);
+                produce(first_r / 2, 1, o0 as *mut F128, o1 as *mut F128, core::ptr::null());
+                unsafe { core::arch::x86_64::_mm_sfence() };
+                st.witness_done.store(*epoch, Ordering::Release);
+                true
+            };
+            let mut more = true;
+            if look && !announce(0, &mut epoch) {
+                return;
+            }
             loop {
                 if let Some(produce) = produce
                     && i.is_multiple_of(2)
+                    && !look
                 {
                     let group = if fann {
                         // Claim the next group here, the moment this
@@ -2058,6 +2159,11 @@ fn st_fmp_run_claimed(
                     }
                     std::hint::spin_loop();
                 }
+                if look {
+                    // Group `i/2` is seeded: produce the next group now,
+                    // while M+P folds task `i + 1`, then fold task `i`.
+                    more = announce(i + 2, &mut epoch);
+                }
                 let bufp = st.bufp.load(Ordering::Acquire) as *mut F128;
                 let s = i % nbuf;
                 // SAFETY: the acquire above synchronises with the M+P
@@ -2094,6 +2200,10 @@ fn st_fmp_run_claimed(
                     }
                     crate::rstrace::evd("f:pub", i as u32);
                     st.folded.store(i + 1, Ordering::Release);
+                    if look && !more {
+                        // No further group: nothing left for this sibling.
+                        return;
+                    }
                     // The group's second task is M+P's to fold and publish.
                     i += 2;
                     continue;
@@ -2114,7 +2224,11 @@ fn st_fmp_run_claimed(
         // write. A small cache-line color leaves the complete three-slot
         // payload inside that frame while offsetting its L1 set mapping.
         let mut staging = staging_block(
-            if huge_stage { 4096 } else { 512 * nbuf + extra_rows }, row_len);
+            // Four slots (2 MiB + pads) need a 2 MiB frame plus the whole
+            // payload: 6 MiB covers the worst-case frame alignment offset.
+            // Same size every proof, so the recycling allocator hands the
+            // warm proof's block to the timed proof.
+            if huge_stage { if nbuf == 4 { 6144 } else { 4096 } } else { 512 * nbuf + extra_rows }, row_len);
         let stage_offset = if huge_stage {
             staging.as_mut_ptr().align_offset(1usize << *STAGE_ALIGN_LOG)
                 + *STAGE_COLOR * (64 / core::mem::size_of::<F128>())
@@ -2409,6 +2523,9 @@ fn st_fmp_run_claimed(
     if prewake_at != 0 {
         crate::r1_owner_awake::prewake_reset();
     }
+    let finished = AtomicUsize::new(0);
+    let owner = (prewake_at != 0 && crate::r1_owner_awake::async_prewake() && crate::is_pool_owner())
+        .then(rayon::current_thread_index).flatten();
     crate::rstrace::ev("st:bcast", 0);
     rayon::broadcast(|ctx| {
         let idx = ctx.index();
@@ -2454,6 +2571,21 @@ fn st_fmp_run_claimed(
         crate::rstrace::evd("dp:ret", idx as u32);
         if prewake_at != 0 {
             crate::r1_owner_awake::prewake_arrive(prewake_at);
+        }
+        if let Some(owner) = owner {
+            finished.fetch_add(1, Ordering::Release);
+            if idx == owner {
+                // Let retiring workers leave the broadcast before its owner
+                // reaches Rayon's sleeping join or takes the queued wakeup.
+                // Limit the wait in case a worker is descheduled or unwinds.
+                let start = std::time::Instant::now();
+                while finished.load(Ordering::Acquire) != n_workers {
+                    if start.elapsed() >= std::time::Duration::from_micros(250) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
         }
     });
     true
@@ -2703,6 +2835,34 @@ impl AdditiveNttF128 {
         }
         let v = &self.evals[self.log_domain_size() - layer - 1];
         span_get(&v[1..], block)
+    }
+
+    /// Apply three layers to one block of eight (possibly grouped) rows.
+    #[inline]
+    fn transform_three_layer_block(
+        &self,
+        data: &mut [F128],
+        layer: usize,
+        block: usize,
+        lanes: usize,
+        dense_lanes: usize,
+    ) {
+        let twiddles = [
+            self.twiddle(layer, block),
+            self.twiddle(layer + 1, 2 * block),
+            self.twiddle(layer + 1, 2 * block + 1),
+            self.twiddle(layer + 2, 4 * block),
+            self.twiddle(layer + 2, 4 * block + 1),
+            self.twiddle(layer + 2, 4 * block + 2),
+            self.twiddle(layer + 2, 4 * block + 3),
+        ];
+        assert_eq!(data.len(), 8 * lanes);
+        debug_assert!(dense_lanes <= lanes);
+        // SAFETY: the mutable slice covers all eight rows. The caller supplies
+        // the dense prefix for odd rows, or the full width for a dense block.
+        unsafe {
+            kernels::butterfly_fused_3layer_rows(data.as_mut_ptr(), lanes, dense_lanes, &twiddles)
+        }
     }
 
     /// Forward additive NTT in place. `data.len()` must be `2^log_d` for some
@@ -5110,6 +5270,9 @@ impl AdditiveNttF128 {
             && deep_block_fuse_enabled();
 
         let rs_f33 = force_n_top.is_some() && rs_f33_enabled();
+        static TILE_L1_F33: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_L1_F33_TILE").is_none());
+        let tile_l1_f33 = rs_f33 && (log_d, n_top, num_ntts) == (18, 8, 8) && *TILE_L1_F33;
         let deep_sub = |sub_idx: usize,
                         sub_data: &mut [F128],
                         block_cb: Option<&(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync)>,
@@ -5192,33 +5355,30 @@ impl AdditiveNttF128 {
                         // fused-two. Layers log_d−6..log_d−3 act on 64-position
                         // blocks whose 8-position runs share every twiddle, so
                         // the fused-three kernel runs on eight 8-position
-                        // super-rows (8·num_ntts lanes); the final three take
-                        // the existing fused-three branch (LOW inner twiddles).
+                        // super-rows (8·num_ntts lanes). The final three act
+                        // independently on the eight children of each block.
                         // Same butterflies, twiddles, per-lane order → same bytes.
                         let nn8 = num_ntts * 8;
-                        for block_in_sub in 0..num_blocks_in_sub {
+                        for (block_in_sub, block) in
+                            sub_data.chunks_exact_mut(block_bytes).enumerate()
+                        {
                             let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                            let mut tw = [F128 { lo: 0, hi: 0 }; 7];
-                            tw[0] = self.twiddle(layer, global_block);
-                            for s in 0..2 {
-                                tw[1 + s] = self.twiddle(layer + 1, 2 * global_block + s);
-                            }
-                            for s in 0..4 {
-                                tw[3 + s] = self.twiddle(layer + 2, 4 * global_block + s);
-                            }
-                            let block_start = block_in_sub * block_bytes;
-                            // SAFETY: the block is eight consecutive super-rows
-                            // of `nn8` lanes owned by this sub-group task.
-                            unsafe {
-                                kernels::butterfly_fused_3layer_rows(
-                                    sub_data[block_start..block_start + block_bytes].as_mut_ptr(),
-                                    nn8,
-                                    nn8,
-                                    &tw,
-                                );
+                            self.transform_three_layer_block(block, layer, global_block, nn8, nn8);
+                            if tile_l1_f33 {
+                                // The next three layers access only the eight child blocks of
+                                // this 8 KiB tile. Finish them before loading the next tile.
+                                for (j, child) in block.chunks_exact_mut(nn8).enumerate() {
+                                    self.transform_three_layer_block(
+                                        child, layer + 3, 8 * global_block + j, num_ntts, num_ntts,
+                                    );
+                                }
                             }
                         }
-                        layer += 3;
+                        #[cfg(test)]
+                        if tile_l1_f33 {
+                            FUSED3_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        layer += if tile_l1_f33 { 6 } else { 3 };
                         continue;
                     }
                     if layer + 3 < log_d {
@@ -5275,30 +5435,13 @@ impl AdditiveNttF128 {
                         // zero-odd-row contract. The two even-stride layers
                         // it fuses have preserved that tail up to here.
                         let dense_lanes = num_ntts - odd_tail;
-                        for block_in_sub in 0..num_blocks_in_sub {
+                        for (block_in_sub, block) in
+                            sub_data.chunks_exact_mut(block_bytes).enumerate()
+                        {
                             let global_block = sub_idx * num_blocks_in_sub + block_in_sub;
-                            let mut tw = [F128 { lo: 0, hi: 0 }; 7];
-                            tw[0] = self.twiddle(layer, global_block);
-                            for s in 0..2 {
-                                tw[1 + s] = self.twiddle(layer + 1, 2 * global_block + s);
-                            }
-                            for s in 0..4 {
-                                tw[3 + s] = self.twiddle(layer + 2, 4 * global_block + s);
-                            }
-                            let block_start = block_in_sub * block_bytes;
-                            let block = &mut sub_data[block_start..block_start + block_bytes];
-                            debug_assert_eq!(block.len(), 8 * num_ntts);
-                            // SAFETY: `block` is eight consecutive rows of
-                            // `num_ntts` lanes, owned exclusively by this
-                            // sub-group task.
-                            unsafe {
-                                kernels::butterfly_fused_3layer_rows(
-                                    block.as_mut_ptr(),
-                                    num_ntts,
-                                    dense_lanes,
-                                    &tw,
-                                );
-                            }
+                            self.transform_three_layer_block(
+                                block, layer, global_block, num_ntts, dense_lanes,
+                            );
                         }
                         layer += 3;
                     } else if layer + 1 < log_d {
@@ -5979,7 +6122,7 @@ impl AdditiveNttF128 {
                 let n_subs = 1usize << n_top;
                 let chunks = n_chunks.clamp(1, n_subs);
 
-                if std::env::var_os("FLOCK_NTT_STREAM_BARRIERS").is_some() {
+                if crate::pt_env_set!("FLOCK_NTT_STREAM_BARRIERS") {
                     // Kill switch: season-1 scheme — ordered super-chunks
                     // with a rayon barrier per chunk, callbacks on the
                     // calling thread. Costs ~10 ms of fork-join idle per
@@ -7266,6 +7409,22 @@ impl Seed6Plan {
         staging_block(128, self.nn)
     }
 
+    /// Fill the 64 input runs of one seed task in butterfly order. Across
+    /// all tasks the runs partition the source message.
+    pub(crate) fn stage_runs(
+        &self,
+        rc: usize,
+        buf: &mut [F128],
+        mut fill: impl FnMut(usize, &mut [F128]),
+    ) {
+        let gathered = &mut buf[64 * self.nn..128 * self.nn];
+        crate::rstrace::evd("s6:task", rc as u32);
+        for (index, run) in gathered.chunks_exact_mut(self.nn).enumerate() {
+            let row = (index / 16) * self.q + (index % 16) * self.s16 + rc * self.rr;
+            fill(row, run);
+        }
+    }
+
     /// Run task `rc`: the incumbent per-task body of the seed6 pass.
     ///
     /// # Safety
@@ -7280,27 +7439,25 @@ impl Seed6Plan {
         rc: usize,
         buf: &mut Vec<F128>,
     ) {
+        // The power-of-two strides alias in L1/L2; gather once so the
+        // butterflies can reuse each run in contiguous scratch.
+        self.stage_runs(rc, buf, |row, run| unsafe {
+            core::ptr::copy_nonoverlapping(src.add(row * self.num_ntts), run.as_mut_ptr(), run.len());
+        });
+        unsafe { self.run_staged::<NT>(dst, rc, buf) };
+    }
+
+    /// # Safety
+    /// Same destination and fence requirements as `run`. The caller has
+    /// completed `stage_runs` for this task and buffer.
+    pub(crate) unsafe fn run_staged<const NT: bool>(&self, dst: *mut F128, rc: usize, buf: &mut [F128]) {
         let (num_ntts, q, s16, rr, nn) = (self.num_ntts, self.q, self.s16, self.rr, self.nn);
         let (seed_tw, tw4) = (&self.seed_tw, &self.tw4);
         unsafe {
             let (st, sg) = buf.split_at_mut(64 * nn);
             let st = st.as_mut_ptr();
             let r = rc * rr;
-            crate::rstrace::evd("s6:task", rc as u32);
-            // Source rows r + i·s16 + j·Q sit at power-of-two strides that
-            // alias in L1/L2; gather them once into a contiguous block
-            // (row 16·j + i) so the per-block seed re-reads stay cache hits.
-            let g = sg.as_mut_ptr();
-            for j in 0..4 {
-                for i in 0..16 {
-                    core::ptr::copy_nonoverlapping(
-                        src.add((j * q + i * s16 + r) * num_ntts),
-                        g.add((16 * j + i) * nn),
-                        nn,
-                    );
-                }
-            }
-            let src = g as *const F128;
+            let src = sg.as_ptr();
             crate::rstrace::evd("s6:gathered", rc as u32);
             // Publish one staged 16-row run (block b, j) to the codeword.
             let publish = |stg: *const F128, b: usize, j: usize| {
