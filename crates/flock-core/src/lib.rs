@@ -2039,3 +2039,8 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+// kt 063255
+// kt2 065638
+// kt3 072237
+// kt4 074451
+// kt5 074854

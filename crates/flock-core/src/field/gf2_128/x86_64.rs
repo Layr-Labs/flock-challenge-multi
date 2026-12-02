@@ -523,3 +523,30 @@ impl WideGhashX4 {
         }
     }
 }
+
+/// 4-lane deferred Karatsuba GHASH accumulator holding `(lo, hi, mm)` where
+/// `mm = sum (a_lo ^ a_hi) * (b_lo ^ b_hi)`. Cross-term `mid = mm ^ lo ^ hi`
+/// is recovered once at reduction time.
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[derive(Clone, Copy)]
+pub struct KaraGhashX4 {
+    pub(crate) lo: __m512i,
+    pub(crate) hi: __m512i,
+    pub(crate) mm: __m512i,
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+impl KaraGhashX4 {
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn from_limbs(lo: __m512i, hi: __m512i, mm: __m512i) -> Self {
+        Self { lo, hi, mm }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    pub unsafe fn reduce_lanes(self) -> __m512i {
+        let mid = _mm512_ternarylogic_epi64::<0x96>(self.mm, self.lo, self.hi);
+        unsafe { ghash_reduce_acc_x4(self.lo, mid, self.hi) }
+    }
+}
