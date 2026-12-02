@@ -1020,7 +1020,7 @@ unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPAC
         }
         let acc = &mut *acc_slot.as_mut_ptr();
         let pend_live = DEFER && (*proj.ab_pend).live;
-        if OCTA { rows.publish_octa_dense::<BLK>(0, a[0], super::octa_block_vec(ar, rw, 0), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(0, a[0], b[0]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(0, super::octa_block_vec(ar, rw, 0), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(0, a[0], b[0]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 0); }
         if residual_row_live(BLK, 7) {
         match mode(BLK, 7) {
@@ -1048,7 +1048,7 @@ _ => unreachable!(),
         // can observe published stores but writes no memory.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(1, a[1], super::octa_block_vec(ar, rw, 1), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(1, a[1], b[1]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(1, super::octa_block_vec(ar, rw, 1), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(1, a[1], b[1]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 1); }
         if residual_row_live(BLK, 6) {
         match mode(BLK, 6) {
@@ -1075,7 +1075,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(2, a[2], super::octa_block_vec(ar, rw, 2), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(2, a[2], b[2]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(2, super::octa_block_vec(ar, rw, 2), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(2, a[2], b[2]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 2); }
         if residual_row_live(BLK, 5) {
         match mode(BLK, 5) {
@@ -1102,7 +1102,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(3, a[3], super::octa_block_vec(ar, rw, 3), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(3, a[3], b[3]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(3, super::octa_block_vec(ar, rw, 3), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(3, a[3], b[3]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 3); }
         if residual_row_live(BLK, 4) {
         match mode(BLK, 4) {
@@ -1129,7 +1129,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(4, a[4], super::octa_block_vec(ar, rw, 4), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(4, a[4], b[4]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(4, super::octa_block_vec(ar, rw, 4), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(4, a[4], b[4]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 4); }
         if BLK == 29 {
         match mode(BLK, 3) {
@@ -1176,7 +1176,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(5, a[5], super::octa_block_vec(ar, rw, 5), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(5, a[5], b[5]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(5, super::octa_block_vec(ar, rw, 5), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(5, a[5], b[5]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 5); }
         if residual_row_live(BLK, 2) {
         match mode(BLK, 2) {
@@ -1203,7 +1203,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(6, a[6], super::octa_block_vec(ar, rw, 6), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(6, a[6], b[6]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(6, super::octa_block_vec(ar, rw, 6), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(6, a[6], b[6]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 6); }
         if residual_row_live(BLK, 1) {
         match mode(BLK, 1) {
@@ -1230,7 +1230,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(7, a[7], super::octa_block_vec(ar, rw, 7), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(7, a[7], b[7]); }
+        if OCTA { rows.publish_octa_dense::<BLK>(7, super::octa_block_vec(ar, rw, 7), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(7, a[7], b[7]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 7); }
         if pend_live { (*proj.ab_pend).live = false; }
         if residual_row_live(BLK, 0) {
@@ -1458,10 +1458,21 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
             ap_plain = pretranspose_ring::<0, true, TC>(ar, rw);
             &ap_plain
         };
-        // Octa-major: `a` carries the canonical z lines (a & b) and `b` is unused;
-        // the a/b blocks come straight from the rings in `project_const`.
-        let a = if OCTA { super::tr8x16_and_zmm(ar, br, rw) } else { tr8x16_zmm(ar, rw) };
-        let b = if OCTA { a } else { tr8x16_zmm(br, rw) };
+        let (a, b) = if OCTA {
+            let z = super::tr8x16_and_zmm(ar, br, rw);
+            rows.publish_octa_z_only(0, z[0]);
+            rows.publish_octa_z_only(1, z[1]);
+            rows.publish_octa_z_only(2, z[2]);
+            rows.publish_octa_z_only(3, z[3]);
+            rows.publish_octa_z_only(4, z[4]);
+            rows.publish_octa_z_only(5, z[5]);
+            rows.publish_octa_z_only(6, z[6]);
+            rows.publish_octa_z_only(7, z[7]);
+            let unused = [_mm512_setzero_si512(); 8];
+            (unused, unused)
+        } else {
+            (tr8x16_zmm(ar, rw), tr8x16_zmm(br, rw))
+        };
         match blk {
             2 => project_const::<2, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
             3 => project_const::<3, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),

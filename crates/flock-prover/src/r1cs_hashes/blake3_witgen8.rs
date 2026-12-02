@@ -2540,24 +2540,14 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
         }
     }
 
-    /// Octa-major dense window `BLK`: canonical z line of lane `j`, block
-    /// vector `j` of a, and row-group `j` of b from its ring pair at
-    /// `br + rw`. The eight calls of a window (`j` ascending) write its
-    /// 512-byte a block, its eight z lines and its stored b window; windows
-    /// 2..=29 of an octa arrive in ascending order. Only the live bytes of a
-    /// b row-group are stored, at their `octa_layout` slots (the constant-one
-    /// bytes are not part of the stream): they are assembled in `stage`
-    /// ([`OctaBStage`]) and the window's complete lines are streamed to the
     /// octa's b region at `self.b` with its last row-group; a trailing partial
     /// line moves to the front of the staging for the next window.
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
     #[inline(always)]
-    unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+    unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
         use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
         unsafe {
             debug_assert!(self.octa);
-            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
-            self.publish_z(j, self.z.add(o), zv);
             stream_ranked_line(self.a.add(16 * j), av);
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];
