@@ -228,9 +228,12 @@ mod real {
 
     // -- env escapes ---------------------------------------------------------
 
-    static ENV_NO_GPU: crate::KFlag = crate::KFlag(false);
-    static ENV_NO_URM: crate::KFlag = crate::KFlag(false);
-    static ENV_NO_MERKLE: crate::KFlag = crate::KFlag(false);
+    static ENV_NO_GPU: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU").is_some());
+    static ENV_NO_URM: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_URM").is_some());
+    static ENV_NO_MERKLE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("FLOCK_NO_GPU_MERKLE").is_some());
 
     // -- objc runtime / framework FFI ---------------------------------------
 

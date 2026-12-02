@@ -646,7 +646,8 @@ fn pow_has_leading_zero_bits(
 fn blake3_pow_scan(state_digest: &[u8; 32], start: u64, len: u64, bits: u32) -> Option<u64> {
     #[cfg(target_arch = "aarch64")]
     {
-        static OPT: crate::KFlag = crate::KFlag(true);
+        static OPT: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GRIND_OPT").is_none());
         if (1..=32).contains(&bits) && *OPT {
             return blake3_pow_neon::scan(state_digest, start, len, bits);
         }
@@ -657,7 +658,8 @@ fn blake3_pow_scan(state_digest: &[u8; 32], start: u64, len: u64, bits: u32) -> 
         target_feature = "avx512bw"
     ))]
     {
-        static OPT: crate::KFlag = crate::KFlag(true);
+        static OPT: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GRIND_OPT").is_none());
         if (1..=32).contains(&bits) && *OPT {
             return blake3_pow_avx512::scan(state_digest, start, len, bits);
         }
@@ -1788,7 +1790,8 @@ pub fn sl1_grind_prewarm(hold_us: u64) {
     ))]
     {
         use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-        static ON: crate::KFlag = crate::KFlag(true);
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_GRIND_PREWARM").is_none());
         let k = &*TEAM;
         if !*ON || !k.on || !k.detach || k.hold_us == 0 || rayon::current_thread_index().is_none() {
             return;
@@ -2102,7 +2105,8 @@ static GRIND_DETAIL: std::sync::Mutex<String> = std::sync::Mutex::new(String::ne
 /// `FLOCK_NO_GRIND_CURSOR=1` restores the incumbent rayon `find_first` block
 /// search for parallel PoW grinds. Read once per process.
 fn grind_cursor_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GRIND_CURSOR").is_none());
     *ON
 }
 

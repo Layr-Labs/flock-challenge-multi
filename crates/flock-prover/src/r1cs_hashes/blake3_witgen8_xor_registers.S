@@ -122,11 +122,7 @@ vgf2p8mulb zmm29,zmm8,zmm2
 ret
 .size flock_family19_mixedp20_first, .-flock_family19_mixedp20_first
 
-.p2align 6
-.globl flock_family19_mixedp20_next
-.hidden flock_family19_mixedp20_next
-.type flock_family19_mixedp20_next,@function
-flock_family19_mixedp20_next:
+.macro family19_next_body
 vmovdqu64 zmm0,ZMMWORD PTR [rdx+0x580]
 vpbroadcastq zmm1,QWORD PTR [rdi+0x38]
 vpbroadcastq zmm2,QWORD PTR [rdi]
@@ -241,6 +237,14 @@ vgf2p8mulb zmm19,zmm19,zmm17
 vgf2p8affineqb zmm7,zmm7,ZMMWORD PTR [rcx+0x740],0x0
 vpternlogq zmm12,zmm7,zmm3,0x96
 vgf2p8mulb zmm8,zmm8,zmm12
+.endm
+
+.p2align 6
+.globl flock_family19_mixedp20_next
+.hidden flock_family19_mixedp20_next
+.type flock_family19_mixedp20_next,@function
+flock_family19_mixedp20_next:
+family19_next_body
 vpxorq zmm30,zmm30,zmm11
 vpxorq zmm25,zmm25,zmm20
 vpxorq zmm24,zmm24,zmm4
@@ -252,4 +256,43 @@ vpxorq zmm28,zmm28,zmm0
 ret
 .size flock_family19_mixedp20_next, .-flock_family19_mixedp20_next
 
+// Pure-ZMM dense-pair store: writes 8 product vectors to 64B-aligned [r10+0..448],
+// preserving zmm24..31 and ALL 16 GPRs (zero stack frame, zero STLF!).
+.p2align 6
+.globl flock_family19_mixedp20_store
+.hidden flock_family19_mixedp20_store
+.type flock_family19_mixedp20_store,@function
+flock_family19_mixedp20_store:
+family19_next_body
+vmovdqa64 ZMMWORD PTR [r10],zmm4
+vmovdqa64 ZMMWORD PTR [r10+0x40],zmm20
+vmovdqa64 ZMMWORD PTR [r10+0x80],zmm6
+vmovdqa64 ZMMWORD PTR [r10+0xc0],zmm19
+vmovdqa64 ZMMWORD PTR [r10+0x100],zmm0
+vmovdqa64 ZMMWORD PTR [r10+0x140],zmm8
+vmovdqa64 ZMMWORD PTR [r10+0x180],zmm11
+vmovdqa64 ZMMWORD PTR [r10+0x1c0],zmm9
+ret
+.size flock_family19_mixedp20_store, .-flock_family19_mixedp20_store
+
+// Pure-ZMM dense-pair vpternlogq: folds (acc, [r10+64*i], cur_prod) in 8 vpternlogq
+// (-8 p05 uops per dense pair, 64B-to-64B aligned read ~115 vector insns after store -> 0 STLF!).
+.p2align 6
+.globl flock_family19_mixedp20_tern
+.hidden flock_family19_mixedp20_tern
+.type flock_family19_mixedp20_tern,@function
+flock_family19_mixedp20_tern:
+family19_next_body
+vpternlogq zmm24,zmm4,ZMMWORD PTR [r10],0x96
+vpternlogq zmm25,zmm20,ZMMWORD PTR [r10+0x40],0x96
+vpternlogq zmm26,zmm6,ZMMWORD PTR [r10+0x80],0x96
+vpternlogq zmm27,zmm19,ZMMWORD PTR [r10+0xc0],0x96
+vpternlogq zmm28,zmm0,ZMMWORD PTR [r10+0x100],0x96
+vpternlogq zmm29,zmm8,ZMMWORD PTR [r10+0x140],0x96
+vpternlogq zmm30,zmm11,ZMMWORD PTR [r10+0x180],0x96
+vpternlogq zmm31,zmm9,ZMMWORD PTR [r10+0x1c0],0x96
+ret
+.size flock_family19_mixedp20_tern, .-flock_family19_mixedp20_tern
+
+.purgem family19_next_body
 .section .note.GNU-stack,"",@progbits

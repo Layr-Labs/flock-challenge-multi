@@ -948,7 +948,8 @@ fn setup_sized_set(path: &Path, bundle: &R1csProofBundleLigerito) -> bool {
 /// shortly before the publish, so the timed rename does not run with every
 /// cache cold. `FLOCK_NO_GL2_RN_WARM=1` disables it. Read once.
 fn gl2_rn_warm() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_RN_WARM").is_none());
     *ON
 }
 
@@ -980,14 +981,16 @@ fn drop_sized_set(set: SizedSet) {
 /// Lane gl2 experiment: `FLOCK_GL2_PUB_LINK=1` publishes with `link` instead
 /// of `rename` (same atomic appearance of the complete file). Read once.
 fn gl2_pub_link() -> bool {
-    static ON: crate::KFlag = crate::KFlag(false);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_GL2_PUB_LINK").is_some());
     *ON
 }
 
 /// Lane gl2: `FLOCK_NO_GL2_ENC_WIN=1` restores the planned parallel encode
 /// (`write_par`); default: windowed parallel encode (`write_win`). Read once.
 fn gl2_enc_win() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_ENC_WIN").is_none());
     *ON
 }
 
@@ -1540,7 +1543,8 @@ fn speculative_main(
                     // After a successful publish the seed thread waits up to
                     // 50 ms before closing the writer. `FLOCK_NO_PUB_HOLD=1`
                     // restores the immediate close.
-                    static PUB_HOLD: crate::KFlag = crate::KFlag(true);
+                    static PUB_HOLD: std::sync::LazyLock<bool> =
+                        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUB_HOLD").is_none());
                     if *PUB_HOLD {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }

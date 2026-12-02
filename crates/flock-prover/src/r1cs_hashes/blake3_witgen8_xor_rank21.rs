@@ -5,10 +5,10 @@
 //! 0x1f8b41829622aacc): 3A.EE.FF 67.04.FF 01.2B.FF 3B.11.14 3A.3F.1A 08.03.99 20.01.11 10.01.22 49.07.55 80.01.FF 02.59.AA 08.0A.FF 02.17.C0 3A.30.49 04.12.69 38.59.55 3A.25.20 40.06.AA 3A.2B.40 07.13.96 38.16.9A 01.10.28
 //! The private register kernels (*.S) are generated together with this file.
 use super::*;
-pub(super) const SLOTS: usize = 19;
+pub(super) const SLOTS: usize = 18;
 #[inline(always)]
 pub(super) unsafe fn prepare_network(m:*const u64)->[[u64;8];SLOTS] {unsafe {
-let masks:[u8;SLOTS]=[238, 4, 43, 17, 63, 3, 1, 7, 89, 10, 23, 48, 18, 37, 6, 19, 22, 16, 0];
+let masks:[u8;SLOTS]=[238, 4, 43, 17, 63, 3, 1, 7, 89, 10, 23, 48, 18, 37, 6, 19, 22, 16];
 core::array::from_fn(|k| core::array::from_fn(|c| {let mut v=0;for i in 0..8 {if masks[k]&(1<<i)!=0 {v^=*m.add(64+i*8+c);}} v}))
 }}
 #[inline(always)]

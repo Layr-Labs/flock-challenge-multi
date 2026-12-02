@@ -1218,7 +1218,8 @@ pub(crate) fn eval_sk_at_vks(log_n: usize) -> Vec<F128> {
 /// `FLOCK_NO_LIG_BATCH_INV=1` restores the element-wise form.
 /// Mechanism from rival submission 9fc8de41-ba12-4559-8c56-2b88f91652ca (ported here).
 fn batch_inverse_or_zero(values: &[F128]) -> Vec<F128> {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_BATCH_INV").is_none());
     if values.len() < 2 || !*ON {
         return values
             .iter()
@@ -1299,7 +1300,8 @@ fn evaluate_scaled_basis_inplace(
 }
 
 fn open_basis_x4_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_BASIS_X4").is_none());
     *ON
 }
 
@@ -1544,9 +1546,22 @@ pub(crate) fn induce_sumcheck_poly(
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline(always)]
+fn open_clmul_clean_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_CLMUL_CLEAN").is_none());
+    *ON
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
-unsafe fn transpose_butterfly_avx512(top: &mut [F128], bot: &mut [F128], t: F128) {
+unsafe fn transpose_butterfly_avx512_impl<const CLEAN: bool>(
+    top: &mut [F128],
+    bot: &mut [F128],
+    t: F128,
+) {
     use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
 
     unsafe {
@@ -1554,20 +1569,60 @@ unsafe fn transpose_butterfly_avx512(top: &mut [F128], bot: &mut [F128], t: F128
         let tb_x64 = ghash_shift64_x4(tb);
         let lanes = top.len() & !3;
         let mut i = 0;
-        while i < lanes {
-            let va = _mm512_loadu_si512(top.as_ptr().add(i) as *const __m512i);
-            let vb = _mm512_loadu_si512(bot.as_ptr().add(i) as *const __m512i);
-            let vs = _mm512_xor_si512(va, vb);
-            _mm512_storeu_si512(top.as_mut_ptr().add(i) as *mut __m512i, vs);
-            let nb = _mm512_xor_si512(vb, ghash_mul_x4_split(vs, tb, tb_x64));
-            _mm512_storeu_si512(bot.as_mut_ptr().add(i) as *mut __m512i, nb);
-            i += 4;
+        if CLEAN {
+            let lanes8 = top.len() & !7;
+            while i < lanes8 {
+                let va0 = _mm512_loadu_si512(top.as_ptr().add(i) as *const __m512i);
+                let vb0 = _mm512_loadu_si512(bot.as_ptr().add(i) as *const __m512i);
+                let va1 = _mm512_loadu_si512(top.as_ptr().add(i + 4) as *const __m512i);
+                let vb1 = _mm512_loadu_si512(bot.as_ptr().add(i + 4) as *const __m512i);
+                let vs0 = _mm512_xor_si512(va0, vb0);
+                let vs1 = _mm512_xor_si512(va1, vb1);
+                _mm512_storeu_si512(top.as_mut_ptr().add(i) as *mut __m512i, vs0);
+                _mm512_storeu_si512(top.as_mut_ptr().add(i + 4) as *mut __m512i, vs1);
+                let nb0 = ghash_mul_xor_x4_split_sel::<false>(vs0, tb, tb_x64, vb0);
+                let nb1 = ghash_mul_xor_x4_split_sel::<false>(vs1, tb, tb_x64, vb1);
+                _mm512_storeu_si512(bot.as_mut_ptr().add(i) as *mut __m512i, nb0);
+                _mm512_storeu_si512(bot.as_mut_ptr().add(i + 4) as *mut __m512i, nb1);
+                i += 8;
+            }
+            while i < lanes {
+                let va = _mm512_loadu_si512(top.as_ptr().add(i) as *const __m512i);
+                let vb = _mm512_loadu_si512(bot.as_ptr().add(i) as *const __m512i);
+                let vs = _mm512_xor_si512(va, vb);
+                _mm512_storeu_si512(top.as_mut_ptr().add(i) as *mut __m512i, vs);
+                let nb = ghash_mul_xor_x4_split_sel::<false>(vs, tb, tb_x64, vb);
+                _mm512_storeu_si512(bot.as_mut_ptr().add(i) as *mut __m512i, nb);
+                i += 4;
+            }
+        } else {
+            while i < lanes {
+                let va = _mm512_loadu_si512(top.as_ptr().add(i) as *const __m512i);
+                let vb = _mm512_loadu_si512(bot.as_ptr().add(i) as *const __m512i);
+                let vs = _mm512_xor_si512(va, vb);
+                _mm512_storeu_si512(top.as_mut_ptr().add(i) as *mut __m512i, vs);
+                let nb = _mm512_xor_si512(vb, ghash_mul_x4_split(vs, tb, tb_x64));
+                _mm512_storeu_si512(bot.as_mut_ptr().add(i) as *mut __m512i, nb);
+                i += 4;
+            }
         }
         while i < top.len() {
             let s = top[i] + bot[i];
             top[i] = s;
             bot[i] = t * s + bot[i];
             i += 1;
+        }
+    }
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn transpose_butterfly_avx512(top: &mut [F128], bot: &mut [F128], t: F128) {
+    unsafe {
+        if open_clmul_clean_enabled() {
+            transpose_butterfly_avx512_impl::<true>(top, bot, t)
+        } else {
+            transpose_butterfly_avx512_impl::<false>(top, bot, t)
         }
     }
 }
@@ -1651,7 +1706,8 @@ fn tnt_pass_b_zero_selected(disabled: bool) -> bool {
 }
 
 fn tnt_pass_b_zero_enabled() -> bool {
-    static DISABLED: crate::KFlag = crate::KFlag(false);
+    static DISABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TNT_ZERO_TWIDDLE").is_some());
     tnt_pass_b_zero_selected(*DISABLED)
 }
 
@@ -1712,7 +1768,8 @@ fn transpose_pass_b_block_zero_general(
 }
 
 fn tntt_block_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TNTT_BLOCK").is_none());
     *ON
 }
 
@@ -1873,7 +1930,7 @@ fn transpose_live_chunk(
     chunk_index: usize,
 ) {
     #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-    static PAIR: crate::KFlag = crate::KFlag(true);
+    static PAIR: crate::KFlag = crate::KFlag(false);
     let mut remaining = top;
     while remaining > split {
         let layer = remaining - 1;
@@ -2044,7 +2101,7 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
             transpose_pass_b_block_zero_general
         };
         #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-        static PAIR: crate::KFlag = crate::KFlag(true);
+        static PAIR: crate::KFlag = crate::KFlag(false);
         tiles.into_par_iter().for_each(|mut cols| {
             let mut b = 0;
             while b < split {
@@ -2197,12 +2254,16 @@ fn sparse_dual_one_plus_scale(
 }
 
 fn lig_sparse_dual_snapshot_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_LIG_SPARSE_DUAL_SNAPSHOT").is_none()
+    });
     *ON
 }
 
 fn lig_sparse_dual_lane_x4_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_LIG_SPARSE_DUAL_LANE_X4").is_none()
+    });
     *ON
 }
 
@@ -2535,20 +2596,49 @@ fn inverse_ntt_butterfly_local(top: &mut [F128], bot: &mut [F128], t: F128) {
     ))]
     if top.len() >= 4 {
         use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+        use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
         use core::arch::x86_64::*;
         unsafe {
             let tb = _mm512_broadcast_i32x4(_mm_set_epi64x(t.hi as i64, t.lo as i64));
             let tb_x64 = ghash_shift64_x4(tb);
             let lanes = top.len() & !3;
             let mut j = 0usize;
-            while j < lanes {
-                let vy0 = _mm512_loadu_si512(top.as_ptr().add(j) as *const __m512i);
-                let vy1 = _mm512_loadu_si512(bot.as_ptr().add(j) as *const __m512i);
-                let vv = _mm512_xor_si512(vy0, vy1);
-                let vu = _mm512_xor_si512(vy0, ghash_mul_x4_split(vv, tb, tb_x64));
-                _mm512_storeu_si512(top.as_mut_ptr().add(j) as *mut __m512i, vu);
-                _mm512_storeu_si512(bot.as_mut_ptr().add(j) as *mut __m512i, vv);
-                j += 4;
+            if open_clmul_clean_enabled() {
+                let lanes8 = top.len() & !7;
+                while j < lanes8 {
+                    let vy0_0 = _mm512_loadu_si512(top.as_ptr().add(j) as *const __m512i);
+                    let vy1_0 = _mm512_loadu_si512(bot.as_ptr().add(j) as *const __m512i);
+                    let vy0_1 = _mm512_loadu_si512(top.as_ptr().add(j + 4) as *const __m512i);
+                    let vy1_1 = _mm512_loadu_si512(bot.as_ptr().add(j + 4) as *const __m512i);
+                    let vv0 = _mm512_xor_si512(vy0_0, vy1_0);
+                    let vv1 = _mm512_xor_si512(vy0_1, vy1_1);
+                    let vu0 = ghash_mul_xor_x4_split_sel::<false>(vv0, tb, tb_x64, vy0_0);
+                    let vu1 = ghash_mul_xor_x4_split_sel::<false>(vv1, tb, tb_x64, vy0_1);
+                    _mm512_storeu_si512(top.as_mut_ptr().add(j) as *mut __m512i, vu0);
+                    _mm512_storeu_si512(bot.as_mut_ptr().add(j) as *mut __m512i, vv0);
+                    _mm512_storeu_si512(top.as_mut_ptr().add(j + 4) as *mut __m512i, vu1);
+                    _mm512_storeu_si512(bot.as_mut_ptr().add(j + 4) as *mut __m512i, vv1);
+                    j += 8;
+                }
+                while j < lanes {
+                    let vy0 = _mm512_loadu_si512(top.as_ptr().add(j) as *const __m512i);
+                    let vy1 = _mm512_loadu_si512(bot.as_ptr().add(j) as *const __m512i);
+                    let vv = _mm512_xor_si512(vy0, vy1);
+                    let vu = ghash_mul_xor_x4_split_sel::<false>(vv, tb, tb_x64, vy0);
+                    _mm512_storeu_si512(top.as_mut_ptr().add(j) as *mut __m512i, vu);
+                    _mm512_storeu_si512(bot.as_mut_ptr().add(j) as *mut __m512i, vv);
+                    j += 4;
+                }
+            } else {
+                while j < lanes {
+                    let vy0 = _mm512_loadu_si512(top.as_ptr().add(j) as *const __m512i);
+                    let vy1 = _mm512_loadu_si512(bot.as_ptr().add(j) as *const __m512i);
+                    let vv = _mm512_xor_si512(vy0, vy1);
+                    let vu = _mm512_xor_si512(vy0, ghash_mul_x4_split(vv, tb, tb_x64));
+                    _mm512_storeu_si512(top.as_mut_ptr().add(j) as *mut __m512i, vu);
+                    _mm512_storeu_si512(bot.as_mut_ptr().add(j) as *mut __m512i, vv);
+                    j += 4;
+                }
             }
             while j < top.len() {
                 let y0 = top[j];
@@ -2574,6 +2664,84 @@ fn inverse_ntt_butterfly_local(top: &mut [F128], bot: &mut [F128], t: F128) {
     target_feature = "vpclmulqdq"
 ))]
 #[inline]
+#[cfg_attr(
+    all(target_feature = "avx512bw", target_feature = "gfni"),
+    target_feature(enable = "avx512f,avx512bw,gfni,vpclmulqdq")
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512bw", target_feature = "gfni")),
+    target_feature(enable = "avx512f,vpclmulqdq")
+)]
+unsafe fn inverse_ntt_layer_half1_avx512_impl<const CLEAN: bool>(
+    ntt: &AdditiveNttF128,
+    layer: usize,
+    global_base: usize,
+    data: &mut [F128],
+) {
+    use crate::field::gf2_128::x86_64::{f128x4_set, ghash_mul_x4};
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_gfni1;
+    use core::arch::x86_64::*;
+    debug_assert!(data.len().is_multiple_of(8));
+    unsafe {
+        let ptr = data.as_mut_ptr();
+        let base_block = global_base >> 1;
+        let mut off = 0usize;
+        if CLEAN {
+            while off < data.len() {
+                let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
+                let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
+                let y0 = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                let y1 = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
+                let b = base_block + (off >> 1);
+                let vt = f128x4_set(
+                    ntt.twiddle(layer, b),
+                    ntt.twiddle(layer, b + 1),
+                    ntt.twiddle(layer, b + 2),
+                    ntt.twiddle(layer, b + 3),
+                );
+                let vv = _mm512_xor_si512(y0, y1);
+                let vu = ghash_mul_xor_x4_gfni1::<true>(vv, vt, y0);
+                let t0 = _mm512_shuffle_i64x2::<0x44>(vu, vv);
+                let t1 = _mm512_shuffle_i64x2::<0xEE>(vu, vv);
+                let out0 = _mm512_shuffle_i64x2::<0xD8>(t0, t0);
+                let out1 = _mm512_shuffle_i64x2::<0xD8>(t1, t1);
+                _mm512_storeu_si512(ptr.add(off) as *mut __m512i, out0);
+                _mm512_storeu_si512(ptr.add(off + 4) as *mut __m512i, out1);
+                off += 8;
+            }
+        } else {
+            let idx_zip0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+            let idx_zip1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+            while off < data.len() {
+                let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
+                let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
+                let y0 = _mm512_shuffle_i64x2::<0x88>(v0, v1);
+                let y1 = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
+                let b = base_block + (off >> 1);
+                let vt = f128x4_set(
+                    ntt.twiddle(layer, b),
+                    ntt.twiddle(layer, b + 1),
+                    ntt.twiddle(layer, b + 2),
+                    ntt.twiddle(layer, b + 3),
+                );
+                let vv = _mm512_xor_si512(y0, y1);
+                let vu = _mm512_xor_si512(y0, ghash_mul_x4(vv, vt));
+                let out0 = _mm512_permutex2var_epi64(vu, idx_zip0, vv);
+                let out1 = _mm512_permutex2var_epi64(vu, idx_zip1, vv);
+                _mm512_storeu_si512(ptr.add(off) as *mut __m512i, out0);
+                _mm512_storeu_si512(ptr.add(off + 4) as *mut __m512i, out1);
+                off += 8;
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn inverse_ntt_layer_half1_avx512(
     ntt: &AdditiveNttF128,
@@ -2581,31 +2749,60 @@ unsafe fn inverse_ntt_layer_half1_avx512(
     global_base: usize,
     data: &mut [F128],
 ) {
+    unsafe {
+        if open_clmul_clean_enabled() {
+            inverse_ntt_layer_half1_avx512_impl::<true>(ntt, layer, global_base, data)
+        } else {
+            inverse_ntt_layer_half1_avx512_impl::<false>(ntt, layer, global_base, data)
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline]
+#[cfg_attr(
+    all(target_feature = "avx512bw", target_feature = "gfni"),
+    target_feature(enable = "avx512f,avx512bw,gfni,vpclmulqdq")
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512bw", target_feature = "gfni")),
+    target_feature(enable = "avx512f,vpclmulqdq")
+)]
+unsafe fn inverse_ntt_layer_half2_avx512_impl<const CLEAN: bool>(
+    ntt: &AdditiveNttF128,
+    layer: usize,
+    global_base: usize,
+    data: &mut [F128],
+) {
     use crate::field::gf2_128::x86_64::{f128x4_set, ghash_mul_x4};
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_gfni1;
     use core::arch::x86_64::*;
     debug_assert!(data.len().is_multiple_of(8));
     unsafe {
-        let idx_zip0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
-        let idx_zip1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
         let ptr = data.as_mut_ptr();
-        let base_block = global_base >> 1;
+        let base_block = global_base >> 2;
         let mut off = 0usize;
         while off < data.len() {
             let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
             let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
-            let y0 = _mm512_shuffle_i64x2::<0x88>(v0, v1);
-            let y1 = _mm512_shuffle_i64x2::<0xDD>(v0, v1);
-            let b = base_block + (off >> 1);
-            let vt = f128x4_set(
-                ntt.twiddle(layer, b),
-                ntt.twiddle(layer, b + 1),
-                ntt.twiddle(layer, b + 2),
-                ntt.twiddle(layer, b + 3),
-            );
+            let y0 = _mm512_shuffle_i64x2::<0x44>(v0, v1);
+            let y1 = _mm512_shuffle_i64x2::<0xEE>(v0, v1);
+            let b = base_block + (off >> 2);
+            let t0 = ntt.twiddle(layer, b);
+            let t1 = ntt.twiddle(layer, b + 1);
+            let vt = f128x4_set(t0, t0, t1, t1);
             let vv = _mm512_xor_si512(y0, y1);
-            let vu = _mm512_xor_si512(y0, ghash_mul_x4(vv, vt));
-            let out0 = _mm512_permutex2var_epi64(vu, idx_zip0, vv);
-            let out1 = _mm512_permutex2var_epi64(vu, idx_zip1, vv);
+            let vu = if CLEAN {
+                ghash_mul_xor_x4_gfni1::<true>(vv, vt, y0)
+            } else {
+                _mm512_xor_si512(y0, ghash_mul_x4(vv, vt))
+            };
+            let out0 = _mm512_shuffle_i64x2::<0x44>(vu, vv);
+            let out1 = _mm512_shuffle_i64x2::<0xEE>(vu, vv);
             _mm512_storeu_si512(ptr.add(off) as *mut __m512i, out0);
             _mm512_storeu_si512(ptr.add(off + 4) as *mut __m512i, out1);
             off += 8;
@@ -2626,29 +2823,11 @@ unsafe fn inverse_ntt_layer_half2_avx512(
     global_base: usize,
     data: &mut [F128],
 ) {
-    use crate::field::gf2_128::x86_64::{f128x4_set, ghash_mul_x4};
-    use core::arch::x86_64::*;
-    debug_assert!(data.len().is_multiple_of(8));
     unsafe {
-        let ptr = data.as_mut_ptr();
-        let base_block = global_base >> 2;
-        let mut off = 0usize;
-        while off < data.len() {
-            let v0 = _mm512_loadu_si512(ptr.add(off) as *const __m512i);
-            let v1 = _mm512_loadu_si512(ptr.add(off + 4) as *const __m512i);
-            let y0 = _mm512_shuffle_i64x2::<0x44>(v0, v1);
-            let y1 = _mm512_shuffle_i64x2::<0xEE>(v0, v1);
-            let b = base_block + (off >> 2);
-            let t0 = ntt.twiddle(layer, b);
-            let t1 = ntt.twiddle(layer, b + 1);
-            let vt = f128x4_set(t0, t0, t1, t1);
-            let vv = _mm512_xor_si512(y0, y1);
-            let vu = _mm512_xor_si512(y0, ghash_mul_x4(vv, vt));
-            let out0 = _mm512_shuffle_i64x2::<0x44>(vu, vv);
-            let out1 = _mm512_shuffle_i64x2::<0xEE>(vu, vv);
-            _mm512_storeu_si512(ptr.add(off) as *mut __m512i, out0);
-            _mm512_storeu_si512(ptr.add(off + 4) as *mut __m512i, out1);
-            off += 8;
+        if open_clmul_clean_enabled() {
+            inverse_ntt_layer_half2_avx512_impl::<true>(ntt, layer, global_base, data)
+        } else {
+            inverse_ntt_layer_half2_avx512_impl::<false>(ntt, layer, global_base, data)
         }
     }
 }
@@ -2810,14 +2989,16 @@ fn inverse_ntt_final_layers_local(
 /// only the alpha-weighted sums and the move into sorted order remain.
 /// Read once.
 fn od_dual_team(chunks: usize) -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_DUALTEAM").is_none());
     *ON && (2..=64).contains(&chunks)
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
 }
 
 fn gl2_stream_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_STREAM").is_none());
     *ON
 }
 
@@ -3639,7 +3820,8 @@ impl SparseDualL0 {
             target_feature = "vpclmulqdq"
         ))]
         unsafe {
-            use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+            use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+            use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
             use core::arch::x86_64::*;
             let rv = _mm512_broadcast_i32x4(_mm_set_epi64x(r_last.hi as i64, r_last.lo as i64));
             let rv64 = ghash_shift64_x4(rv);
@@ -3650,8 +3832,8 @@ impl SparseDualL0 {
             while i < lanes {
                 let vw0 = _mm512_loadu_si512(w0_ptr.add(i) as *const __m512i);
                 let vw2 = _mm512_loadu_si512(w2_ptr.add(i) as *const __m512i);
-                let p = ghash_mul_x4_split(vw2, rv, rv64);
-                _mm512_storeu_si512(w0_ptr.add(i) as *mut __m512i, _mm512_xor_si512(vw0, p));
+                let upd = ghash_mul_xor_x4_split_sel::<false>(vw2, rv, rv64, vw0);
+                _mm512_storeu_si512(w0_ptr.add(i) as *mut __m512i, upd);
                 i += 4;
             }
             while i < self.w0_pows.len() {
@@ -3926,13 +4108,15 @@ impl SparseDualL0 {
 }
 
 fn eq_split_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_EQ_SPLIT").is_none());
     *ON
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 fn eq_split_x4_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EQ_SPLIT_X4").is_none());
     *ON
 }
 
@@ -4001,12 +4185,14 @@ fn build_eq_table_split(point: &[F128]) -> Vec<F128> {
 }
 
 pub(crate) fn induce_sched_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_INDUCE_SCHED").is_none());
     *ON
 }
 
 fn induce_lazy_sks_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_INDUCE_LAZY_SKS").is_none());
     *ON
 }
 
@@ -4056,7 +4242,8 @@ pub(crate) fn induce_sumcheck_poly_auto(
 }
 
 fn induce_fused_densify_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_INDUCE_FUSED_DENSIFY").is_none());
     *ON
 }
 
@@ -4089,7 +4276,8 @@ fn densify_windows_fused(n: usize, k: usize, slots: Vec<Option<Vec<F128>>>) -> V
 #[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn transpose_butterfly_blocks_bsh1(p: *mut F128, t0: F128, t1: F128) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
     unsafe {
         let ta = _mm512_broadcast_i32x4(_mm_set_epi64x(t0.hi as i64, t0.lo as i64));
@@ -4099,7 +4287,7 @@ unsafe fn transpose_butterfly_blocks_bsh1(p: *mut F128, t0: F128, t1: F128) {
         let v = _mm512_loadu_si512(p as *const __m512i);
         let sw = _mm512_shuffle_i64x2::<0xB1>(v, v);
         let s = _mm512_xor_si512(v, sw);
-        let nb = _mm512_xor_si512(v, ghash_mul_x4_split(s, tv, tv_x64));
+        let nb = ghash_mul_xor_x4_split_sel::<false>(s, tv, tv_x64, v);
         _mm512_storeu_si512(p as *mut __m512i, _mm512_mask_blend_epi64(0x33, nb, s));
     }
 }
@@ -4108,7 +4296,8 @@ unsafe fn transpose_butterfly_blocks_bsh1(p: *mut F128, t0: F128, t1: F128) {
 #[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn transpose_butterfly_blocks_bsh2(p: *mut F128, t: F128) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
     unsafe {
         let tb = _mm512_broadcast_i32x4(_mm_set_epi64x(t.hi as i64, t.lo as i64));
@@ -4116,7 +4305,7 @@ unsafe fn transpose_butterfly_blocks_bsh2(p: *mut F128, t: F128) {
         let v = _mm512_loadu_si512(p as *const __m512i);
         let sw = _mm512_shuffle_i64x2::<0x4E>(v, v);
         let s = _mm512_xor_si512(v, sw);
-        let nb = _mm512_xor_si512(v, ghash_mul_x4_split(s, tb, tb_x64));
+        let nb = ghash_mul_xor_x4_split_sel::<false>(s, tb, tb_x64, v);
         _mm512_storeu_si512(p as *mut __m512i, _mm512_mask_blend_epi64(0x0F, nb, s));
     }
 }
@@ -4131,7 +4320,8 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
     t2: F128,
     t3: F128,
 ) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
     unsafe {
         let ta = _mm512_broadcast_i32x4(_mm_set_epi64x(t0.hi as i64, t0.lo as i64));
@@ -4146,15 +4336,12 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
         let v1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
         let s0 = _mm512_xor_si512(v0, _mm512_shuffle_i64x2::<0xB1>(v0, v0));
         let s1 = _mm512_xor_si512(v1, _mm512_shuffle_i64x2::<0xB1>(v1, v1));
-        let m0 = ghash_mul_x4_split(s0, tv, tv_x64);
-        let m1 = ghash_mul_x4_split(s1, tw, tw_x64);
-        _mm512_storeu_si512(
-            p as *mut __m512i,
-            _mm512_mask_blend_epi64(0x33, _mm512_xor_si512(v0, m0), s0),
-        );
+        let nb0 = ghash_mul_xor_x4_split_sel::<false>(s0, tv, tv_x64, v0);
+        let nb1 = ghash_mul_xor_x4_split_sel::<false>(s1, tw, tw_x64, v1);
+        _mm512_storeu_si512(p as *mut __m512i, _mm512_mask_blend_epi64(0x33, nb0, s0));
         _mm512_storeu_si512(
             p.add(4) as *mut __m512i,
-            _mm512_mask_blend_epi64(0x33, _mm512_xor_si512(v1, m1), s1),
+            _mm512_mask_blend_epi64(0x33, nb1, s1),
         );
     }
 }
@@ -4163,7 +4350,8 @@ unsafe fn transpose_butterfly_blocks_bsh1_pair(
 #[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn transpose_butterfly_blocks_bsh2_pair(p: *mut F128, t0: F128, t1: F128) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
     unsafe {
         let tb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(t0.hi as i64, t0.lo as i64));
@@ -4174,15 +4362,12 @@ unsafe fn transpose_butterfly_blocks_bsh2_pair(p: *mut F128, t0: F128, t1: F128)
         let v1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
         let s0 = _mm512_xor_si512(v0, _mm512_shuffle_i64x2::<0x4E>(v0, v0));
         let s1 = _mm512_xor_si512(v1, _mm512_shuffle_i64x2::<0x4E>(v1, v1));
-        let m0 = ghash_mul_x4_split(s0, tb0, tb0_x64);
-        let m1 = ghash_mul_x4_split(s1, tb1, tb1_x64);
-        _mm512_storeu_si512(
-            p as *mut __m512i,
-            _mm512_mask_blend_epi64(0x0F, _mm512_xor_si512(v0, m0), s0),
-        );
+        let nb0 = ghash_mul_xor_x4_split_sel::<false>(s0, tb0, tb0_x64, v0);
+        let nb1 = ghash_mul_xor_x4_split_sel::<false>(s1, tb1, tb1_x64, v1);
+        _mm512_storeu_si512(p as *mut __m512i, _mm512_mask_blend_epi64(0x0F, nb0, s0));
         _mm512_storeu_si512(
             p.add(4) as *mut __m512i,
-            _mm512_mask_blend_epi64(0x0F, _mm512_xor_si512(v1, m1), s1),
+            _mm512_mask_blend_epi64(0x0F, nb1, s1),
         );
     }
 }
@@ -4281,7 +4466,8 @@ fn transpose_forward_ntt_window_dense(
 }
 
 fn singleton_uninit_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_SINGLETON_UNINIT").is_none());
     *ON
 }
 
@@ -4409,7 +4595,8 @@ fn transpose_forward_ntt_window_singleton(
 }
 
 fn lig_induce_singleton_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_INDUCE_SINGLETON").is_none());
     *ON
 }
 
@@ -4448,7 +4635,8 @@ fn transpose_forward_ntt_sparse(
 }
 
 fn lig_tntt_dead_top(log_inv_rate: usize) -> usize {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_TNTT_DEAD_BOT").is_none());
     if *ON { log_inv_rate } else { 0 }
 }
 
@@ -4602,7 +4790,7 @@ fn transpose_forward_ntt_sparse_inner_dead(
         if fuse_pass_a {
             dense_top = split;
         }
-        static CHUNK_TRIE: crate::KFlag = crate::KFlag(true);
+        static CHUNK_TRIE: crate::KFlag = crate::KFlag(false);
         let chunk_trie = fuse_pass_a && sparse_trie && *CHUNK_TRIE;
         data.par_chunks_mut(chunk_len)
             .zip(win_run.par_chunks(wins_per_chunk))
@@ -4894,8 +5082,14 @@ pub(crate) fn ligero_commit(
         let faults_before = if ot { minor_faults() } else { 0 };
         let mat_cap = mat.capacity();
         let t_encode = std::time::Instant::now();
-        let mut tree = crate::pcs::commit::take_tree(2 * block_len - 1);
-        let folded = crate::pcs::commit::fused_encode_leaves_subtree(
+        let cut_depth = crate::pcs::commit::ranked_recursive_merkle_cut_depth(
+            block_len,
+            leaf_size_bytes,
+            kind,
+        );
+        let stored_leaves = block_len >> cut_depth;
+        let mut tree = crate::pcs::commit::take_tree(2 * stored_leaves - 1);
+        let folded = crate::pcs::commit::fused_encode_leaves_subtree_cut(
             ntt,
             poly,
             &mut mat,
@@ -4904,11 +5098,17 @@ pub(crate) fn ligero_commit(
             block_len,
             leaf_size_bytes,
             kind,
+            cut_depth,
         );
         let fused_ms = t_encode.elapsed().as_secs_f64() * 1e3;
         let t_upper = std::time::Instant::now();
         crate::rstrace::ev("lc:fused", log_block_len as u32);
-        crate::pcs::commit::build_upper_levels(&mut tree, block_len, block_len >> folded, kind);
+        crate::pcs::commit::build_upper_levels(
+            &mut tree,
+            stored_leaves,
+            stored_leaves >> folded,
+            kind,
+        );
         crate::rstrace::ev("lc:end", log_block_len as u32);
         if ot {
             eprintln!(
@@ -5350,7 +5550,8 @@ fn partial_eval_lsb_one(evals: &mut Vec<F128>, r: F128) {
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-static MSG_KARA: crate::KFlag = crate::KFlag(true);
+static MSG_KARA: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_MSG_KARA").is_none());
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline]
@@ -5366,6 +5567,38 @@ unsafe fn msg_mul_acc(
     acc.lo = _mm512_xor_si512(acc.lo, _mm512_clmulepi64_epi128::<0x00>(x, y));
     acc.hi = _mm512_xor_si512(acc.hi, _mm512_clmulepi64_epi128::<0x11>(x, y));
     acc.mid = _mm512_xor_si512(acc.mid, _mm512_clmulepi64_epi128::<0x00>(xs, ys));
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn msg_mul_acc2(
+    acc: &mut crate::field::gf2_128::x86_64::WideGhashX4,
+    x0: core::arch::x86_64::__m512i,
+    y0: core::arch::x86_64::__m512i,
+    x1: core::arch::x86_64::__m512i,
+    y1: core::arch::x86_64::__m512i,
+) {
+    use core::arch::x86_64::*;
+    let xs0 = _mm512_xor_si512(x0, _mm512_shuffle_epi32::<0x4e>(x0));
+    let ys0 = _mm512_xor_si512(y0, _mm512_shuffle_epi32::<0x4e>(y0));
+    let xs1 = _mm512_xor_si512(x1, _mm512_shuffle_epi32::<0x4e>(x1));
+    let ys1 = _mm512_xor_si512(y1, _mm512_shuffle_epi32::<0x4e>(y1));
+    acc.lo = _mm512_ternarylogic_epi64::<0x96>(
+        acc.lo,
+        _mm512_clmulepi64_epi128::<0x00>(x0, y0),
+        _mm512_clmulepi64_epi128::<0x00>(x1, y1),
+    );
+    acc.hi = _mm512_ternarylogic_epi64::<0x96>(
+        acc.hi,
+        _mm512_clmulepi64_epi128::<0x11>(x0, y0),
+        _mm512_clmulepi64_epi128::<0x11>(x1, y1),
+    );
+    acc.mid = _mm512_ternarylogic_epi64::<0x96>(
+        acc.mid,
+        _mm512_clmulepi64_epi128::<0x00>(xs0, ys0),
+        _mm512_clmulepi64_epi128::<0x00>(xs1, ys1),
+    );
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -5409,6 +5642,11 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
     }
 }
 
+/// Lane opus-pcs: the vector body of [`msg_reduce_avx512`] over one
+/// eight-aligned span, accumulating into caller-held raw Karatsuba streams
+/// (no fold/reduce). Feeding consecutive spans of a block in order and then
+/// folding once via [`msg_acc_finish`] reproduces `msg_reduce_avx512` on the
+/// whole block exactly: same products, same accumulator sequence.
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 #[inline]
@@ -5458,8 +5696,7 @@ unsafe fn msg_accumulate_impl<const KARA: bool>(
             let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
             let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
             if KARA {
-                msg_mul_acc(u0_acc, f_even0, b_even0);
-                msg_mul_acc(u0_acc, f_even1, b_even1);
+                msg_mul_acc2(u0_acc, f_even0, b_even0, f_even1, b_even1);
             } else {
                 u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
             }
@@ -5469,8 +5706,7 @@ unsafe fn msg_accumulate_impl<const KARA: bool>(
             let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
             let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
             if KARA {
-                msg_mul_acc(u2_acc, f_sum0, b_sum0);
-                msg_mul_acc(u2_acc, f_sum1, b_sum1);
+                msg_mul_acc2(u2_acc, f_sum0, b_sum0, f_sum1, b_sum1);
             } else {
                 u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
             }
@@ -5562,6 +5798,7 @@ unsafe fn msg_reduce_eval_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128, F128)
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn glue_block_x4(acc: &mut [F128], src: &[F128], alpha: F128) {
     use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
     debug_assert_eq!(acc.len(), src.len());
     unsafe {
@@ -5569,14 +5806,36 @@ unsafe fn glue_block_x4(acc: &mut [F128], src: &[F128], alpha: F128) {
         let ab_x64 = ghash_shift64_x4(ab);
         let lanes = acc.len() & !3;
         let mut i = 0usize;
-        while i < lanes {
-            let a = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
-            let v = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
-            _mm512_storeu_si512(
-                acc.as_mut_ptr().add(i) as *mut __m512i,
-                _mm512_xor_si512(a, ghash_mul_x4_split(v, ab, ab_x64)),
-            );
-            i += 4;
+        if open_clmul_clean_enabled() {
+            let lanes8 = acc.len() & !7;
+            while i < lanes8 {
+                let a0 = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+                let v0 = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
+                let a1 = _mm512_loadu_si512(acc.as_ptr().add(i + 4) as *const __m512i);
+                let v1 = _mm512_loadu_si512(src.as_ptr().add(i + 4) as *const __m512i);
+                let r0 = ghash_mul_xor_x4_split_sel::<false>(v0, ab, ab_x64, a0);
+                let r1 = ghash_mul_xor_x4_split_sel::<false>(v1, ab, ab_x64, a1);
+                _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, r0);
+                _mm512_storeu_si512(acc.as_mut_ptr().add(i + 4) as *mut __m512i, r1);
+                i += 8;
+            }
+            while i < lanes {
+                let a = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+                let v = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
+                let r = ghash_mul_xor_x4_split_sel::<false>(v, ab, ab_x64, a);
+                _mm512_storeu_si512(acc.as_mut_ptr().add(i) as *mut __m512i, r);
+                i += 4;
+            }
+        } else {
+            while i < lanes {
+                let a = _mm512_loadu_si512(acc.as_ptr().add(i) as *const __m512i);
+                let v = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
+                _mm512_storeu_si512(
+                    acc.as_mut_ptr().add(i) as *mut __m512i,
+                    _mm512_xor_si512(a, ghash_mul_x4_split(v, ab, ab_x64)),
+                );
+                i += 4;
+            }
         }
         while i < acc.len() {
             acc[i] += alpha * src[i];
@@ -5587,7 +5846,8 @@ unsafe fn glue_block_x4(acc: &mut [F128], src: &[F128], alpha: F128) {
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 fn open_ood_x4_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_OOD_X4").is_none());
     *ON
 }
 
@@ -5596,7 +5856,33 @@ fn open_ood_x4_enabled() -> bool {
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
-#[target_feature(enable = "avx512f,vpclmulqdq")]
+#[inline(always)]
+fn open_lv_fold_mode() -> u8 {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_GFNI").is_some() {
+            0
+        } else if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_KSTAR").is_some() {
+            1
+        } else {
+            2
+        }
+    });
+    *MODE
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[cfg_attr(
+    all(target_feature = "avx512bw", target_feature = "gfni"),
+    target_feature(enable = "avx512f,avx512bw,gfni,vpclmulqdq")
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512bw", target_feature = "gfni")),
+    target_feature(enable = "avx512f,vpclmulqdq")
+)]
 unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
     f: &[F128],
     b: &[F128],
@@ -5610,7 +5896,55 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
     deferred: Option<(&[F128], F128)>,
     ood: Option<(&[F128], F128)>,
 ) -> (F128, F128) {
-    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, WideGhashX4};
+    unsafe {
+        match open_lv_fold_mode() {
+            2 => fold_and_msg_chunk_x86_impl::<CORR, true, true>(
+                f, b, base, fc, bc, r, r_x4, r_x64, stream, deferred, ood,
+            ),
+            1 => fold_and_msg_chunk_x86_impl::<CORR, true, false>(
+                f, b, base, fc, bc, r, r_x4, r_x64, stream, deferred, ood,
+            ),
+            _ => fold_and_msg_chunk_x86_impl::<CORR, false, false>(
+                f, b, base, fc, bc, r, r_x4, r_x64, stream, deferred, ood,
+            ),
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[cfg_attr(
+    all(target_feature = "avx512bw", target_feature = "gfni"),
+    target_feature(enable = "avx512f,avx512bw,gfni,vpclmulqdq")
+)]
+#[cfg_attr(
+    not(all(target_feature = "avx512bw", target_feature = "gfni")),
+    target_feature(enable = "avx512f,vpclmulqdq")
+)]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold_and_msg_chunk_x86_impl<
+    const CORR: bool,
+    const GFNI_RED: bool,
+    const KSTAR: bool,
+>(
+    f: &[F128],
+    b: &[F128],
+    base: usize,
+    fc: &mut [F128],
+    bc: &mut [F128],
+    r: F128,
+    r_x4: core::arch::x86_64::__m512i,
+    r_x64: core::arch::x86_64::__m512i,
+    stream: bool,
+    deferred: Option<(&[F128], F128)>,
+    ood: Option<(&[F128], F128)>,
+) -> (F128, F128) {
+    use crate::field::gf2_128::x86_64::WideGhashX4;
+    use crate::zerocheck::multilinear::kernels::x86_64::ghash_mul_xor_x4_split_sel;
     use core::arch::x86_64::*;
 
     let len = fc.len();
@@ -5656,41 +5990,21 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
             None
         };
 
-        let fold4 = |ptr: *const F128, source: usize| -> __m512i {
-            let lo = _mm512_loadu_si512(ptr.add(source) as *const __m512i);
-            let hi = _mm512_loadu_si512(ptr.add(source + 4) as *const __m512i);
-            let even = _mm512_shuffle_i32x4::<0x88>(lo, hi);
-            let odd = _mm512_shuffle_i32x4::<0xDD>(lo, hi);
-            _mm512_xor_si512(
-                even,
-                ghash_mul_x4_split(_mm512_xor_si512(even, odd), r_x4, r_x64),
-            )
-        };
-        let store4 = |value: __m512i, ptr: *mut F128| {
-            if stream && dst_aligned64 {
-                _mm512_stream_si512(ptr.cast::<__m512i>(), value);
-            } else if stream && dst_aligned {
-                _mm_stream_si128(
-                    ptr.cast::<__m128i>(),
-                    _mm512_extracti32x4_epi32::<0>(value),
-                );
-                _mm_stream_si128(
-                    ptr.add(1).cast::<__m128i>(),
-                    _mm512_extracti32x4_epi32::<1>(value),
-                );
-                _mm_stream_si128(
-                    ptr.add(2).cast::<__m128i>(),
-                    _mm512_extracti32x4_epi32::<2>(value),
-                );
-                _mm_stream_si128(
-                    ptr.add(3).cast::<__m128i>(),
-                    _mm512_extracti32x4_epi32::<3>(value),
-                );
-            } else {
-                _mm512_storeu_si512(ptr.cast::<__m512i>(), value);
-            }
-        };
-
+        macro_rules! fold4_g {
+            ($ptr:expr, $source:expr, $g:expr) => {{
+                let src = $source;
+                let lo = _mm512_loadu_si512($ptr.add(src) as *const __m512i);
+                let hi = _mm512_loadu_si512($ptr.add(src + 4) as *const __m512i);
+                let even = _mm512_shuffle_i32x4::<0x88>(lo, hi);
+                let odd = _mm512_shuffle_i32x4::<0xDD>(lo, hi);
+                ghash_mul_xor_x4_split_sel::<{ $g }>(
+                    _mm512_xor_si512(even, odd),
+                    r_x4,
+                    r_x64,
+                    even,
+                )
+            }};
+        }
         let defer_one = if CORR {
             deferred.and_then(|(basis, alpha)| {
                 (alpha == F128::ONE && open_defer_one_xor_enabled()).then_some(basis.as_ptr())
@@ -5698,68 +6012,351 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
         } else {
             None
         };
-        let fold4_sum = |p: *const F128, q: *const F128, source: usize| -> __m512i {
-            let lo = _mm512_xor_si512(
-                _mm512_loadu_si512(p.add(source) as *const __m512i),
-                _mm512_loadu_si512(q.add(source) as *const __m512i),
-            );
-            let hi = _mm512_xor_si512(
-                _mm512_loadu_si512(p.add(source + 4) as *const __m512i),
-                _mm512_loadu_si512(q.add(source + 4) as *const __m512i),
-            );
-            let even = _mm512_shuffle_i32x4::<0x88>(lo, hi);
-            let odd = _mm512_shuffle_i32x4::<0xDD>(lo, hi);
-            _mm512_xor_si512(
-                even,
-                ghash_mul_x4_split(_mm512_xor_si512(even, odd), r_x4, r_x64),
-            )
-        };
+        macro_rules! fold4_sum_g {
+            ($p:expr, $q:expr, $source:expr, $g:expr) => {{
+                let src = $source;
+                let lo = _mm512_xor_si512(
+                    _mm512_loadu_si512($p.add(src) as *const __m512i),
+                    _mm512_loadu_si512($q.add(src) as *const __m512i),
+                );
+                let hi = _mm512_xor_si512(
+                    _mm512_loadu_si512($p.add(src + 4) as *const __m512i),
+                    _mm512_loadu_si512($q.add(src + 4) as *const __m512i),
+                );
+                let even = _mm512_shuffle_i32x4::<0x88>(lo, hi);
+                let odd = _mm512_shuffle_i32x4::<0xDD>(lo, hi);
+                ghash_mul_xor_x4_split_sel::<{ $g }>(
+                    _mm512_xor_si512(even, odd),
+                    r_x4,
+                    r_x64,
+                    even,
+                )
+            }};
+        }
 
         let mut t = 0usize;
-        while t + 8 <= len {
-            let f0 = fold4(f_ptr, 2 * (base + t));
-            let f1 = fold4(f_ptr, 2 * (base + t + 4));
-            let (mut b0, mut b1) = match defer_one {
-                Some(dptr) => (
-                    fold4_sum(b_ptr, dptr, 2 * (base + t)),
-                    fold4_sum(b_ptr, dptr, 2 * (base + t + 4)),
-                ),
-                None => (fold4(b_ptr, 2 * (base + t)), fold4(b_ptr, 2 * (base + t + 4))),
+        macro_rules! store_four {
+            (storeu, $val:expr, $ptr:expr) => {
+                _mm512_storeu_si512($ptr.cast::<__m512i>(), $val);
             };
-            if CORR {
-                if let (None, Some((dptr, ax, ax64))) = (defer_one, deferred_vec) {
-                    b0 = _mm512_xor_si512(
-                        b0,
-                        ghash_mul_x4_split(fold4(dptr, 2 * (base + t)), ax, ax64),
+            (stream64, $val:expr, $ptr:expr) => {
+                _mm512_stream_si512($ptr.cast::<__m512i>(), $val);
+            };
+            (stream16, $val:expr, $ptr:expr) => {{
+                let v = $val;
+                let p = $ptr;
+                _mm_stream_si128(p.cast::<__m128i>(), _mm512_extracti32x4_epi32::<0>(v));
+                _mm_stream_si128(p.add(1).cast::<__m128i>(), _mm512_extracti32x4_epi32::<1>(v));
+                _mm_stream_si128(p.add(2).cast::<__m128i>(), _mm512_extracti32x4_epi32::<2>(v));
+                _mm_stream_si128(p.add(3).cast::<__m128i>(), _mm512_extracti32x4_epi32::<3>(v));
+            }};
+        }
+        macro_rules! run_loop {
+            ($sm:ident, $b_lo:expr, $b_hi:expr, $b_rem:expr) => {{
+                if KSTAR {
+                    while t + 16 <= len {
+                        let f0 = fold4_g!(f_ptr, 2 * (base + t), true);
+                        let f1 = fold4_g!(f_ptr, 2 * (base + t + 4), true);
+                        let (b0, b1) = $b_lo;
+                        let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+                        let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
+                        let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+                        let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
+                        store_four!($sm, f0, fc_ptr.add(t));
+                        store_four!($sm, f1, fc_ptr.add(t + 4));
+                        store_four!($sm, b0, bc_ptr.add(t));
+                        store_four!($sm, b1, bc_ptr.add(t + 4));
+
+                        let f2 = fold4_g!(f_ptr, 2 * (base + t + 8), true);
+                        let f3 = fold4_g!(f_ptr, 2 * (base + t + 12), true);
+                        let (b2, b3) = $b_hi;
+                        let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
+                        let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
+                        let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
+                        let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
+                        store_four!($sm, f2, fc_ptr.add(t + 8));
+                        store_four!($sm, f3, fc_ptr.add(t + 12));
+                        store_four!($sm, b2, bc_ptr.add(t + 8));
+                        store_four!($sm, b3, bc_ptr.add(t + 12));
+
+                        u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+                        u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+                        t += 16;
+                    }
+                }
+                while t + 8 <= len {
+                    let f0 = fold4_g!(f_ptr, 2 * (base + t), GFNI_RED);
+                    let f1 = fold4_g!(f_ptr, 2 * (base + t + 4), GFNI_RED);
+                    let (b0, b1) = $b_rem;
+                    let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
+                    let f_odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
+                    let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
+                    let b_odd = _mm512_shuffle_i32x4::<0xDD>(b0, b1);
+                    u0_acc.mul_acc(f_even, b_even);
+                    u2_acc.mul_acc(
+                        _mm512_xor_si512(f_even, f_odd),
+                        _mm512_xor_si512(b_even, b_odd),
                     );
-                    b1 = _mm512_xor_si512(
-                        b1,
-                        ghash_mul_x4_split(fold4(dptr, 2 * (base + t + 4)), ax, ax64),
+                    store_four!($sm, f0, fc_ptr.add(t));
+                    store_four!($sm, f1, fc_ptr.add(t + 4));
+                    store_four!($sm, b0, bc_ptr.add(t));
+                    store_four!($sm, b1, bc_ptr.add(t + 4));
+                    t += 8;
+                }
+            }};
+        }
+        macro_rules! dispatch_store {
+            ($b_lo:expr, $b_hi:expr, $b_rem:expr) => {{
+                if stream && dst_aligned64 {
+                    run_loop!(stream64, $b_lo, $b_hi, $b_rem);
+                } else if stream && dst_aligned {
+                    run_loop!(stream16, $b_lo, $b_hi, $b_rem);
+                } else {
+                    run_loop!(storeu, $b_lo, $b_hi, $b_rem);
+                }
+            }};
+        }
+
+        if !CORR {
+            // Exact Golden Cove k*: 7/8 GFNI + 1/8 CLMUL per 16 slots -> 37.25c/8 slots.
+            dispatch_store!(
+                (
+                    fold4_g!(b_ptr, 2 * (base + t), true),
+                    fold4_g!(b_ptr, 2 * (base + t + 4), true),
+                ),
+                (
+                    fold4_g!(b_ptr, 2 * (base + t + 8), true),
+                    fold4_g!(b_ptr, 2 * (base + t + 12), false),
+                ),
+                (
+                    fold4_g!(b_ptr, 2 * (base + t), GFNI_RED),
+                    fold4_g!(b_ptr, 2 * (base + t + 4), GFNI_RED),
+                )
+            );
+        } else {
+            match (defer_one, deferred_vec, ood_vec) {
+                (Some(dptr), _, Some((eptr, sx, sx64))) => {
+                    // Exact Golden Cove k*: 7/12 GFNI + 5/12 CLMUL -> 49.75c/8 vs 53c (L2) / 56c.
+                    dispatch_store!(
+                        {
+                            let mut b0 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t), true);
+                            let mut b1 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 4), true);
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<false>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<false>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        },
+                        {
+                            let mut b2 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 8), true);
+                            let mut b3 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 12), false);
+                            let e2 = _mm512_loadu_si512(eptr.add(t + 8) as *const __m512i);
+                            let e3 = _mm512_loadu_si512(eptr.add(t + 12) as *const __m512i);
+                            b2 = ghash_mul_xor_x4_split_sel::<false>(e2, sx, sx64, b2);
+                            b3 = ghash_mul_xor_x4_split_sel::<false>(e3, sx, sx64, b3);
+                            (b2, b3)
+                        },
+                        {
+                            let mut b0 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t), GFNI_RED);
+                            let mut b1 = fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 4), GFNI_RED);
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        }
                     );
                 }
-                if let Some((eptr, sx, sx64)) = ood_vec {
-                    let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
-                    let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
-                    b0 = _mm512_xor_si512(b0, ghash_mul_x4_split(e0, sx, sx64));
-                    b1 = _mm512_xor_si512(b1, ghash_mul_x4_split(e1, sx, sx64));
+                (Some(dptr), _, None) => {
+                    // Exact Golden Cove k*: 6/8 GFNI + 2/8 CLMUL -> 39.0c/8 vs 41c (L2) / 44c.
+                    dispatch_store!(
+                        (
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t), true),
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 4), true),
+                        ),
+                        (
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 8), false),
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 12), false),
+                        ),
+                        (
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t), GFNI_RED),
+                            fold4_sum_g!(b_ptr, dptr, 2 * (base + t + 4), GFNI_RED),
+                        )
+                    );
+                }
+                (None, None, Some((eptr, sx, sx64))) => {
+                    // Exact Golden Cove k*: 8/12 GFNI (f,b) + 4/12 CLMUL (ood) -> 48.5c/8 vs 51c (L2) / 56c.
+                    dispatch_store!(
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), true);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), true);
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<false>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<false>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        },
+                        {
+                            let mut b2 = fold4_g!(b_ptr, 2 * (base + t + 8), true);
+                            let mut b3 = fold4_g!(b_ptr, 2 * (base + t + 12), true);
+                            let e2 = _mm512_loadu_si512(eptr.add(t + 8) as *const __m512i);
+                            let e3 = _mm512_loadu_si512(eptr.add(t + 12) as *const __m512i);
+                            b2 = ghash_mul_xor_x4_split_sel::<false>(e2, sx, sx64, b2);
+                            b3 = ghash_mul_xor_x4_split_sel::<false>(e3, sx, sx64, b3);
+                            (b2, b3)
+                        },
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), GFNI_RED);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), GFNI_RED);
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        }
+                    );
+                }
+                (None, Some((dptr, ax, ax64)), Some((eptr, sx, sx64))) => {
+                    // Exact Golden Cove k*: 11/20 GFNI + 9/20 CLMUL -> 73.0c/8 vs 78c (L2) / 84c.
+                    dispatch_store!(
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), true);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), true);
+                            b0 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t), true),
+                                ax,
+                                ax64,
+                                b0,
+                            );
+                            b1 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 4), true),
+                                ax,
+                                ax64,
+                                b1,
+                            );
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<false>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<false>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        },
+                        {
+                            let mut b2 = fold4_g!(b_ptr, 2 * (base + t + 8), true);
+                            let mut b3 = fold4_g!(b_ptr, 2 * (base + t + 12), true);
+                            b2 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 8), true),
+                                ax,
+                                ax64,
+                                b2,
+                            );
+                            b3 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 12), false),
+                                ax,
+                                ax64,
+                                b3,
+                            );
+                            let e2 = _mm512_loadu_si512(eptr.add(t + 8) as *const __m512i);
+                            let e3 = _mm512_loadu_si512(eptr.add(t + 12) as *const __m512i);
+                            b2 = ghash_mul_xor_x4_split_sel::<false>(e2, sx, sx64, b2);
+                            b3 = ghash_mul_xor_x4_split_sel::<false>(e3, sx, sx64, b3);
+                            (b2, b3)
+                        },
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), GFNI_RED);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), GFNI_RED);
+                            b0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
+                                fold4_g!(dptr, 2 * (base + t), GFNI_RED),
+                                ax,
+                                ax64,
+                                b0,
+                            );
+                            b1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
+                                fold4_g!(dptr, 2 * (base + t + 4), GFNI_RED),
+                                ax,
+                                ax64,
+                                b1,
+                            );
+                            let e0 = _mm512_loadu_si512(eptr.add(t) as *const __m512i);
+                            let e1 = _mm512_loadu_si512(eptr.add(t + 4) as *const __m512i);
+                            b0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e0, sx, sx64, b0);
+                            b1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(e1, sx, sx64, b1);
+                            (b0, b1)
+                        }
+                    );
+                }
+                (None, Some((dptr, ax, ax64)), None) => {
+                    // Exact Golden Cove k*: 10/16 GFNI + 6/16 CLMUL -> 62.0c/8 vs 66c (L2) / 72c.
+                    dispatch_store!(
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), true);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), true);
+                            b0 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t), true),
+                                ax,
+                                ax64,
+                                b0,
+                            );
+                            b1 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 4), true),
+                                ax,
+                                ax64,
+                                b1,
+                            );
+                            (b0, b1)
+                        },
+                        {
+                            let mut b2 = fold4_g!(b_ptr, 2 * (base + t + 8), true);
+                            let mut b3 = fold4_g!(b_ptr, 2 * (base + t + 12), true);
+                            b2 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 8), false),
+                                ax,
+                                ax64,
+                                b2,
+                            );
+                            b3 = ghash_mul_xor_x4_split_sel::<false>(
+                                fold4_g!(dptr, 2 * (base + t + 12), false),
+                                ax,
+                                ax64,
+                                b3,
+                            );
+                            (b2, b3)
+                        },
+                        {
+                            let mut b0 = fold4_g!(b_ptr, 2 * (base + t), GFNI_RED);
+                            let mut b1 = fold4_g!(b_ptr, 2 * (base + t + 4), GFNI_RED);
+                            b0 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
+                                fold4_g!(dptr, 2 * (base + t), GFNI_RED),
+                                ax,
+                                ax64,
+                                b0,
+                            );
+                            b1 = ghash_mul_xor_x4_split_sel::<GFNI_RED>(
+                                fold4_g!(dptr, 2 * (base + t + 4), GFNI_RED),
+                                ax,
+                                ax64,
+                                b1,
+                            );
+                            (b0, b1)
+                        }
+                    );
+                }
+                (None, None, None) => {
+                    dispatch_store!(
+                        (
+                            fold4_g!(b_ptr, 2 * (base + t), true),
+                            fold4_g!(b_ptr, 2 * (base + t + 4), true),
+                        ),
+                        (
+                            fold4_g!(b_ptr, 2 * (base + t + 8), true),
+                            fold4_g!(b_ptr, 2 * (base + t + 12), false),
+                        ),
+                        (
+                            fold4_g!(b_ptr, 2 * (base + t), GFNI_RED),
+                            fold4_g!(b_ptr, 2 * (base + t + 4), GFNI_RED),
+                        )
+                    );
                 }
             }
-
-            let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
-            let f_odd = _mm512_shuffle_i32x4::<0xDD>(f0, f1);
-            let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
-            let b_odd = _mm512_shuffle_i32x4::<0xDD>(b0, b1);
-            u0_acc.mul_acc(f_even, b_even);
-            u2_acc.mul_acc(
-                _mm512_xor_si512(f_even, f_odd),
-                _mm512_xor_si512(b_even, b_odd),
-            );
-
-            store4(f0, fc_ptr.add(t));
-            store4(f1, fc_ptr.add(t + 4));
-            store4(b0, bc_ptr.add(t));
-            store4(b1, bc_ptr.add(t + 4));
-            t += 8;
         }
 
         let mut u0 = u0_acc.fold().reduce();
@@ -5799,8 +6396,14 @@ unsafe fn fold_and_msg_chunk_x86<const CORR: bool>(
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 fn c4_eq_reuse_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_EQREUSE").is_none());
     *ON
 }
 
@@ -5835,9 +6438,19 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
     build_eq_table(point)
 }
 
+fn open_team_caps_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TEAM_CAPS").is_none());
+    *ON
+}
+
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
+        let default_max = if open_team_caps_enabled() { 128 } else { 8 };
+        std::env::var("FLOCK_C4_FOLDTEAM_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_max)
     });
     *MAX
 }
@@ -5851,7 +6464,8 @@ fn c4_small_sub() -> usize {
 
 #[inline]
 fn c4_fold_team(n_chunks: usize) -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
     *ON && n_chunks >= 2
         && n_chunks <= c4_fold_team_max()
         && crate::flat_par::team_enabled()
@@ -5869,7 +6483,8 @@ fn c4_fold_wants_team(f_len: usize) -> bool {
 }
 
 fn c4_join_swap_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_JOINSWAP").is_none());
     *ON
 }
 
@@ -5885,7 +6500,8 @@ fn open_nt_min_half_x86() -> usize {
 }
 
 fn open_defer_one_xor_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFER_ONE_XOR").is_none());
     *ON
 }
 
@@ -6296,7 +6912,8 @@ fn eval_fold4_lookahead3(
 
 #[cfg(target_arch = "x86_64")]
 fn mdf4_pf_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MDF4_PF").is_none());
     *ON
 }
 
@@ -6309,7 +6926,8 @@ fn mdf4_pf_enabled() -> bool {
 ))]
 #[inline]
 fn direct_fold4_b_gfni_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD4_B_GFNI").is_none());
     *ON
 }
 
@@ -7485,7 +8103,8 @@ const OP_BG_SPARSE_DUAL_DEPTH: usize = 3;
 /// `fold(b + basis)`, the same field values as merging first). Same round
 /// messages, same transcript, same bytes. Read once.
 fn op_bg_dual_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OP_BGDUAL").is_none());
     *ON
 }
 const ENV_NO_DEEP_INDUCE_DUAL: &str = "FLOCK_NO_DEEP_INDUCE_DUAL";
@@ -7781,7 +8400,8 @@ fn fold_one_direct_fold8_claim_and_message(
 /// Read once.
 #[allow(dead_code)] // Consumed only by the ranked AVX-512 GFNI route.
 fn opus_f8b_msg_fusion_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_F8B_MSG_FUSION").is_none());
     *ON
 }
 
@@ -7789,7 +8409,8 @@ fn opus_f8b_msg_fusion_enabled() -> bool {
 /// claims' factor states one after the other (incumbent) instead of side by
 /// side. Read once.
 fn opus_f8_claims_join_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_F8_CLAIMS_JOIN").is_none());
     *ON
 }
 
@@ -7841,7 +8462,8 @@ fn direct_fold8_final_generators(
 ))]
 #[inline]
 fn direct_fold8_b_gfni_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD8_B_GFNI").is_none());
     *ON
 }
 
@@ -7857,7 +8479,8 @@ struct DirectFold8L1Precommit {
 #[inline]
 #[allow(dead_code)] // Selector is consumed only by the ranked AVX-512 route.
 fn direct_fold8_b_overlap_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_OVERLAP").is_none());
     *ON
 }
 
@@ -7872,7 +8495,36 @@ fn rs_f8_rebal_enabled() -> bool {
 }
 
 fn direct_fold8_l1_precommit_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_L1_PRECOMMIT").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn f8b_bcast_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_BCAST").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn f8b_singlepass_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_SINGLE_PASS").is_none());
     *ON
 }
 
@@ -7918,6 +8570,53 @@ fn split_eq_lo_halves_avx512(eq_lo: &[F128]) -> (Vec<u64>, Vec<u64>) {
     (lo, hi)
 }
 
+/// Pre-packed twin of [`split_eq_lo_halves_avx512`] for
+/// [`gfni_fold64_four_maps_bcast_packed`]: applies the 8x8 byte transpose `BT`
+/// once per 8-slot group during setup instead of repeating it on every block.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline]
+fn split_eq_lo_halves_bcast_avx512(eq_lo: &[F128]) -> (Vec<u64>, Vec<u64>) {
+    use core::arch::x86_64::*;
+    #[rustfmt::skip]
+    const BT: [i8; 64] = [
+        0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57,
+        2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59,
+        4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61,
+        6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63,
+    ];
+    let n = eq_lo.len();
+    debug_assert!(n.is_multiple_of(8));
+    let mut lo: Vec<u64> = Vec::with_capacity(n);
+    let mut hi: Vec<u64> = Vec::with_capacity(n);
+    unsafe {
+        let bt = _mm512_loadu_si512(BT.as_ptr().cast());
+        let idx_lo = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+        let idx_hi = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+        let src_ptr = eq_lo.as_ptr();
+        let lo_ptr = lo.as_mut_ptr();
+        let hi_ptr = hi.as_mut_ptr();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let v0 = _mm512_loadu_si512(src_ptr.add(i) as *const __m512i);
+            let v1 = _mm512_loadu_si512(src_ptr.add(i + 4) as *const __m512i);
+            let lo_vec = _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(v0, idx_lo, v1));
+            let hi_vec = _mm512_permutexvar_epi8(bt, _mm512_permutex2var_epi64(v0, idx_hi, v1));
+            _mm512_storeu_si512(lo_ptr.add(i) as *mut __m512i, lo_vec);
+            _mm512_storeu_si512(hi_ptr.add(i) as *mut __m512i, hi_vec);
+            i += 8;
+        }
+        lo.set_len(n);
+        hi.set_len(n);
+    }
+    (lo, hi)
+}
+
 /// Benchmark/oracle hook: the dense direct-fold8 f materialization exactly
 /// as the ranked open runs it (`chunk_len = 512`), bypassing any elided-z
 /// registration.
@@ -7948,7 +8647,8 @@ pub fn bench_direct_fold8_f_dense(
 }
 
 fn od_btail_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_BTAIL").is_none());
     *ON
 }
 
@@ -8061,6 +8761,11 @@ impl<'a> F8BasisTail<'a> {
     target_feature = "gfni"
 ))]
 fn f8_basis_setup(claims: &[super::ring_switch::DirectFold8Factors], challenges: [F128; 6]) -> F8BasisSetup {
+    let split = if f8b_bcast_enabled() {
+        split_eq_lo_halves_bcast_avx512
+    } else {
+        split_eq_lo_halves_avx512
+    };
     (
         [
             super::ring_switch::build_gfni_direct_fold_map_from_generators(
@@ -8070,7 +8775,7 @@ fn f8_basis_setup(claims: &[super::ring_switch::DirectFold8Factors], challenges:
                 &direct_fold8_final_generators(&claims[1], challenges[5]),
             ),
         ],
-        [split_eq_lo_halves_avx512(&claims[0].eq_lo), split_eq_lo_halves_avx512(&claims[1].eq_lo)],
+        [split(&claims[0].eq_lo), split(&claims[1].eq_lo)],
     )
 }
 
@@ -8093,9 +8798,48 @@ impl H3Tail for F8BasisTail<'_> {
 
 /// Lane h3 (`FLOCK_NO_H3_F8_PIPE=1` restores fold64, then the commit).
 fn h3_f8_pipe_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_H3_F8_PIPE").is_none());
     *ON
 }
+
+/// `FLOCK_NO_H3_GROUP_FUSE=1` restores the flat `seq` queue with cross-core
+/// `done[g]` spin-waits in `h3_fold64_seed_pipeline`; by default each worker
+/// claims a whole group `g`, runs its 16 fold64 tasks + 4 Seed6Plan tasks
+/// back-to-back while the 256 KiB of `folded_f` stay private-L2-hot (with
+/// 2-level straggler assist + `flat_par::team_map_reduce` dispatch).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+fn h3_group_fuse_enabled() -> bool {
+    #[cfg(test)]
+    if H3_GROUP_FUSE_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_H3_GROUP_FUSE").is_none());
+    *ON
+}
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+static H3_GROUP_FUSE_TEST_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+static H3_GROUP_FUSE_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Lane h3: what [`h3_fold64_seed_pipeline`] did besides folding.
 enum H3Seeded {
@@ -8135,8 +8879,6 @@ fn h3_fold64_seed_pipeline(
     tail: Option<&dyn H3Tail>,
 ) -> Option<H3Seeded> {
     use rayon::prelude::*;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-    const H3_PIPE_LAG: usize = 2;
     if !h3_f8_pipe_enabled()
         || !crate::pcs::commit::lig_fused_commit_enabled()
         || crate::gpu::merkle::available()
@@ -8167,84 +8909,75 @@ fn h3_fold64_seed_pipeline(
         fold16_weight[i & 15] * e4[s & 1] * e5[s >> 1]
     });
     assert_eq!(folded_f.len() * 64, packed_witness.len());
-    let plan = ntt.seed6_plan(msg_len, codeword_len, num_ntts, precommit.log_inv_rate);
-    std::thread_local! {
-        static H3_STAGING: std::cell::RefCell<Vec<F128>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    if (num_ntts, precommit.log_msg_cols, precommit.log_inv_rate) == (8, 16, 2)
-        && !crate::sl2_env_set!("FLOCK_NO_OPN_SEED_ROWS")
-        && let Some(fold_rows) = regen.fold64_rows(&w)
-    {
-        let next = AtomicUsize::new(0);
-        let completed = AtomicUsize::new(0);
-        let total = plan.tasks();
-        let folded = folded_f.as_mut_ptr() as usize;
-        let codeword = mat.as_mut_ptr() as usize;
-        (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
-            H3_STAGING.with(|cell| {
-                let mut buf = cell.borrow_mut();
-                if buf.is_empty() {
-                    *buf = plan.staging();
-                }
-                let mut did_nt = false;
-                loop {
-                    let rc = next.fetch_add(1, Ordering::Relaxed);
-                    if rc >= total {
-                        break;
-                    }
-                    plan.stage_runs(rc, &mut buf, |row, run| {
-                        fold_rows(row, run);
-                        // Every run belongs to exactly one seed task. Keep
-                        // the canonical copy for the later opening folds.
-                        unsafe {
-                            let dst = (folded as *mut F128).add(row * num_ntts);
-                            core::ptr::copy_nonoverlapping(run.as_ptr(), dst, run.len());
-                        }
-                    });
-                    // SAFETY: the seed input is complete on this worker;
-                    // this task owns its output rows. Fence before the join.
-                    unsafe {
-                        if nt {
-                            plan.run_staged::<true>(codeword as *mut F128, rc, &mut buf);
-                            did_nt = true;
-                        } else {
-                            plan.run_staged::<false>(codeword as *mut F128, rc, &mut buf);
-                        }
-                    }
-                    completed.fetch_add(1, Ordering::Release);
-                }
-                if did_nt {
-                    unsafe { core::arch::x86_64::_mm_sfence() };
-                }
-                if let Some(tail) = tail {
-                    let mut tmp = None;
-                    while completed.load(Ordering::Acquire) < total && tail.run_one(&mut tmp) {}
-                }
-            });
-        });
-        return Some(H3Seeded::Seeded { mat, ntt });
-    }
     let Some(tasks) = regen.fold64_tasks(&w) else {
         crate::scratch::give_f128(mat);
         regen.fold64(folded_f, &w);
         return Some(H3Seeded::Folded);
     };
-    let (n_prod, groups, n_cons) = (tasks.len(), tasks.groups(), plan.tasks());
-    assert!(groups >= 1 && groups <= 64 && n_prod % groups == 0);
+    let plan = ntt.seed6_plan(msg_len, codeword_len, num_ntts, precommit.log_inv_rate);
     // A fold64 output row (8 F128) is one seed position (`num_ntts` F128).
     assert_eq!(num_ntts, 8);
+    if !h3_fold64_seed_schedule(&*tasks, &plan, folded_f, &mut mat, nt, tail) {
+        crate::scratch::give_f128(mat);
+        // SAFETY: `folded_f` is the full output; every task runs once.
+        let out = folded_f.as_mut_ptr() as usize;
+        (0..tasks.len())
+            .into_par_iter()
+            .for_each(|u| unsafe { tasks.run(u, out as *mut F128) });
+        return Some(H3Seeded::Folded);
+    }
+    Some(H3Seeded::Seeded { mat, ntt })
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+fn h3_fold64_seed_schedule(
+    tasks: &dyn super::elided_z::Fold64Tasks,
+    plan: &crate::ntt::additive_ntt_f128::Seed6Plan,
+    folded_f: &mut [F128],
+    mat: &mut [F128],
+    nt: bool,
+    tail: Option<&dyn H3Tail>,
+) -> bool {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    const H3_PIPE_LAG: usize = 2;
+    let (n_prod, groups, n_cons) = (tasks.len(), tasks.groups(), plan.tasks());
+    assert!(groups >= 1 && groups <= 64 && n_prod % groups == 0);
     let per_group = n_prod / groups;
-    // Group mask each seed task reads + claim order: pure geometry, built once.
+    // Group mask each seed task reads + claim order + per-group consumer list:
+    // pure geometry, built once per process.
     const CONS: u32 = 1 << 31;
-    static DEPS: std::sync::OnceLock<(usize, usize, usize, Vec<u64>, Vec<u32>)> =
-        std::sync::OnceLock::new();
+    struct H3Deps {
+        n_prod: usize,
+        groups: usize,
+        n_cons: usize,
+        masks: Vec<u64>,
+        seq: Vec<u32>,
+        single_group_ok: bool,
+        group_cons: Vec<Vec<u32>>,
+    }
+    static DEPS: std::sync::OnceLock<H3Deps> = std::sync::OnceLock::new();
     let deps = DEPS.get_or_init(|| {
         let masks: Vec<u64> = (0..n_cons)
-            .map(|t| plan.task_positions(t).fold(0u64, |m, p| m | 1u64 << tasks.row_group(p)))
+            .map(|t| {
+                plan.task_positions(t)
+                    .fold(0u64, |m, p| m | 1u64 << tasks.row_group(p))
+            })
             .collect();
         let mut seq: Vec<u32> = Vec::with_capacity(n_prod + n_cons);
         let mut by_group: Vec<Vec<u32>> = vec![Vec::new(); groups];
+        let mut group_cons: Vec<Vec<u32>> = vec![Vec::new(); groups];
+        let mut single_group_ok = true;
         for (t, &m) in masks.iter().enumerate() {
+            if m.count_ones() == 1 {
+                group_cons[m.trailing_zeros() as usize].push(t as u32);
+            } else {
+                single_group_ok = false;
+            }
             let last = 63 - m.leading_zeros() as usize;
             by_group[(last + H3_PIPE_LAG).min(groups - 1)].push(t as u32);
         }
@@ -8252,23 +8985,169 @@ fn h3_fold64_seed_pipeline(
             seq.extend((g * per_group..(g + 1) * per_group).map(|u| u as u32));
             seq.extend(cons.iter().map(|&t| t | CONS));
         }
-        (n_prod, groups, n_cons, masks, seq)
+        H3Deps {
+            n_prod,
+            groups,
+            n_cons,
+            masks,
+            seq,
+            single_group_ok,
+            group_cons,
+        }
     });
-    if deps.0 != n_prod || deps.1 != groups || deps.2 != n_cons {
-        crate::scratch::give_f128(mat);
-        // SAFETY: `folded_f` is the full output; every task runs once.
-        let out = folded_f.as_mut_ptr() as usize;
-        (0..n_prod).into_par_iter().for_each(|u| unsafe { tasks.run(u, out as *mut F128) });
-        return Some(H3Seeded::Folded);
+    if deps.n_prod != n_prod || deps.groups != groups || deps.n_cons != n_cons {
+        return false;
     }
-    let masks = &deps.3;
-    let seq = &deps.4;
+    let out = folded_f.as_mut_ptr() as usize;
+    let cw = mat.as_mut_ptr() as usize;
+    std::thread_local! {
+        static H3_STAGING: std::cell::RefCell<Vec<F128>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    if deps.single_group_ok && h3_group_fuse_enabled() {
+        #[cfg(test)]
+        H3_GROUP_FUSE_HITS.fetch_add(1, Ordering::Relaxed);
+        #[repr(align(64))]
+        struct GroupState {
+            prod_next: AtomicU32,
+            prod_done: AtomicU32,
+            cons_next: AtomicU32,
+        }
+        let gstates: [GroupState; 64] = std::array::from_fn(|_| GroupState {
+            prod_next: AtomicU32::new(0),
+            prod_done: AtomicU32::new(0),
+            cons_next: AtomicU32::new(0),
+        });
+        let gstates = &gstates[..groups];
+        let group_cons = &deps.group_cons;
+        let next_group = crate::flat_par::AlignedUsize(AtomicUsize::new(0));
+        let cons_done = crate::flat_par::AlignedUsize(AtomicUsize::new(0));
+        let worker_body = || {
+            H3_STAGING.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                let mut gfni_tmp: Option<crate::scratch::LocalBuf> = None;
+                let mut did_nt = false;
+                let run_seed = |t: usize, buf: &mut Vec<F128>, did_nt: &mut bool| {
+                    if buf.is_empty() {
+                        *buf = plan.staging();
+                    }
+                    // SAFETY: every message row task `t` reads belongs to this
+                    // group and is final (`prod_done == per_group` Acquire);
+                    // `t` is claimed once and writes only its own codeword rows.
+                    unsafe {
+                        if nt {
+                            plan.run::<true>(out as *const F128, cw as *mut F128, t, buf);
+                            *did_nt = true;
+                        } else {
+                            plan.run::<false>(out as *const F128, cw as *mut F128, t, buf);
+                        }
+                    }
+                };
+                // Phase 1: owner-local group execution — run a group's 16
+                // fold64 subtasks and immediately consume its 256 KiB from
+                // private L2 in its 4 Seed6Plan tasks (zero cross-core L3
+                // ping-pong, zero `done[g]` spin-wait bubbles).
+                loop {
+                    let g = next_group.0.fetch_add(1, Ordering::Relaxed);
+                    if g >= groups {
+                        break;
+                    }
+                    let gs = &gstates[g];
+                    loop {
+                        let k = gs.prod_next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if k >= per_group {
+                            break;
+                        }
+                        // SAFETY: `out` is the full fold64 output; subtask is claimed once.
+                        unsafe { tasks.run(g * per_group + k, out as *mut F128) };
+                        gs.prod_done.fetch_add(1, Ordering::Release);
+                    }
+                    while gs.prod_done.load(Ordering::Acquire) < per_group as u32 {
+                        core::hint::spin_loop();
+                    }
+                    let cons = &group_cons[g];
+                    loop {
+                        let c = gs.cons_next.fetch_add(1, Ordering::Relaxed) as usize;
+                        if c >= cons.len() {
+                            break;
+                        }
+                        run_seed(cons[c] as usize, &mut buf, &mut did_nt);
+                        cons_done.0.fetch_add(1, Ordering::Release);
+                    }
+                }
+                // Phase 2: 2-level straggler assist + H3Tail drain so no thread
+                // sits idle while the final groups finish.
+                let mut helped = true;
+                while helped {
+                    helped = false;
+                    for (g, gs) in gstates.iter().enumerate() {
+                        while (gs.prod_next.load(Ordering::Relaxed) as usize) < per_group {
+                            let k = gs.prod_next.fetch_add(1, Ordering::Relaxed) as usize;
+                            if k >= per_group {
+                                break;
+                            }
+                            // SAFETY: `out` is the full fold64 output; subtask is claimed once.
+                            unsafe { tasks.run(g * per_group + k, out as *mut F128) };
+                            gs.prod_done.fetch_add(1, Ordering::Release);
+                            helped = true;
+                        }
+                    }
+                    for (g, gs) in gstates.iter().enumerate() {
+                        let cons = &group_cons[g];
+                        if (gs.cons_next.load(Ordering::Relaxed) as usize) < cons.len()
+                            && gs.prod_done.load(Ordering::Acquire) == per_group as u32
+                        {
+                            loop {
+                                let c = gs.cons_next.fetch_add(1, Ordering::Relaxed) as usize;
+                                if c >= cons.len() {
+                                    break;
+                                }
+                                run_seed(cons[c] as usize, &mut buf, &mut did_nt);
+                                cons_done.0.fetch_add(1, Ordering::Release);
+                                helped = true;
+                            }
+                        }
+                    }
+                    if !helped && cons_done.0.load(Ordering::Acquire) < n_cons {
+                        if let Some(t) = tail
+                            && t.run_one(&mut gfni_tmp)
+                        {
+                            helped = true;
+                        }
+                    }
+                }
+                if did_nt {
+                    unsafe { core::arch::x86_64::_mm_sfence() };
+                }
+            });
+        };
+        let workers = rayon::current_num_threads().max(1);
+        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            crate::flat_par::team_map_reduce(workers, |_| worker_body(), || (), |_, _| ());
+        } else {
+            (0..workers).into_par_iter().for_each(|_| worker_body());
+        }
+        for gs in gstates.iter() {
+            assert_eq!(
+                gs.prod_done.load(Ordering::Acquire),
+                per_group as u32,
+                "fold64 task group incomplete"
+            );
+        }
+        assert_eq!(
+            cons_done.0.load(Ordering::Acquire),
+            n_cons,
+            "seed6 consumer count mismatch"
+        );
+        return true;
+    }
+
+    let masks = &deps.masks;
+    let seq = &deps.seq;
     let done: [AtomicU32; 64] = std::array::from_fn(|_| AtomicU32::new(0));
     let next = AtomicUsize::new(0);
     let fin = AtomicUsize::new(0);
-    let out = folded_f.as_mut_ptr() as usize;
-    let cw = mat.as_mut_ptr() as usize;
-    let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, seq, &done[..groups], &next, &fin);
+    let done = &done[..groups];
     (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
         H3_STAGING.with(|cell| {
             let mut buf = cell.borrow_mut();
@@ -8323,7 +9202,7 @@ fn h3_fold64_seed_pipeline(
     for d in done.iter() {
         assert_eq!(d.load(Ordering::Acquire), per_group as u32, "fold64 task group incomplete");
     }
-    Some(H3Seeded::Seeded { mat, ntt })
+    true
 }
 
 #[cfg(not(all(
@@ -8367,8 +9246,14 @@ fn ligero_commit_after_seed6(
     assert_eq!(mat.len(), block_len * num_interleaved);
     let leaf_size_bytes = num_interleaved * core::mem::size_of::<F128>();
     crate::rstrace::ev("lc:start", log_block_len as u32);
-    let mut tree = crate::pcs::commit::take_tree(2 * block_len - 1);
-    let folded = crate::pcs::commit::fused_leaves_subtree_after_seed6(
+    let cut_depth = crate::pcs::commit::ranked_recursive_merkle_cut_depth(
+        block_len,
+        leaf_size_bytes,
+        kind,
+    );
+    let stored_leaves = block_len >> cut_depth;
+    let mut tree = crate::pcs::commit::take_tree(2 * stored_leaves - 1);
+    let folded = crate::pcs::commit::fused_leaves_subtree_after_seed6_cut(
         ntt,
         log_inv_rate,
         &mut mat,
@@ -8377,9 +9262,15 @@ fn ligero_commit_after_seed6(
         block_len,
         leaf_size_bytes,
         kind,
+        cut_depth,
     );
     crate::rstrace::ev("lc:fused", log_block_len as u32);
-    crate::pcs::commit::build_upper_levels(&mut tree, block_len, block_len >> folded, kind);
+    crate::pcs::commit::build_upper_levels(
+        &mut tree,
+        stored_leaves,
+        stored_leaves >> folded,
+        kind,
+    );
     crate::rstrace::ev("lc:end", log_block_len as u32);
     LigeroWitness {
         mat,
@@ -8480,25 +9371,24 @@ unsafe fn materialize_direct_fold8_b_gfni_block_x86(
     gfni_tmp: &mut [F128],
 ) -> (F128, F128) {
     use crate::pcs::ring_switch::compose_block_mats_gfni_into;
-    use crate::zerocheck::multilinear::kernels::x86_64::gfni_fold64_four_maps_staged;
+    use crate::zerocheck::multilinear::kernels::x86_64::{
+        gfni_fold64_four_maps_bcast_packed, gfni_fold64_four_maps_staged,
+        gfni_fold_four_maps_bcast_singlepass,
+    };
 
-    let mut mats0_lo = core::mem::MaybeUninit::<[u64; 128]>::uninit();
-    let mut mats0_hi = core::mem::MaybeUninit::<[u64; 128]>::uninit();
-    let mut mats1_lo = core::mem::MaybeUninit::<[u64; 128]>::uninit();
-    let mut mats1_hi = core::mem::MaybeUninit::<[u64; 128]>::uninit();
+    #[repr(C, align(64))]
+    struct AlignedMats([u64; 128]);
+    let mut mats0_lo = core::mem::MaybeUninit::<AlignedMats>::uninit();
+    let mut mats0_hi = core::mem::MaybeUninit::<AlignedMats>::uninit();
+    let mut mats1_lo = core::mem::MaybeUninit::<AlignedMats>::uninit();
+    let mut mats1_hi = core::mem::MaybeUninit::<AlignedMats>::uninit();
     unsafe {
-        compose_block_mats_gfni_into(
-            &direct_gfni_mats[0],
-            e_hi0,
-            &mut *mats0_lo.as_mut_ptr(),
-            &mut *mats0_hi.as_mut_ptr(),
-        );
-        compose_block_mats_gfni_into(
-            &direct_gfni_mats[1],
-            e_hi1,
-            &mut *mats1_lo.as_mut_ptr(),
-            &mut *mats1_hi.as_mut_ptr(),
-        );
+        let m0_lo = &mut (*mats0_lo.as_mut_ptr()).0;
+        let m0_hi = &mut (*mats0_hi.as_mut_ptr()).0;
+        let m1_lo = &mut (*mats1_lo.as_mut_ptr()).0;
+        let m1_hi = &mut (*mats1_hi.as_mut_ptr()).0;
+        compose_block_mats_gfni_into(&direct_gfni_mats[0], e_hi0, m0_lo, m0_hi);
+        compose_block_mats_gfni_into(&direct_gfni_mats[1], e_hi1, m1_lo, m1_hi);
         let (rows0, rows1) = (&direct_gfni_rows[0], &direct_gfni_rows[1]);
         // Lane opus-pcs: accumulate the round message strip by strip right
         // after each 64-slot strip of b is written (still in L1), instead of
@@ -8507,21 +9397,71 @@ unsafe fn materialize_direct_fold8_b_gfni_block_x86(
         // `msg_reduce_avx512(f_out, b_out)` would; one fold/reduce per block
         // as before. `FLOCK_NO_OPUS_F8B_MSG_FUSION=1` restores the two-pass form.
         let fuse = f_out.filter(|_| opus_f8b_msg_fusion_enabled());
+        let bcast = f8b_bcast_enabled();
+        if bcast && f8b_singlepass_enabled() {
+            if let Some(f_out) = fuse {
+                return gfni_fold_four_maps_bcast_singlepass::<true>(
+                    rows0.0.as_ptr(),
+                    m0_lo,
+                    rows0.1.as_ptr(),
+                    m0_hi,
+                    rows1.0.as_ptr(),
+                    m1_lo,
+                    rows1.1.as_ptr(),
+                    m1_hi,
+                    b_out.as_mut_ptr(),
+                    f_out.as_ptr(),
+                    block_len,
+                );
+            }
+            let _ = gfni_fold_four_maps_bcast_singlepass::<false>(
+                rows0.0.as_ptr(),
+                m0_lo,
+                rows0.1.as_ptr(),
+                m0_hi,
+                rows1.0.as_ptr(),
+                m1_lo,
+                rows1.1.as_ptr(),
+                m1_hi,
+                b_out.as_mut_ptr(),
+                core::ptr::null(),
+                block_len,
+            );
+            return match f_out {
+                Some(f_out) => msg_reduce_avx512(f_out, b_out),
+                None => (F128::ZERO, F128::ZERO),
+            };
+        }
         let mut u0_acc = crate::field::gf2_128::x86_64::WideGhashX4::zero();
         let mut u2_acc = crate::field::gf2_128::x86_64::WideGhashX4::zero();
         for slot in (0..block_len).step_by(64) {
-            gfni_fold64_four_maps_staged(
-                rows0.0.as_ptr().add(slot).cast::<u8>(),
-                &*mats0_lo.as_ptr(),
-                rows0.1.as_ptr().add(slot).cast::<u8>(),
-                &*mats0_hi.as_ptr(),
-                rows1.0.as_ptr().add(slot).cast::<u8>(),
-                &*mats1_lo.as_ptr(),
-                rows1.1.as_ptr().add(slot).cast::<u8>(),
-                &*mats1_hi.as_ptr(),
-                b_out.as_mut_ptr().add(slot),
-                gfni_tmp.as_mut_ptr().cast(),
-            );
+            if bcast {
+                gfni_fold64_four_maps_bcast_packed(
+                    rows0.0.as_ptr().add(slot).cast::<u8>(),
+                    m0_lo,
+                    rows0.1.as_ptr().add(slot).cast::<u8>(),
+                    m0_hi,
+                    rows1.0.as_ptr().add(slot).cast::<u8>(),
+                    m1_lo,
+                    rows1.1.as_ptr().add(slot).cast::<u8>(),
+                    m1_hi,
+                    b_out.as_mut_ptr().add(slot),
+                    gfni_tmp.as_mut_ptr().cast(),
+                );
+            } else {
+                gfni_fold64_four_maps_staged(
+                    rows0.0.as_ptr().add(slot).cast::<u8>(),
+                    m0_lo,
+                    rows0.1.as_ptr().add(slot).cast::<u8>(),
+                    m0_hi,
+                    rows1.0.as_ptr().add(slot).cast::<u8>(),
+                    m1_lo,
+                    rows1.1.as_ptr().add(slot).cast::<u8>(),
+                    m1_hi,
+                    b_out.as_mut_ptr().add(slot),
+                    gfni_tmp.as_mut_ptr().cast(),
+                );
+            }
             if let Some(f_out) = fuse {
                 msg_accumulate_avx512(
                     &f_out[slot..slot + 64],
@@ -9521,15 +10461,24 @@ impl SumcheckProver {
 
 
 fn od_deep_bg_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_DEEPBG").is_none());
     *ON
 }
 
 /// Lane op (`FLOCK_NO_OP_OODTEAM=1`: rayon route): run a factorized OOD pass
 /// of `chunks` chunks on the hot-pool team when the caller owns a live team.
 fn op_ood_team(chunks: usize) -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
-    *ON && (2..=64).contains(&chunks)
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OP_OODTEAM").is_none());
+    static MAX_CHUNKS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        if !open_team_caps_enabled() || std::env::var_os("FLOCK_NO_OPEN_OOD_TEAM256").is_some() {
+            64
+        } else {
+            256
+        }
+    });
+    *ON && (2..=*MAX_CHUNKS).contains(&chunks)
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
 }
@@ -9538,7 +10487,8 @@ fn op_ood_team(chunks: usize) -> bool {
 /// step after `sc_prover.fold` (incumbent order) instead of beside it.
 /// Read once.
 fn opus_dual_join_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_DUAL_JOIN").is_none());
     *ON
 }
 
@@ -9638,7 +10588,8 @@ const ROW_GATHER_PAR_MIN_ELEMS: usize = 512;
 /// Lane lf1: `FLOCK_LF1_QS_HASHSET=1` restores the SipHash set in
 /// `sample_distinct_queries` (default: bitmap). Read once.
 fn lf1_qs_bitmap() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_LF1_QS_HASHSET").is_none());
     *ON
 }
 
@@ -9646,7 +10597,8 @@ fn lf1_qs_bitmap() -> bool {
 /// (~100 rows of 128 B, ~1K hashes) are gathered serially on the joined
 /// thread; `FLOCK_NO_LF1_OPEN_SERIAL=1` restores the rayon gathers. Read once.
 fn lf1_open_par() -> bool {
-    static PAR: crate::KFlag = crate::KFlag(false);
+    static PAR: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LF1_OPEN_SERIAL").is_some());
     serial_par_enabled() && *PAR
 }
 
@@ -9683,7 +10635,8 @@ const MULTIPROOF_PAR_CHUNK: usize = 64;
 /// critical path -- neither enters the transcript, so they only have to be
 /// complete when the proof is assembled. Read once per open.
 fn gl2_defer_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_DEFER").is_none());
     *ON
 }
 
@@ -9694,7 +10647,8 @@ type Gl2Opened = (Vec<Vec<F128>>, Vec<Hash>);
 /// the owner's own join waits can pop them) instead of the hot-pool side
 /// list. Read once.
 fn gl2_side_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_SIDE").is_none());
     *ON
 }
 
@@ -9887,7 +10841,8 @@ impl Gl2QSet {
 /// query bitmap (default: [`Gl2QSet`] when `count <= 256` and
 /// `block_len < 2^32`). Read once.
 fn gl2_qs_reuse() -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_QS_REUSE").is_none());
     *ON
 }
 
@@ -9959,7 +10914,8 @@ fn ranked_l0_auth_batch_enabled(
     n_queries: usize,
     kind: HashKind,
 ) -> bool {
-    static ON: crate::KFlag = crate::KFlag(true);
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_L0_AUTH_BATCH").is_none());
     cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
         && *ON
         && tree_len + 1 <= block_len
@@ -10144,13 +11100,132 @@ fn multi_proof_gather(tree: &[Hash], block_len: usize, queries: &[usize], par: b
         // in-run read -0.31%): gather from it instead of re-walking the frontier.
         // FLOCK_NO_MERKLE_PLAN_REUSE=1 restores the rebuild.
         // Ported from Mahmoud514 5b2ced50 (gated form).
-        static REUSE: crate::KFlag = crate::KFlag(true);
+        static REUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("FLOCK_NO_MERKLE_PLAN_REUSE").is_none()
+        });
         if *REUSE {
             assert_eq!(tree.len(), 2 * block_len - 1);
             return indices.into_iter().map(|i| tree[i]).collect();
         }
     }
     merkle::merkle_multi_proof(tree, block_len, queries)
+}
+
+/// Multi-proof gather supporting both full (`2 * block_len - 1`) and compact
+/// cut-depth recursive trees (`2 * (block_len >> cut_depth) - 1`). For natural
+/// row-ordered recursive codewords (`L1..L4`), omitted siblings below the cut
+/// are rebuilt via batched 16-wide AVX-512 `hash_indexed_blake3_128[_serial]`.
+fn multi_proof_gather_witness(
+    tree: &[Hash],
+    mat: &[F128],
+    block_len: usize,
+    num_interleaved: usize,
+    queries: &[usize],
+    kind: HashKind,
+    par: bool,
+) -> Vec<Hash> {
+    if tree.len() == 2 * block_len - 1 {
+        return multi_proof_gather(tree, block_len, queries, par);
+    }
+    let stored = (tree.len() + 1) / 2;
+    assert!(
+        stored.is_power_of_two() && 2 * stored - 1 == tree.len() && stored <= block_len / 2,
+        "unsupported compact recursive tree"
+    );
+    let off = 2 * block_len - 2 * stored;
+    assert_eq!(mat.len(), block_len * num_interleaved);
+    let level_pos = |i: usize| -> (usize, usize) {
+        let (mut base, mut len, mut j) = (0usize, block_len, 0usize);
+        while i >= base + len {
+            base += len;
+            len >>= 1;
+            j += 1;
+        }
+        (j, i - base)
+    };
+    let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
+    let leaf_size = num_interleaved * core::mem::size_of::<F128>();
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            mat.as_ptr().cast::<u8>(),
+            mat.len() * core::mem::size_of::<F128>(),
+        )
+    };
+    let leaf_siblings = indices.partition_point(|&i| i < block_len);
+    let below_cut = indices.partition_point(|&i| i < off);
+    let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
+    let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
+    let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
+    let leaf_indices = &indices[..leaf_siblings];
+    let mid_indices = &indices[leaf_siblings..below_cut];
+    let stored_indices = &indices[below_cut..];
+
+    let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
+    rows.extend_from_slice(leaf_indices);
+    let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
+    for &i in mid_indices {
+        let (j, p) = level_pos(i);
+        spans.push((rows.len() as u32, j as u8));
+        rows.extend((p << j)..((p + 1) << j));
+    }
+    let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
+    let hash_rows = |hashes: &mut [Hash]| {
+        if kind == HashKind::Blake3 && leaf_size == 128 {
+            if par {
+                merkle::hash_indexed_blake3_128(bytes, &rows, hashes);
+            } else {
+                merkle::hash_indexed_blake3_128_serial(bytes, &rows, hashes);
+            }
+        } else if kind == HashKind::Blake3 && leaf_size == 1024 {
+            if par {
+                merkle::hash_indexed_blake3_1k(bytes, &rows, hashes);
+            } else {
+                merkle::hash_indexed_blake3_1k_serial(bytes, &rows, hashes);
+            }
+        } else {
+            for (dst, &leaf) in hashes.iter_mut().zip(rows.iter()) {
+                let start = leaf * leaf_size;
+                *dst = merkle::hash_leaf(&bytes[start..start + leaf_size], kind);
+            }
+        }
+    };
+    let gather_stored = |stored_out: &mut [Hash]| {
+        for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
+            *out = tree[i - off];
+        }
+    };
+    if par {
+        rayon::join(|| hash_rows(&mut hashes), || gather_stored(stored_out));
+    } else {
+        hash_rows(&mut hashes);
+        gather_stored(stored_out);
+    }
+    leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
+    for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
+        let (first, j) = (first as usize, j as usize);
+        let n = 1usize << j;
+        if n <= 16 {
+            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
+            let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
+            buf[..n].copy_from_slice(&hashes[first..first + n]);
+            let mut cur_n = n;
+            while cur_n > 1 {
+                merkle::hash_pairs_level_serial(&buf[..cur_n], &mut tmp[..cur_n / 2], kind);
+                cur_n /= 2;
+                buf[..cur_n].copy_from_slice(&tmp[..cur_n]);
+            }
+            *out = buf[0];
+        } else {
+            let mut cur = hashes[first..first + n].to_vec();
+            while cur.len() > 1 {
+                let mut nxt = vec![[0u8; 32]; cur.len() / 2];
+                merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
+                cur = nxt;
+            }
+            *out = cur[0];
+        }
+    }
+    proof
 }
 
 pub fn recursive_prover<Ch: Challenger>(
@@ -11240,16 +12315,35 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::rstrace::evd("fin:qs", 0);
             // Lane gl2: rows and multiproof of the final level side by side
             // (`FLOCK_NO_GL2_FIN_JOIN=1`: one after the other, incumbent).
-            static FIN_JOIN: crate::KFlag = crate::KFlag(true);
+            static FIN_JOIN: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_FIN_JOIN").is_none());
             let (opened_rows_last, merkle_proof_last): (Vec<Vec<F128>>, Vec<Hash>) = if *FIN_JOIN {
                 rayon::join(
                     || gather_opened_rows(&queries_last, |q| wtns_prev.row(q), false),
-                    || multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_last, false),
+                    || {
+                        multi_proof_gather_witness(
+                            &wtns_prev.tree,
+                            &wtns_prev.mat,
+                            wtns_prev.block_len,
+                            wtns_prev.num_interleaved,
+                            &queries_last,
+                            config.merkle_hash,
+                            false,
+                        )
+                    },
                 )
             } else {
                 let rows = gather_opened_rows(&queries_last, |q| wtns_prev.row(q), lf1_open_par());
                 crate::rstrace::evd("fin:rows", 0);
-                let mp = multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_last, lf1_open_par());
+                let mp = multi_proof_gather_witness(
+                    &wtns_prev.tree,
+                    &wtns_prev.mat,
+                    wtns_prev.block_len,
+                    wtns_prev.num_interleaved,
+                    &queries_last,
+                    config.merkle_hash,
+                    lf1_open_par(),
+                );
                 (rows, mp)
             };
             crate::rstrace::ev("fin:open", 0);
@@ -11443,8 +12537,15 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let opened_rows =
                 gather_opened_rows(&queries_i, |q| wtns_prev.row(q), lf1_open_par());
             crate::rstrace::evd("lv:rows", i as u32);
-            let merkle_proof =
-                multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_i, lf1_open_par());
+            let merkle_proof = multi_proof_gather_witness(
+                &wtns_prev.tree,
+                &wtns_prev.mat,
+                wtns_prev.block_len,
+                wtns_prev.num_interleaved,
+                &queries_i,
+                config.merkle_hash,
+                lf1_open_par(),
+            );
             crate::rstrace::evd("lv:mp", i as u32);
             (opened_rows, merkle_proof)
         };
@@ -11458,7 +12559,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         let ((opened_rows_i, merkle_proof_i), (basis_i_induced, deep_dual_i, enforced_sum_i)) =
             if let (Some(depth), true) = (deep_dual_depth, gl2_defer) {
                 let (mat_p, tree_p) = (Gl2Ptr::of(&wtns_prev.mat), Gl2Ptr::of(&wtns_prev.tree));
-                let (bl, ni) = (wtns_prev.block_len, wtns_prev.num_interleaved);
+                let (bl, ni, kind) = (wtns_prev.block_len, wtns_prev.num_interleaved, config.merkle_hash);
                 let qs = queries_i.clone();
                 let lvl = i as u32;
                 let job = Gl2Deferred::spawn(Box::new(move || {
@@ -11467,7 +12568,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     let (mat, tree) = unsafe { (mat_p.get(), tree_p.get()) };
                     let rows = gather_opened_rows(&qs, |q| &mat[q * ni..(q + 1) * ni], false);
                     crate::rstrace::evd("lv:rows", lvl);
-                    let mp = multi_proof_gather(tree, bl, &qs, false);
+                    let mp = multi_proof_gather_witness(tree, mat, bl, ni, &qs, kind, false);
                     crate::rstrace::evd("lv:mp", lvl);
                     (rows, mp)
                 }));
@@ -12583,7 +13684,15 @@ fn recursive_prover_inner<Ch: Challenger>(
     let alpha_0 = challenger.sample_f128_vec(ceil_log2(num_queries_0));
     let t = std::time::Instant::now();
     let opened_rows_0: Vec<Vec<F128>> = queries_0.iter().map(|&q| wtns_0.row(q).to_vec()).collect();
-    let merkle_proof_0 = merkle_multi_proof_for(&wtns_0.tree, wtns_0.block_len, &queries_0);
+    let merkle_proof_0 = multi_proof_gather_witness(
+        &wtns_0.tree,
+        &wtns_0.mat,
+        wtns_0.block_len,
+        wtns_0.num_interleaved,
+        &queries_0,
+        config.merkle_hash,
+        serial_par_enabled(),
+    );
     t_opens += t.elapsed();
     let initial_proof = RecursiveProof {
         opened_rows: opened_rows_0.clone(),
@@ -12653,8 +13762,15 @@ fn recursive_prover_inner<Ch: Challenger>(
                 .iter()
                 .map(|&q| wtns_prev.row(q).to_vec())
                 .collect();
-            let merkle_proof_last =
-                merkle_multi_proof_for(&wtns_prev.tree, wtns_prev.block_len, &queries_last);
+            let merkle_proof_last = multi_proof_gather_witness(
+                &wtns_prev.tree,
+                &wtns_prev.mat,
+                wtns_prev.block_len,
+                wtns_prev.num_interleaved,
+                &queries_last,
+                config.merkle_hash,
+                serial_par_enabled(),
+            );
             return LigeritoProof {
                 initial_root,
                 initial_proof,
@@ -12706,8 +13822,15 @@ fn recursive_prover_inner<Ch: Challenger>(
             .iter()
             .map(|&q| wtns_prev.row(q).to_vec())
             .collect();
-        let merkle_proof_i =
-            merkle_multi_proof_for(&wtns_prev.tree, wtns_prev.block_len, &queries_i);
+        let merkle_proof_i = multi_proof_gather_witness(
+            &wtns_prev.tree,
+            &wtns_prev.mat,
+            wtns_prev.block_len,
+            wtns_prev.num_interleaved,
+            &queries_i,
+            config.merkle_hash,
+            serial_par_enabled(),
+        );
         t_opens += t.elapsed();
         recursive_proofs.push(RecursiveProof {
             opened_rows: opened_rows_i.clone(),
@@ -13062,6 +14185,60 @@ mod tests {
             }
             let corrupted = unsafe { (msg_acc_finish(v0), msg_acc_finish(v2)) };
             assert_ne!(corrupted, whole, "corrupted basis went undetected n={n}");
+        }
+    }
+
+    #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+    #[test]
+    fn slice_o14_tntt_pair_and_msg_kara_exact() {
+        use crate::challenger::Challenger;
+        use core::arch::x86_64::_mm512_ternarylogic_epi64;
+        let mut rng = crate::challenger::RandomChallenger::new(0x014A_014B);
+        for &len in &[4usize, 8, 16, 64] {
+            let a0 = rng.sample_f128_vec(len);
+            let b0 = rng.sample_f128_vec(len);
+            let c0 = rng.sample_f128_vec(len);
+            let d0 = rng.sample_f128_vec(len);
+            let left = rng.sample_f128();
+            let right = rng.sample_f128();
+            let parent = rng.sample_f128();
+            for zero in [false, true] {
+                let l = if zero { F128::ZERO } else { left };
+                let p = if zero { F128::ZERO } else { parent };
+                let (mut ra, mut rb, mut rc, mut rd) = (a0.clone(), b0.clone(), c0.clone(), d0.clone());
+                transpose_butterfly(&mut ra, &mut rb, l);
+                transpose_butterfly(&mut rc, &mut rd, right);
+                transpose_butterfly(&mut ra, &mut rc, p);
+                transpose_butterfly(&mut rb, &mut rd, p);
+
+                let (mut ga, mut gb, mut gc, mut gd) = (a0.clone(), b0.clone(), c0.clone(), d0.clone());
+                unsafe {
+                    if zero {
+                        transpose_butterfly_pair::<true>(&mut ga, &mut gb, &mut gc, &mut gd, F128::ZERO, right, F128::ZERO);
+                    } else {
+                        transpose_butterfly_pair::<false>(&mut ga, &mut gb, &mut gc, &mut gd, left, right, parent);
+                    }
+                }
+                assert_eq!((ga, gb, gc, gd), (ra, rb, rc, rd), "tntt pair mismatch len={len} zero={zero}");
+            }
+        }
+        for &n in &[8usize, 16, 24, 64, 136] {
+            let f = rng.sample_f128_vec(n);
+            let b = rng.sample_f128_vec(n);
+            unsafe {
+                let mut k0 = crate::field::gf2_128::x86_64::WideGhashX4::zero();
+                let mut k2 = crate::field::gf2_128::x86_64::WideGhashX4::zero();
+                msg_accumulate_impl::<true>(&f, &b, &mut k0, &mut k2);
+                k0.mid = _mm512_ternarylogic_epi64::<0x96>(k0.mid, k0.lo, k0.hi);
+                k2.mid = _mm512_ternarylogic_epi64::<0x96>(k2.mid, k2.lo, k2.hi);
+                let got = (k0.fold().reduce(), k2.fold().reduce());
+
+                let mut s0 = crate::field::gf2_128::x86_64::WideGhashX4::zero();
+                let mut s2 = crate::field::gf2_128::x86_64::WideGhashX4::zero();
+                msg_accumulate_impl::<false>(&f, &b, &mut s0, &mut s2);
+                let want = (s0.fold().reduce(), s2.fold().reduce());
+                assert_eq!(got, want, "msg_kara mismatch n={n}");
+            }
         }
     }
 
@@ -13683,6 +14860,147 @@ mod tests {
                 assert_eq!(u0_ref, u0_x86, "u0 mismatch n_pairs={n_pairs}");
                 assert_eq!(u2_ref, u2_x86, "u2 mismatch n_pairs={n_pairs}");
             }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn fold_and_msg_chunk_x86_gfni_matches_legacy() {
+        let mut s = 0x94d0_49bb_1331_11eb_u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut f128 = || F128::new(next(), next());
+        for (n_pairs, base) in [(16usize, 0usize), (34, 6)] {
+            let total = 2 * (base + n_pairs);
+            let f: Vec<F128> = (0..total).map(|_| f128()).collect();
+            let b: Vec<F128> = (0..total).map(|_| f128()).collect();
+            let def_b: Vec<F128> = (0..total).map(|_| f128()).collect();
+            let ood_eq: Vec<F128> = (0..n_pairs).map(|_| f128()).collect();
+            let (r, alpha, scale) = (f128(), f128(), f128());
+            let (r_x4, r_x64) = unsafe {
+                use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+                use core::arch::x86_64::*;
+                let r_x4 = _mm512_broadcast_i32x4(_mm_set_epi64x(r.hi as i64, r.lo as i64));
+                (r_x4, ghash_shift64_x4(r_x4))
+            };
+            let cases: [(Option<(&[F128], F128)>, Option<(&[F128], F128)>); 5] = [
+                (None, None),
+                (Some((&def_b, F128::ONE)), None),
+                (Some((&def_b, F128::ONE)), Some((&ood_eq, scale))),
+                (None, Some((&ood_eq, scale))),
+                (Some((&def_b, alpha)), Some((&ood_eq, scale))),
+            ];
+            for (ci, &(def, ood)) in cases.iter().enumerate() {
+                for stream in [false, true] {
+                    let mut fc0 = vec![F128::ZERO; n_pairs];
+                    let mut bc0 = vec![F128::ZERO; n_pairs];
+                    let mut fc1 = vec![F128::ZERO; n_pairs];
+                    let mut bc1 = vec![F128::ZERO; n_pairs];
+                    let mut fc2 = vec![F128::ZERO; n_pairs];
+                    let mut bc2 = vec![F128::ZERO; n_pairs];
+                    let (m0, m1, m2) = unsafe {
+                        if ci == 0 {
+                            (
+                                super::fold_and_msg_chunk_x86_impl::<false, false, false>(
+                                    &f, &b, base, &mut fc0, &mut bc0, r, r_x4, r_x64, stream, None, None,
+                                ),
+                                super::fold_and_msg_chunk_x86_impl::<false, true, false>(
+                                    &f, &b, base, &mut fc1, &mut bc1, r, r_x4, r_x64, stream, None, None,
+                                ),
+                                super::fold_and_msg_chunk_x86_impl::<false, true, true>(
+                                    &f, &b, base, &mut fc2, &mut bc2, r, r_x4, r_x64, stream, None, None,
+                                ),
+                            )
+                        } else {
+                            (
+                                super::fold_and_msg_chunk_x86_impl::<true, false, false>(
+                                    &f, &b, base, &mut fc0, &mut bc0, r, r_x4, r_x64, stream, def, ood,
+                                ),
+                                super::fold_and_msg_chunk_x86_impl::<true, true, false>(
+                                    &f, &b, base, &mut fc1, &mut bc1, r, r_x4, r_x64, stream, def, ood,
+                                ),
+                                super::fold_and_msg_chunk_x86_impl::<true, true, true>(
+                                    &f, &b, base, &mut fc2, &mut bc2, r, r_x4, r_x64, stream, def, ood,
+                                ),
+                            )
+                        }
+                    };
+                    assert_eq!((m1, fc1, bc1), (m0, fc0.clone(), bc0.clone()), "fold_and_msg gfni mismatch ci={ci} stream={stream} n={n_pairs}");
+                    assert_eq!((m2, fc2, bc2), (m0, fc0, bc0), "fold_and_msg kstar mismatch ci={ci} stream={stream} n={n_pairs}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn open_clmul_clean_matches_legacy() {
+        let mut s = 0x7172_5354_9988_1234u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut rf = || F128::new(next(), next());
+        // 1. transpose_butterfly_avx512_impl
+        for &n in &[1usize, 3, 4, 5, 8, 12, 13, 64] {
+            let top_in: Vec<F128> = (0..n).map(|_| rf()).collect();
+            let bot_in: Vec<F128> = (0..n).map(|_| rf()).collect();
+            let t = rf();
+            let (mut t0, mut b0) = (top_in.clone(), bot_in.clone());
+            let (mut t1, mut b1) = (top_in.clone(), bot_in.clone());
+            unsafe {
+                super::transpose_butterfly_avx512_impl::<false>(&mut t0, &mut b0, t);
+                super::transpose_butterfly_avx512_impl::<true>(&mut t1, &mut b1, t);
+            }
+            assert_eq!((t1, b1), (t0, b0), "transpose_butterfly mismatch n={n}");
+        }
+        // 2. inverse_ntt_layer_half1 & half2
+        let ntt = AdditiveNttF128::standard(10);
+        for &len in &[8usize, 16, 32, 64] {
+            let data_in: Vec<F128> = (0..len).map(|_| rf()).collect();
+            let (mut d0, mut d1) = (data_in.clone(), data_in.clone());
+            unsafe {
+                super::inverse_ntt_layer_half1_avx512_impl::<false>(&ntt, 9, 64, &mut d0);
+                super::inverse_ntt_layer_half1_avx512_impl::<true>(&ntt, 9, 64, &mut d1);
+            }
+            assert_eq!(d1, d0, "inverse_ntt half1 mismatch len={len}");
+            let (mut e0, mut e1) = (data_in.clone(), data_in.clone());
+            unsafe {
+                super::inverse_ntt_layer_half2_avx512_impl::<false>(&ntt, 8, 64, &mut e0);
+                super::inverse_ntt_layer_half2_avx512_impl::<true>(&ntt, 8, 64, &mut e1);
+            }
+            assert_eq!(e1, e0, "inverse_ntt half2 mismatch len={len}");
+        }
+        // 3. glue_block_x4
+        for &n in &[1usize, 3, 4, 7, 8, 13, 32] {
+            let acc_in: Vec<F128> = (0..n).map(|_| rf()).collect();
+            let src: Vec<F128> = (0..n).map(|_| rf()).collect();
+            let alpha = rf();
+            let mut got = acc_in.clone();
+            let mut want = acc_in.clone();
+            unsafe { super::glue_block_x4(&mut got, &src, alpha) };
+            for (a, &v) in want.iter_mut().zip(&src) {
+                *a += alpha * v;
+            }
+            assert_eq!(got, want, "glue_block_x4 mismatch n={n}");
         }
     }
 
@@ -18066,6 +19384,361 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn recursive_merkle_cut_matches_full_tree_root_and_multiproof() {
+        use crate::challenger::Challenger;
+        let mut ch = crate::challenger::RandomChallenger::new(0xC07_4E12_0128);
+        // Test ranked recursive 128B-leaf geometries: L4 (2^12), L3 (2^14), L2 (2^16).
+        for &(log_msg_cols, log_inv_rate) in &[(7usize, 5usize), (10, 4), (13, 3)] {
+            let log_num_interleaved = 3usize; // 8 F128s = 128 B leaf
+            let num_interleaved = 1usize << log_num_interleaved;
+            let msg_cols = 1usize << log_msg_cols;
+            let block_len = msg_cols << log_inv_rate;
+            let leaf_size = num_interleaved * core::mem::size_of::<F128>();
+            let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
+            let poly: Vec<F128> = (0..msg_cols * num_interleaved)
+                .map(|_| ch.sample_f128())
+                .collect();
+
+            // Build full reference tree (cut_depth = 0).
+            let mut ref_mat = vec![F128::ZERO; block_len * num_interleaved];
+            let mut ref_tree = vec![[0u8; 32]; 2 * block_len - 1];
+            let folded_ref = crate::pcs::commit::fused_encode_leaves_subtree_cut(
+                &ntt,
+                &poly,
+                &mut ref_mat,
+                num_interleaved,
+                &mut ref_tree,
+                block_len,
+                leaf_size,
+                HashKind::Blake3,
+                0,
+            );
+            crate::pcs::commit::build_upper_levels(
+                &mut ref_tree,
+                block_len,
+                block_len >> folded_ref,
+                HashKind::Blake3,
+            );
+            let ref_root = *ref_tree.last().unwrap();
+
+            let mut queries: Vec<usize> = (0..53usize)
+                .map(|i| ((i * 997 + 17) * (i + 3)) % block_len)
+                .collect();
+            queries.sort_unstable();
+            queries.dedup();
+            let ref_mp = multi_proof_gather(&ref_tree, block_len, &queries, false);
+            let leaf_hashes: Vec<Hash> = queries
+                .iter()
+                .map(|&q| {
+                    let row = &ref_mat[q * num_interleaved..(q + 1) * num_interleaved];
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(row.as_ptr().cast::<u8>(), leaf_size)
+                    };
+                    merkle::hash_leaf(bytes, HashKind::Blake3)
+                })
+                .collect();
+            assert!(merkle::verify_merkle_multi_proof(
+                &ref_root,
+                block_len,
+                &queries,
+                &leaf_hashes,
+                &ref_mp,
+                HashKind::Blake3,
+            ));
+
+            // Compare cut depths 1..=4 against full reference.
+            for cut_depth in 1..=4usize {
+                let stored_leaves = block_len >> cut_depth;
+                let mut mat = vec![F128::ZERO; block_len * num_interleaved];
+                let mut tree = vec![[0u8; 32]; 2 * stored_leaves - 1];
+                let folded = crate::pcs::commit::fused_encode_leaves_subtree_cut(
+                    &ntt,
+                    &poly,
+                    &mut mat,
+                    num_interleaved,
+                    &mut tree,
+                    block_len,
+                    leaf_size,
+                    HashKind::Blake3,
+                    cut_depth,
+                );
+                crate::pcs::commit::build_upper_levels(
+                    &mut tree,
+                    stored_leaves,
+                    stored_leaves >> folded,
+                    HashKind::Blake3,
+                );
+                assert_eq!(mat, ref_mat, "codeword mismatch cut={cut_depth}");
+                assert_eq!(
+                    *tree.last().unwrap(),
+                    ref_root,
+                    "root mismatch block_len={block_len} cut={cut_depth}"
+                );
+                let mp_serial = multi_proof_gather_witness(
+                    &tree,
+                    &mat,
+                    block_len,
+                    num_interleaved,
+                    &queries,
+                    HashKind::Blake3,
+                    false,
+                );
+                let mp_par = multi_proof_gather_witness(
+                    &tree,
+                    &mat,
+                    block_len,
+                    num_interleaved,
+                    &queries,
+                    HashKind::Blake3,
+                    true,
+                );
+                assert_eq!(
+                    mp_serial, ref_mp,
+                    "serial multiproof mismatch block_len={block_len} cut={cut_depth}"
+                );
+                assert_eq!(
+                    mp_par, ref_mp,
+                    "par multiproof mismatch block_len={block_len} cut={cut_depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fused_l1_l2_l3_ntt_merkle_matches_unfused_root_and_multiproof() {
+        use crate::challenger::Challenger;
+        use crate::ntt::additive_ntt_f128::{
+            FUSED_L1_NTT_MERKLE_HITS, FUSED_L1_NTT_MERKLE_TEST_OFF,
+        };
+        use core::sync::atomic::Ordering;
+
+        struct ResetOff;
+        impl Drop for ResetOff {
+            fn drop(&mut self) {
+                FUSED_L1_NTT_MERKLE_TEST_OFF.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetOff;
+
+        let mut ch = crate::challenger::RandomChallenger::new(0xF05E_1123_4567);
+        // L3 (2^14, cut 3), L2 (2^16, cut 4), L1 seed6 (2^18, cut 4) + cut 0 control.
+        for &(log_msg_cols, log_inv_rate, cut_depth) in
+            &[(10usize, 4usize, 3usize), (13, 3, 4), (16, 2, 4)]
+        {
+            let num_interleaved = 8usize;
+            let msg_cols = 1usize << log_msg_cols;
+            let block_len = msg_cols << log_inv_rate;
+            let leaf_size = num_interleaved * core::mem::size_of::<F128>();
+            let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
+            let poly: Vec<F128> = (0..msg_cols * num_interleaved)
+                .map(|_| ch.sample_f128())
+                .collect();
+
+            // 64-byte aligned codeword buffers so L1 seed6 path is always eligible.
+            let mut ref_backing = vec![F128::ZERO; block_len * num_interleaved + 4];
+            let ref_off = ((64 - (ref_backing.as_ptr() as usize % 64)) % 64) / 16;
+            let ref_mat = &mut ref_backing[ref_off..ref_off + block_len * num_interleaved];
+            let mut got_backing = vec![F128::ZERO; block_len * num_interleaved + 4];
+            let got_off = ((64 - (got_backing.as_ptr() as usize % 64)) % 64) / 16;
+            let got_mat = &mut got_backing[got_off..got_off + block_len * num_interleaved];
+
+            let mut queries: Vec<usize> = (0..41usize)
+                .map(|i| ((i * 1009 + 31) * (i + 5)) % block_len)
+                .collect();
+            queries.sort_unstable();
+            queries.dedup();
+
+            for &cd in &[0usize, cut_depth] {
+                let stored_leaves = block_len >> cd;
+                let mut ref_tree = vec![[0u8; 32]; 2 * stored_leaves - 1];
+                FUSED_L1_NTT_MERKLE_TEST_OFF.store(true, Ordering::SeqCst);
+                let folded_ref = crate::pcs::commit::fused_encode_leaves_subtree_cut(
+                    &ntt,
+                    &poly,
+                    ref_mat,
+                    num_interleaved,
+                    &mut ref_tree,
+                    block_len,
+                    leaf_size,
+                    HashKind::Blake3,
+                    cd,
+                );
+                crate::pcs::commit::build_upper_levels(
+                    &mut ref_tree,
+                    stored_leaves,
+                    stored_leaves >> folded_ref,
+                    HashKind::Blake3,
+                );
+
+                let hits_before = FUSED_L1_NTT_MERKLE_HITS.load(Ordering::Relaxed);
+                FUSED_L1_NTT_MERKLE_TEST_OFF.store(false, Ordering::SeqCst);
+                let mut got_tree = vec![[0u8; 32]; 2 * stored_leaves - 1];
+                let folded_got = crate::pcs::commit::fused_encode_leaves_subtree_cut(
+                    &ntt,
+                    &poly,
+                    got_mat,
+                    num_interleaved,
+                    &mut got_tree,
+                    block_len,
+                    leaf_size,
+                    HashKind::Blake3,
+                    cd,
+                );
+                crate::pcs::commit::build_upper_levels(
+                    &mut got_tree,
+                    stored_leaves,
+                    stored_leaves >> folded_got,
+                    HashKind::Blake3,
+                );
+                let hits_after = FUSED_L1_NTT_MERKLE_HITS.load(Ordering::Relaxed);
+
+                assert_eq!(
+                    got_mat, ref_mat,
+                    "codeword mismatch log_msg={log_msg_cols} rate={log_inv_rate} cd={cd}"
+                );
+                assert_eq!(
+                    got_tree, ref_tree,
+                    "tree mismatch log_msg={log_msg_cols} rate={log_inv_rate} cd={cd}"
+                );
+                let ref_mp = multi_proof_gather_witness(
+                    &ref_tree,
+                    ref_mat,
+                    block_len,
+                    num_interleaved,
+                    &queries,
+                    HashKind::Blake3,
+                    false,
+                );
+                let got_mp = multi_proof_gather_witness(
+                    &got_tree,
+                    got_mat,
+                    block_len,
+                    num_interleaved,
+                    &queries,
+                    HashKind::Blake3,
+                    true,
+                );
+                assert_eq!(
+                    got_mp, ref_mp,
+                    "multiproof mismatch log_msg={log_msg_cols} rate={log_inv_rate} cd={cd}"
+                );
+                if cfg!(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "vpclmulqdq"
+                )) && (log_msg_cols >= 13 || (2..=16).contains(&rayon::current_num_threads()))
+                {
+                    assert!(
+                        hits_after > hits_before,
+                        "expected L1D-fused NTT+Merkle hit for log_msg={log_msg_cols} rate={log_inv_rate}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn h3_group_fuse_matches_incumbent_folded_and_seeded() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct ResetOff;
+        impl Drop for ResetOff {
+            fn drop(&mut self) {
+                H3_GROUP_FUSE_TEST_OFF.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetOff;
+
+        struct MockTasks;
+        impl super::super::elided_z::Fold64Tasks for MockTasks {
+            fn len(&self) -> usize {
+                512
+            }
+            fn groups(&self) -> usize {
+                32
+            }
+            fn row_group(&self, p: usize) -> usize {
+                ((p % 1024) / 8) % 32
+            }
+            unsafe fn run(&self, u: usize, out: *mut F128) {
+                let g = u / 16;
+                let k = u % 16;
+                for m in 4 * k..4 * k + 4 {
+                    for q in 0..4usize {
+                        for d in 0..8usize {
+                            let p = m * 1024 + q * 256 + g * 8 + d;
+                            let base = p * 8;
+                            for lane in 0..8usize {
+                                let lo = ((base + lane) as u64)
+                                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                    ^ 0xA5A5_5A5A_1234_5678;
+                                let hi = ((p as u64) << 32)
+                                    ^ ((lane as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                                unsafe {
+                                    *out.add(base + lane) = F128::new(lo, hi);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        struct MockTail(AtomicUsize);
+        impl H3Tail for MockTail {
+            fn run_one(&self, _: &mut Option<crate::scratch::LocalBuf>) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) < 32
+            }
+        }
+
+        let log_msg_cols = 16usize;
+        let log_inv_rate = 2usize;
+        let num_ntts = 8usize;
+        let msg_len = num_ntts << log_msg_cols;
+        let codeword_len = msg_len << log_inv_rate;
+        let ntt = AdditiveNttF128::standard(log_msg_cols + log_inv_rate);
+        let plan = ntt.seed6_plan(msg_len, codeword_len, num_ntts, log_inv_rate);
+
+        let mut ref_folded = vec![F128::ZERO; msg_len];
+        let mut ref_mat_backing = vec![F128::ZERO; codeword_len + 4];
+        let ref_off = ((64 - (ref_mat_backing.as_ptr() as usize % 64)) % 64) / 16;
+        let ref_mat = &mut ref_mat_backing[ref_off..ref_off + codeword_len];
+        H3_GROUP_FUSE_TEST_OFF.store(true, Ordering::SeqCst);
+        let tail_ref = MockTail(AtomicUsize::new(0));
+        assert!(h3_fold64_seed_schedule(
+            &MockTasks,
+            &plan,
+            &mut ref_folded,
+            ref_mat,
+            true,
+            Some(&tail_ref),
+        ));
+
+        let mut got_folded = vec![F128::ZERO; msg_len];
+        let mut got_mat_backing = vec![F128::ZERO; codeword_len + 4];
+        let got_off = ((64 - (got_mat_backing.as_ptr() as usize % 64)) % 64) / 16;
+        let got_mat = &mut got_mat_backing[got_off..got_off + codeword_len];
+        let hits_before = H3_GROUP_FUSE_HITS.load(Ordering::Relaxed);
+        H3_GROUP_FUSE_TEST_OFF.store(false, Ordering::SeqCst);
+        let tail_got = MockTail(AtomicUsize::new(0));
+        assert!(h3_fold64_seed_schedule(
+            &MockTasks,
+            &plan,
+            &mut got_folded,
+            got_mat,
+            true,
+            Some(&tail_got),
+        ));
+        let hits_after = H3_GROUP_FUSE_HITS.load(Ordering::Relaxed);
+        assert!(hits_after > hits_before, "expected H3_GROUP_FUSE hit");
+        assert_eq!(got_folded, ref_folded, "folded_f mismatch under H3_GROUP_FUSE");
+        assert_eq!(got_mat, ref_mat, "seeded codeword mismatch under H3_GROUP_FUSE");
     }
 }
 

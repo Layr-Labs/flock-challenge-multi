@@ -384,6 +384,57 @@ flock_r2_octa_b_window_soa:
 .Lr2b_w29: call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n7_j0; jmp .Lr2b_n0_x4
 
 .size flock_r2_octa_b_window_soa, .-flock_r2_octa_b_window_soa
+
+// Slice O16 (`R2_B_PAIR_SOA`): pair-fused Round-2 SoA GFNI fold of two
+// consecutive stored B windows (w, w+1) for even w in 2..=28.
+// Because (w >> 3) == ((w+1) >> 3), bm (16 ZMMs) is identical for both windows
+// and is loaded ONCE instead of twice (-224 ZMM loads/octa). At the end of w,
+// RDI/RCX/R8/R9 already point to the exact start of w+1 with zero adjustment.
+// Inputs: RDI=win(w), RSI=(w-2)>>1 (0..=13), RDX=bm(16 ZMM), RCX=kappa(w),
+//         R8=out_lo(w, 16 ZMM), R9=out_hi(w, 16 ZMM), ZMM16=OCTA_PLANE_OUT (preserved).
+// Clobbers: flags, RAX, RDI, RSI, RCX, R8, R9, ZMM0..15, ZMM17..31. No vzeroupper.
+.p2align 6
+.globl flock_r2_octa_b_pair2_soa
+.hidden flock_r2_octa_b_pair2_soa
+.type flock_r2_octa_b_pair2_soa,@function
+flock_r2_octa_b_pair2_soa:
+    vmovdqu64 zmm0, [rdx]
+    vmovdqu64 zmm8, [rdx + 64]
+    vmovdqu64 zmm1, [rdx + 128]
+    vmovdqu64 zmm9, [rdx + 192]
+    vmovdqu64 zmm2, [rdx + 256]
+    vmovdqu64 zmm10, [rdx + 320]
+    vmovdqu64 zmm3, [rdx + 384]
+    vmovdqu64 zmm11, [rdx + 448]
+    vmovdqu64 zmm4, [rdx + 512]
+    vmovdqu64 zmm12, [rdx + 576]
+    vmovdqu64 zmm5, [rdx + 640]
+    vmovdqu64 zmm13, [rdx + 704]
+    vmovdqu64 zmm6, [rdx + 768]
+    vmovdqu64 zmm14, [rdx + 832]
+    vmovdqu64 zmm7, [rdx + 896]
+    vmovdqu64 zmm15, [rdx + 960]
+    lea rax, [rip + .Ljtab_r2_b_pair]
+    movsxd rsi, dword ptr [rax + 4*rsi]
+    add rax, rsi
+    jmp rax
+
+.Lr2b_p2:  call .Lr2b_n0_x2; call .Lr2b_n8_x3; call .Lr2b_n1_j7; call .Lr2b_n8_x2; call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; jmp .Lr2b_n8_x2
+.Lr2b_p4:  call .Lr2b_n6_j0; call .Lr2b_n3_j5; call .Lr2b_n8_x2; call .Lr2b_n5_j0; call .Lr2b_n4_j4; call .Lr2b_n8_x2; call .Lr2b_n4_j0; call .Lr2b_n5_j3; call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; jmp .Lr2b_n8_x2
+.Lr2b_p6:  call .Lr2b_n3_j0; call .Lr2b_n6_j2; call .Lr2b_n8_x2; call .Lr2b_n2_j0; call .Lr2b_n7_j1; call .Lr2b_n8_x2; call .Lr2b_n1_j0; call .Lr2b_n8_x3; call .Lr2b_n1_j7; jmp .Lr2b_n8_x3
+.Lr2b_p8:  call .Lr2b_n1_j7; call .Lr2b_n8_x2; call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; call .Lr2b_n8_x2; call .Lr2b_n5_j0; call .Lr2b_n4_j4; call .Lr2b_n8_x2; jmp .Lr2b_n5_j0
+.Lr2b_p10: call .Lr2b_n4_j4; call .Lr2b_n8_x2; call .Lr2b_n4_j0; call .Lr2b_n5_j3; call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; call .Lr2b_n8_x2; call .Lr2b_n2_j0; call .Lr2b_n7_j1; call .Lr2b_n8_x2; jmp .Lr2b_n2_j0
+.Lr2b_p12: call .Lr2b_n7_j1; call .Lr2b_n8_x2; call .Lr2b_n1_j0; call .Lr2b_n8_x3; call .Lr2b_n1_j7; call .Lr2b_n8_x2; call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n7_j0; jmp .Lr2b_n2_j6
+.Lr2b_p14: call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; call .Lr2b_n8_x2; call .Lr2b_n5_j0; call .Lr2b_n4_j4; call .Lr2b_n8_x2; call .Lr2b_n4_j0; call .Lr2b_n5_j3; call .Lr2b_n8_x2; call .Lr2b_n4_j0; jmp .Lr2b_n5_j3
+.Lr2b_p16: call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; call .Lr2b_n8_x2; call .Lr2b_n2_j0; call .Lr2b_n7_j1; call .Lr2b_n8_x2; call .Lr2b_n1_j0; call .Lr2b_n8_x3; call .Lr2b_n1_j0; jmp .Lr2b_n8
+.Lr2b_p18: call .Lr2b_n8_x2; call .Lr2b_n1_j7; call .Lr2b_n8_x2; call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; jmp .Lr2b_n8
+.Lr2b_p20: call .Lr2b_n8; call .Lr2b_n5_j0; call .Lr2b_n4_j4; call .Lr2b_n8_x2; call .Lr2b_n4_j0; call .Lr2b_n5_j3; call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; jmp .Lr2b_n8
+.Lr2b_p22: call .Lr2b_n8; call .Lr2b_n2_j0; call .Lr2b_n7_j1; call .Lr2b_n8_x2; call .Lr2b_n1_j0; call .Lr2b_n8_x3; call .Lr2b_n1_j7; call .Lr2b_n8_x3; call .Lr2b_n1_j7; jmp .Lr2b_n8_x2
+.Lr2b_p24: call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n6_j0; call .Lr2b_n3_j5; call .Lr2b_n8_x2; call .Lr2b_n5_j0; call .Lr2b_n4_j4; call .Lr2b_n8_x2; call .Lr2b_n5_j0; call .Lr2b_n4_j4; jmp .Lr2b_n8_x2
+.Lr2b_p26: call .Lr2b_n4_j0; call .Lr2b_n5_j3; call .Lr2b_n8_x2; call .Lr2b_n3_j0; call .Lr2b_n6_j2; call .Lr2b_n8_x2; call .Lr2b_n2_j0; call .Lr2b_n7_j1; call .Lr2b_n8_x2; call .Lr2b_n2_j0; call .Lr2b_n7_j1; jmp .Lr2b_n8_x2
+.Lr2b_p28: call .Lr2b_n1_j0; call .Lr2b_n8_x3; call .Lr2b_n1_j7; call .Lr2b_n8_x2; call .Lr2b_n7_j0; call .Lr2b_n2_j6; call .Lr2b_n8_x2; call .Lr2b_n7_j0; jmp .Lr2b_n0_x4
+
+.size flock_r2_octa_b_pair2_soa, .-flock_r2_octa_b_pair2_soa
 .purgem r2b_n0_step
 .purgem r2b_n8_body
 .purgem r2b_n1_fn
@@ -404,4 +455,10 @@ flock_r2_octa_b_window_soa:
     .long .Lr2b_w18 - .Ljtab_r2_b_win, .Lr2b_w19 - .Ljtab_r2_b_win, .Lr2b_w20 - .Ljtab_r2_b_win, .Lr2b_w21 - .Ljtab_r2_b_win
     .long .Lr2b_w22 - .Ljtab_r2_b_win, .Lr2b_w23 - .Ljtab_r2_b_win, .Lr2b_w24 - .Ljtab_r2_b_win, .Lr2b_w25 - .Ljtab_r2_b_win
     .long .Lr2b_w26 - .Ljtab_r2_b_win, .Lr2b_w27 - .Ljtab_r2_b_win, .Lr2b_w28 - .Ljtab_r2_b_win, .Lr2b_w29 - .Ljtab_r2_b_win
+.p2align 2
+.Ljtab_r2_b_pair:
+    .long .Lr2b_p2 - .Ljtab_r2_b_pair, .Lr2b_p4 - .Ljtab_r2_b_pair, .Lr2b_p6 - .Ljtab_r2_b_pair, .Lr2b_p8 - .Ljtab_r2_b_pair
+    .long .Lr2b_p10 - .Ljtab_r2_b_pair, .Lr2b_p12 - .Ljtab_r2_b_pair, .Lr2b_p14 - .Ljtab_r2_b_pair, .Lr2b_p16 - .Ljtab_r2_b_pair
+    .long .Lr2b_p18 - .Ljtab_r2_b_pair, .Lr2b_p20 - .Ljtab_r2_b_pair, .Lr2b_p22 - .Ljtab_r2_b_pair, .Lr2b_p24 - .Ljtab_r2_b_pair
+    .long .Lr2b_p26 - .Ljtab_r2_b_pair, .Lr2b_p28 - .Ljtab_r2_b_pair
 .text

@@ -4362,7 +4362,12 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
     let batch4 = ranked_compact && ranked_one_rows_elided
         && n_lo == 12 && big_lo_size == 4096 && bank_bits == 7
         && within_outer_mask == 1 && b_med_counts == [16, 14]
-        && eq_bot.len() == 128 && mats.len() == 32 * 256
+        && eq_bot.len() == 128 && (mats.len() == 32 * 256 || {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni"))]
+            { ab_prepared.is_some() }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni")))]
+            { false }
+        })
         && zc_r1_ab_batch4_enabled();
     let wide = r1_eqfold_x4_enabled();
     let mut planes_pretransposed = false;
@@ -4636,22 +4641,6 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     padding: &PaddingSpec,
     idle: Option<&(dyn Fn() + Sync)>,
 ) -> Vec<F128> {
-    round1_ab_with_helpers(ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn round1_ab_with_helpers(
-    ab_inner: &mut Round1AbInner,
-    a_packed: &[u8],
-    b_packed: &[u8],
-    m: usize,
-    k_skip: usize,
-    r: &[F128],
-    inv_table: &InvNttTableByteSingleGf8,
-    padding: &PaddingSpec,
-    idle: Option<&(dyn Fn() + Sync)>,
-    help: Option<&(dyn Fn() + Sync)>,
-) -> Vec<F128> {
     use rayon::prelude::*;
     assert_eq!(k_skip, K_SKIP, "optimized variant is k_skip=6 only");
     assert!(m >= k_skip + N_INNER);
@@ -4743,6 +4732,60 @@ pub(super) fn round1_ab_with_helpers(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     ))]
+    let direct_ab_setup = {
+        static DIRECT: crate::KFlag = crate::KFlag(true);
+        *DIRECT
+    };
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
+    let skip_ab_mats = {
+        #[cfg(all(
+            target_os = "linux",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi"
+        ))]
+        {
+            static SKIP_MATS: crate::KFlag = crate::KFlag(true);
+            direct_ab_setup
+                && *SKIP_MATS
+                && eq_fold_enabled
+                && m == 32
+                && n_lo == 12
+                && big_lo_size == 4096
+                && hi_size == 128
+                && ranked_compact
+                && ranked_one_rows_elided
+                && within_outer_mask == 1
+                && b_med_counts.as_slice() == [16, 15]
+                && b_med_counts_live.as_slice() == [16, 14]
+                && zc_r1ab_first_write_enabled()
+                && zc_r1ab_plane_cache_enabled()
+                && zc_r1_ab_direct_enabled()
+                && zc_r1_ab_batch4_enabled()
+                && ab_leaf_accum::enabled()
+                && ab_leaf_accum::prepared_enabled()
+                && (ab_inner.ab1_hole_layout || ab1_probe_layout() != 65)
+                && ab_inner.as_bytes().len() >= hi_size * 2048 * 29 * 64
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi"
+        )))]
+        {
+            false
+        }
+    };
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
     let eq_fold_state = eq_fold_enabled.then(|| {
         let bank_bits = if n_lo == 12 {
             7
@@ -4751,7 +4794,11 @@ pub(super) fn round1_ab_with_helpers(
         };
         let r_lo = &r_outer[..n_lo];
         let (eq_bot, eq_top_scaled) = ab_eq_fold_factors(r_lo, bank_bits);
-        let mats = build_ab_eq_fold_mats(&eq_top_scaled, convert);
+        let mats = if skip_ab_mats && eq_bot.len() == 128 && eq_top_scaled.len() == 32 && bank_bits == 7 {
+            Vec::new()
+        } else {
+            build_ab_eq_fold_mats(&eq_top_scaled, convert)
+        };
         fold_scales = eq_top_scaled;
         (eq_bot, mats, bank_bits)
     });
@@ -4794,7 +4841,9 @@ pub(super) fn round1_ab_with_helpers(
         && eq_fold_state
             .as_ref()
             .is_some_and(|(eq_bot, mats, bank_bits)| {
-                eq_bot.len() == 128 && mats.len() == 32 * 256 && *bank_bits == 7
+                eq_bot.len() == 128
+                    && (mats.len() == 32 * 256 || (skip_ab_mats && fold_scales.len() == 32))
+                    && *bank_bits == 7
             });
     #[cfg(not(all(
         target_arch = "x86_64",
@@ -4840,14 +4889,15 @@ pub(super) fn round1_ab_with_helpers(
     #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni"))]
     let ab_prepared = if ab_leaf_accum::prepared_enabled() && ab1_gates {
         eq_fold_state.as_ref().and_then(|(eq_bot, mats, bank_bits)| {
-            if eq_bot.len() == 128 && *bank_bits == 7 && mats.len() == 32 * 256 {
-                static DIRECT: crate::KFlag = crate::KFlag(true);
-                if *DIRECT {
+            if eq_bot.len() == 128 && *bank_bits == 7 {
+                if direct_ab_setup && fold_scales.len() == 32 {
                     // These are the actual scales passed to build_ab_eq_fold_mats.
                     // The validated matrix constructor recovers the same values.
                     Some(ab_leaf_accum::Prepared::from_scales(&fold_scales))
-                } else {
+                } else if mats.len() == 32 * 256 {
                     ab_leaf_accum::Prepared::new(mats)
+                } else {
+                    None
                 }
             } else {
                 None
@@ -4874,8 +4924,8 @@ pub(super) fn round1_ab_with_helpers(
     if ab_inner.tc_layout && !tc_bands {
         ab_inner.restore_tc_layout();
         if tc2 {
-            return round1_ab_with_helpers(
-                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, help,
+            return round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
+                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle,
             );
         }
     }
@@ -4995,9 +5045,6 @@ pub(super) fn round1_ab_with_helpers(
             {
                 f();
                 crate::rstrace::evd("ab:idle", ctx.index() as u32);
-            }
-            if let Some(help) = help {
-                help();
             }
             arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if spin && Some(ctx.index()) == caller {

@@ -622,6 +622,50 @@ unsafe fn butterfly_fused_2layer_publish_nt_cold<
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("pub2_block.S"));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_seed_top_publish2_block_aligned(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_aligned(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe {
+        flock_seed_top_publish2_block_aligned(region, tw2_block.as_ptr(), dst0, lanes2);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
@@ -4593,14 +4637,15 @@ pub(crate) struct PreparedFour {
 
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(crate) unsafe fn prepare_four(t: &[F128; 15]) -> Option<PreparedFour> {
-    static OFF: crate::KFlag = crate::KFlag(false);
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_TWIDDLE_PREP").is_some());
     if *OFF {
         return None;
     }
     if mul_diet_disabled() {
         return None;
     }
-    static ZERO_CHAIN: crate::KFlag = crate::KFlag(true);
+    static ZERO_CHAIN:std::sync::LazyLock<bool>=std::sync::LazyLock::new(||std::env::var_os("FLOCK_NO_NTT_ZERO_CHAIN").is_none());
     static PREFETCH_LINES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("FLOCK_NTT_PREFETCH_LINES")
             .ok().and_then(|s| s.parse().ok())

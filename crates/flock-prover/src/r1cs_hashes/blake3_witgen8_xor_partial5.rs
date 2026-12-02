@@ -1,6 +1,6 @@
-//! Whole partial-B row with register-carried accumulators.
-//! Exact input-pointer and scratch-register clobbers are declared at both call sites.
-//! FIRST initializes all eight output vectors; matrices and byte inputs are read-only.
+//! Whole partial-B row for modes 5 and 12 with register-carried accumulators.
+//! Zero GPR clobbers; scratch strictly within zmm0..zmm20; ZMM24..31 hold accumulators.
+//! FIRST clears ZMM24..31 via rename-zero idioms and falls through into NEXT.
 use super::*;
 core::arch::global_asm!(include_str!("blake3_witgen8_xor_partial5.S"),options(raw));
 unsafe extern "C"{fn flock_partial_gpr_free5_first();fn flock_partial_gpr_free5_next();}
@@ -13,9 +13,6 @@ in("rdi")ap,
 in("rsi")bp,
 in("rdx")ma,
 in("rcx")mb,
-lateout("r10")_,
-lateout("r9")_,
-lateout("rax")_,
 out("zmm24")a0,
 out("zmm25")a1,
 out("zmm26")a2,
@@ -41,6 +38,10 @@ out("zmm13")_,
 out("zmm14")_,
 out("zmm15")_,
 out("zmm16")_,
+out("zmm17")_,
+out("zmm18")_,
+out("zmm19")_,
+out("zmm20")_,
 options(pure,readonly));
 }else{
 core::arch::asm!("call {kernel}",kernel=sym flock_partial_gpr_free5_next,
@@ -48,9 +49,6 @@ in("rdi")ap,
 in("rsi")bp,
 in("rdx")ma,
 in("rcx")mb,
-lateout("r10")_,
-lateout("r9")_,
-lateout("rax")_,
 inout("zmm24")a0,
 inout("zmm25")a1,
 inout("zmm26")a2,
@@ -76,6 +74,10 @@ out("zmm13")_,
 out("zmm14")_,
 out("zmm15")_,
 out("zmm16")_,
+out("zmm17")_,
+out("zmm18")_,
+out("zmm19")_,
+out("zmm20")_,
 options(pure,readonly));
 }
 [a0,a1,a2,a3,a4,a5,a6,a7]

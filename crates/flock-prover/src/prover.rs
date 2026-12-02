@@ -1068,7 +1068,8 @@ fn build_root_source(
     let plan = circuit.root_fold_plan();
     let new_source = |z: &[F128], plan| {
         let reconstruct = (circuit.n_cols() == 1 << k_log)
-            .then(|| circuit.root_reconstruct()).flatten();
+            .then(|| circuit.root_reconstruct())
+            .flatten();
         lincheck::RootFoldSource::with_reconstruct(z, k_log, plan, reconstruct)
     };
     #[cfg(all(

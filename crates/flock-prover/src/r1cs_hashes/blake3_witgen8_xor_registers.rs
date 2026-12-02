@@ -6,7 +6,12 @@
 // zmm20 clobber for the rank-22 kernels: e-man07 Yukon submission c84cbde1-0a50-442a-88e7-bb36f8508363.
 use super::*;
 core::arch::global_asm!(include_str!("blake3_witgen8_xor_registers.S"),options(raw));
-unsafe extern "C" {fn flock_family19_mixedp20_first();fn flock_family19_mixedp20_next();}
+unsafe extern "C" {
+    fn flock_family19_mixedp20_first();
+    fn flock_family19_mixedp20_next();
+    fn flock_family19_mixedp20_store();
+    fn flock_family19_mixedp20_tern();
+}
 #[inline(always)]
 pub(super) unsafe fn run<const FIRST:bool>(ap:*const u64,bp:*const u64,ma:*const u64,mb:*const u64,acc:[__m512i;8])->[__m512i;8]{unsafe{
  let [mut a0,mut a1,mut a2,mut a3,mut a4,mut a5,mut a6,mut a7]=acc;
@@ -79,3 +84,59 @@ options(pure,readonly));
 }
 [a0,a1,a2,a3,a4,a5,a6,a7]
 }}
+
+/// Pure-ZMM dense-pair store: writes 8 products into 64B-aligned `pair_buf` (`r10`),
+/// preserving `zmm24..31` and all GPRs. Omits `readonly`/`pure` since it writes `pair_buf`.
+#[inline(always)]
+pub(super) unsafe fn run_store(
+    ap: *const u64,
+    bp: *const u64,
+    ma: *const u64,
+    mb: *const u64,
+    pair_buf: *mut __m512i,
+) {
+    unsafe {
+        core::arch::asm!(
+            "call {kernel}",
+            kernel = sym flock_family19_mixedp20_store,
+            in("rdi") ap, in("rsi") bp, in("rdx") ma, in("rcx") mb, in("r10") pair_buf,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _,
+            options(preserves_flags)
+        );
+    }
+}
+
+/// Pure-ZMM dense-pair vpternlogq: folds `(acc, *pair_buf, cur_prod)` in 8 `vpternlogq`.
+#[inline(always)]
+pub(super) unsafe fn run_tern(
+    ap: *const u64,
+    bp: *const u64,
+    ma: *const u64,
+    mb: *const u64,
+    pair_buf: *const __m512i,
+    acc: [__m512i; 8],
+) -> [__m512i; 8] {
+    unsafe {
+        let [mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7] = acc;
+        core::arch::asm!(
+            "call {kernel}",
+            kernel = sym flock_family19_mixedp20_tern,
+            in("rdi") ap, in("rsi") bp, in("rdx") ma, in("rcx") mb, in("r10") pair_buf,
+            inout("zmm24") a0, inout("zmm25") a1, inout("zmm26") a2, inout("zmm27") a3,
+            inout("zmm28") a4, inout("zmm29") a5, inout("zmm30") a6, inout("zmm31") a7,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _,
+            options(pure, readonly, preserves_flags)
+        );
+        [a0, a1, a2, a3, a4, a5, a6, a7]
+    }
+}
