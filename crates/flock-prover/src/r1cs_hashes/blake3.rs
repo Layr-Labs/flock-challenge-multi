@@ -3567,7 +3567,10 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
         if octa_brand.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(pipelined, "octa-major packed rows are produced by the pipelined commit only");
             assert!(!octa_canon.load(std::sync::atomic::Ordering::Relaxed), "one pass wrote both octa-major and canonical packed rows");
-            ab_inner.set_octa_packed();
+            ab_inner.set_octa_packed(flock_core::zerocheck::octa_layout::OctaW01Regen {
+                init: ranked_closed_init.expect("octa-major A windows 0/1 regenerate from the closed-form block source"),
+                f: blake3_witgen8::regen_octa_a_win01,
+            });
         } else {
             // Canonical pass: every skippable region was retained or repaired.
             octa_scratch::unmark(a.as_ptr() as usize, b.as_ptr() as usize);
