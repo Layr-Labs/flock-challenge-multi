@@ -74,22 +74,17 @@ flock_gfni_c8_octa_b25_register_result:
     vpxorq zmm9, zmm9, zmm1
 
 .Lc8_b_done:
-    vmovdqa64 zmm0, [rip + .Lflock_c8_octa_b25_out_lo]
-    vmovdqa64 zmm1, [rip + .Lflock_c8_octa_b25_out_hi]
-    vpermi2b zmm0, zmm8, zmm9
-    vpermi2b zmm1, zmm8, zmm9
-    vmovdqa64 zmm8, zmm0
-    vmovdqa64 zmm9, zmm1
+    vmovdqa64 zmm4, [rip + .Lflock_c8_octa_b25_bt]
+    vpermb zmm0, zmm4, zmm8
+    vpermb zmm1, zmm4, zmm9
+    vpunpcklqdq zmm8, zmm0, zmm1
+    vpunpckhqdq zmm9, zmm0, zmm1
     ret
 .size flock_gfni_c8_octa_b25_register_result, .-flock_gfni_c8_octa_b25_register_result
 .purgem flock_c8_b_pair
 
 .section .rodata
 .p2align 6
-.Lflock_c8_octa_b25_out_lo:
-    .byte 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 1, 9, 17, 25, 33, 41, 49, 57, 65, 73, 81, 89, 97, 105, 113, 121, 2, 10, 18, 26, 34, 42, 50, 58, 66, 74, 82, 90, 98, 106, 114, 122, 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99, 107, 115, 123
-
-.p2align 6
-.Lflock_c8_octa_b25_out_hi:
-    .byte 4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 5, 13, 21, 29, 37, 45, 53, 61, 69, 77, 85, 93, 101, 109, 117, 125, 6, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94, 102, 110, 118, 126, 7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127
+.Lflock_c8_octa_b25_bt:
+    .byte 0, 8, 16, 24, 32, 40, 48, 56, 4, 12, 20, 28, 36, 44, 52, 60, 1, 9, 17, 25, 33, 41, 49, 57, 5, 13, 21, 29, 37, 45, 53, 61, 2, 10, 18, 26, 34, 42, 50, 58, 6, 14, 22, 30, 38, 46, 54, 62, 3, 11, 19, 27, 35, 43, 51, 59, 7, 15, 23, 31, 39, 47, 55, 63
 .text
