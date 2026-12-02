@@ -540,7 +540,7 @@ fn w30_elide_debug() -> bool {
 /// per window) rebuilt from an octa-major stream (`octa_layout`): A's 31
 /// full blocks per octa, or (`b_side`) B's 28 stored windows with their
 /// constant-one qwords restored. Windows the stream does not hold stay zero.
-fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
+fn octa_blocks_to_canonical(stream: &[u8], b_side: bool, regen: Option<octa_layout::OctaW01Regen>) -> Vec<u8> {
     use octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_BYTES, B_WIN_OFF, b_window_expand};
     use rayon::prelude::*;
     assert_eq!(stream.len(), (1usize << 18) * 2048);
@@ -552,11 +552,35 @@ fn octa_blocks_to_canonical(stream: &[u8], b_side: bool) -> Vec<u8> {
             let block: [u8; 512] = if b_side {
                 let o = idx * B_OCTA_BYTES + B_WIN_OFF[w - 2];
                 b_window_expand(w, &stream[o..o + B_WIN_BYTES[w - 2]])
-            } else if w < 30 {
-                stream[idx * A_OCTA_BYTES + w * 512..idx * A_OCTA_BYTES + (w + 1) * 512].try_into().unwrap()
             } else {
                 let mut b = [0u8; 512];
-                b[..64].copy_from_slice(&stream[idx * A_OCTA_BYTES + 30 * 512..idx * A_OCTA_BYTES + 30 * 512 + 64]);
+                if w < 2 {
+                    // Windows 0/1: regenerated (0 also keeps row-groups 4..=7).
+                    let r = regen.expect("A windows 0/1 need the regenerator");
+                    let (mut w0, mut w1) = ([0u8; 256], [0u8; 512]);
+                    // SAFETY: both buffers have the documented capacity.
+                    unsafe { (r.f)(r.init, octa_layout::octa_base(idx), w0.as_mut_ptr(), w1.as_mut_ptr()) };
+                    if w == 0 {
+                        b[..256].copy_from_slice(&w0);
+                        let o = idx * A_OCTA_BYTES;
+                        b[256..].copy_from_slice(&stream[o..o + 256]);
+                    } else {
+                        b.copy_from_slice(&w1);
+                    }
+                } else {
+                    let o = idx * A_OCTA_BYTES + octa_layout::a_win_off(w);
+                    if w == 2 {
+                        b[..64].copy_from_slice(&stream[o..o + 64]);
+                        for (i, q) in octa_layout::A_W2G1_LINE.iter().enumerate() {
+                            b[64 + 8 * i..72 + 8 * i].copy_from_slice(&q.to_le_bytes());
+                        }
+                        b[128..].copy_from_slice(&stream[o + 64..o + 448]);
+                    } else if w < 30 {
+                        b.copy_from_slice(&stream[o..o + 512]);
+                    } else {
+                        b[..64].copy_from_slice(&stream[o..o + 64]);
+                    }
+                }
                 b
             };
             for lane in 0..8 {
@@ -600,19 +624,19 @@ fn prove_packed_padded_inner<C: Challenger>(
     // Octa-major packed streams (`Round1AbInner::set_octa_packed`): round two
     // and the rounds 3+4+5 pass read the blocks natively; nothing else reads
     // the packed rows on the ranked path.
-    let octa_blocks: Option<(&[u8], &[u8])> = precomputed_ab
+    let octa_blocks: Option<(&[u8], &[u8], octa_layout::OctaW01Regen)> = precomputed_ab
         .as_ref()
         .filter(|ab| ab.octa_packed())
-        .map(|_| (a_packed, b_packed));
+        .map(|ab| (a_packed, b_packed, ab.octa_regen().expect("octa-packed A needs its window 0/1 regenerator")));
     // Diagnostic toggles (slow, never set by the ranked worker's cleared
     // environment): rebuild canonical rows and run the incumbent reader for
     // round two (`FLOCK_OCTA_R2_CANON=1`) and/or rounds 3+4+5
     // (`FLOCK_OCTA_R345_CANON=1`), to bisect a mismatch between the layouts.
     let octa_r2_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R2_CANON").is_some();
     let octa_r345_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R345_CANON").is_some();
-    let octa_canon = octa_blocks.filter(|_| octa_r2_canon || octa_r345_canon).map(|(oa, ob)| {
+    let octa_canon = octa_blocks.filter(|_| octa_r2_canon || octa_r345_canon).map(|(oa, ob, regen)| {
         assert_eq!(m, 32, "octa-major packed rows are the ranked 2^18-compression shape");
-        (octa_blocks_to_canonical(oa, false), octa_blocks_to_canonical(ob, true))
+        (octa_blocks_to_canonical(oa, false, Some(regen)), octa_blocks_to_canonical(ob, true, None))
     });
     let (a_packed, b_packed) = match octa_canon.as_ref() {
         Some((a, b)) => (&a[..], &b[..]),
@@ -1038,7 +1062,7 @@ fn prove_packed_padded_inner<C: Challenger>(
             packed_eq.as_ref(),
             r2_canon_rows.as_deref(),
             want_3var,
-            octa_blocks.filter(|_| !octa_r2_canon),
+            octa_blocks.filter(|_| !octa_r2_canon).map(|(a, b, _)| (a, b)),
         );
         la4 = r4;
         (Vec::new(), Vec::new(), m1, mi, Some(la))

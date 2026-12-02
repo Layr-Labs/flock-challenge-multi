@@ -589,6 +589,8 @@ pub struct Round1AbInner {
     /// The packed A/B streams handed to zerocheck with this value are
     /// octa-major window blocks (see [`Self::set_octa_packed`]), not canonical rows.
     octa_packed: bool,
+    /// Regenerator for the A bytes the octa-major stream omits (windows 0/1).
+    octa_regen: Option<crate::zerocheck::octa_layout::OctaW01Regen>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -693,6 +695,7 @@ impl Round1AbInner {
             tc_layout: false,
             tc2_layout: false,
             octa_packed: false,
+            octa_regen: None,
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -725,6 +728,7 @@ impl Round1AbInner {
             tc_layout: false,
             tc2_layout: false,
             octa_packed: false,
+            octa_regen: None,
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -817,8 +821,14 @@ impl Round1AbInner {
     /// `lane`). A holds blocks 0..=30 of every octa; B holds windows 2..=29
     /// without their constant-one qwords.
     /// Only rounds two to five read the packed streams on the ranked path.
-    pub fn set_octa_packed(&mut self) {
+    pub fn set_octa_packed(&mut self, regen: crate::zerocheck::octa_layout::OctaW01Regen) {
         self.octa_packed = true;
+        self.octa_regen = Some(regen);
+    }
+
+    #[inline]
+    pub fn octa_regen(&self) -> Option<crate::zerocheck::octa_layout::OctaW01Regen> {
+        self.octa_regen
     }
 
     #[inline]
@@ -1195,6 +1205,7 @@ fn precompute_round1_ab_inner_packed_padded_impl(
         tc_layout: false,
             tc2_layout: false,
             octa_packed: false,
+            octa_regen: None,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
