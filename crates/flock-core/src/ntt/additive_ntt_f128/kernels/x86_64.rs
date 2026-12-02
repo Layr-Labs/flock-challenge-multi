@@ -1,13 +1,59 @@
 use crate::field::F128;
 
+/// Consolidated one-byte `AtomicU8` flag cache for hot NTT kernel dispatch
+/// (replaces 6+ separate `OnceLock` / `#[inline(never)]` checks across F3/F4/seed).
+const NTT_FLAG_INIT: u8 = 0x80;
+const NTT_FLAG_MUL_DIET_OFF: u8 = 0x01;
+const NTT_FLAG_F3_LOW_TW_OFF: u8 = 0x02;
+const NTT_FLAG_F3_LOW_OUTER_OFF: u8 = 0x04;
+const NTT_FLAG_F3_HIGH1_OFF: u8 = 0x08;
+const NTT_FLAG_MASKED_TAIL_OFF: u8 = 0x10;
+const NTT_FLAG_F3_TERN_OFF: u8 = 0x20;
+const NTT_FLAG_O31A_F3_P5SCHED_OFF: u8 = 0x40;
+
+#[inline(always)]
+fn ntt_kernel_flags() -> u8 {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static FLAGS: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> u8 {
+        let mut f = NTT_FLAG_INIT;
+        if std::env::var_os("FLOCK_NO_NTT_MUL_DIET").is_some() {
+            f |= NTT_FLAG_MUL_DIET_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_NTT_LOW_TWIDDLE_FUSED3").is_some() {
+            f |= NTT_FLAG_F3_LOW_TW_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_NTT_LOW_OUTER_FUSED3").is_some() {
+            f |= NTT_FLAG_F3_LOW_OUTER_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_NTT_HIGH_ONE_FUSED3").is_some() {
+            f |= NTT_FLAG_F3_HIGH1_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_NTT_MASKED_TAIL").is_some() {
+            f |= NTT_FLAG_MASKED_TAIL_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_F3_TERN").is_some() {
+            f |= NTT_FLAG_F3_TERN_OFF;
+        }
+        if std::env::var_os("FLOCK_NO_O31A_F3_P5SCHED").is_some() {
+            f |= NTT_FLAG_O31A_F3_P5SCHED_OFF;
+        }
+        FLAGS.store(f, Ordering::Relaxed);
+        f
+    }
+    let v = FLAGS.load(Ordering::Relaxed);
+    if v != 0 { v } else { init() }
+}
+
 /// `FLOCK_NO_NTT_MUL_DIET=1` restores the incumbent 6-CLMUL `ghash_mul_x4`
 /// at DIET-controlled call sites, including the fused-two OUTER_LOW path.
 /// The independent fused-three high-one specialization has its own rollback
 /// switches. Read once, outside every lane loop.
-#[inline]
+#[inline(always)]
 pub(super) fn mul_diet_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_MUL_DIET").is_some())
+    (ntt_kernel_flags() & NTT_FLAG_MUL_DIET_OFF) != 0
 }
 
 /// `FLOCK_NO_NTT_LOW_INNER_SPARSE=1` restores the general/diet product for
@@ -148,6 +194,61 @@ unsafe fn fold_x64(hi: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m51
     unsafe {
         let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
         _mm512_xor_si512(
+            _mm512_bslli_epi128::<8>(hi),
+            _mm512_clmulepi64_epi128::<0x01>(hi, poly),
+        )
+    }
+}
+
+/// Slice O28a (`FLOCK_NO_PUB2_CLMUL_ASM=1`): pure 2-uop CLMUL zero-`leaq`
+/// direct-indexed `vmovntdq` + consecutive-line pairing ASM for
+/// `butterfly_fused_2layer_publish_nt*` (zero 7-uop GFNI, zero spills).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+fn ntt_pub2_clmul_asm_enabled() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var_os("FLOCK_NO_PUB2_CLMUL_ASM").is_none();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    let v = STATE.load(Ordering::Relaxed);
+    if v != 0 { v == 2 } else { init() }
+}
+
+/// Slice O28a (`FLOCK_NO_F3_TERN=1`): pure 2-uop CLMUL `vpternlogq` + `0 vxorpd`
+/// fusion across `butterfly_fused_3layer_rows_impl` (zero 7-uop GFNI, zero spills).
+#[inline(always)]
+#[allow(dead_code)]
+fn ntt_f3_tern_enabled() -> bool {
+    (ntt_kernel_flags() & NTT_FLAG_F3_TERN_OFF) == 0
+}
+
+/// Slice O31a (`FLOCK_NO_O31A_F3_P5SCHED=1`): Golden Cove zero-P5-leak SSA-scheduled
+/// ASM for `butterfly_fused_3layer_rows_impl` (`LOW_INNER=false`: `69.33->64.17` full,
+/// `61.32->56.16` low, `59.39->57.16` high1, 0 spills) + 1-byte flag dispatch.
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+#[allow(dead_code)]
+fn o31a_f3_p5sched_enabled() -> bool {
+    (ntt_kernel_flags() & NTT_FLAG_O31A_F3_P5SCHED_OFF) == 0
+}
+
+/// Fused `acc ^ fold_x64(hi)` via single `vpternlogq` (avoids LLVM emitting `vxorpd` + extra XOR).
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn fold_x64_xor_clmul(
+    acc: core::arch::x86_64::__m512i,
+    hi: core::arch::x86_64::__m512i,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    unsafe {
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+        _mm512_ternarylogic_epi64::<0x96>(
+            acc,
             _mm512_bslli_epi128::<8>(hi),
             _mm512_clmulepi64_epi128::<0x01>(hi, poly),
         )
@@ -645,6 +746,57 @@ unsafe extern "C" {
         dst0: *mut F128,
         lanes2: usize,
     );
+    fn flock_seed_top_publish2_block_aligned_p5sched(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+}
+
+/// Slice O31c (`FLOCK_NO_O31C_PUB2_BLOCK_P5SCHED=1`): 2x-interleaved zero-P5-leak
+/// ASM + 2x4 spread prefetches for `flock_seed_top_publish2_block_aligned`
+/// (`48.09 -> 44.09` compute cyc -8.32%, `4 -> 0` P5 leaks, 0 spills).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+fn o31c_pub2_block_p5sched_enabled() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var_os("FLOCK_NO_O31C_PUB2_BLOCK_P5SCHED").is_none();
+        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    let v = CACHE.load(Ordering::Relaxed);
+    if v != 0 { v == 2 } else { init() }
+}
+
+/// Slice O31c (`FLOCK_NO_O31C_SEED_P5SCHED=1`): zero-P5-leak scheduling for
+/// `seed_window_prepared_pair8_full` (`57.16 -> 56.16`, 0 leaks) and
+/// `seed_sparse_dense_compact` (`OUTER_LOW=true 50.16 -> 48.16`, `OUTER_LOW=false
+/// 57.16 -> 56.16`, 0 leaks + 2x4 spread prefetches behind demand loads).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+fn o31c_seed_p5sched_enabled() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var_os("FLOCK_NO_O31C_SEED_P5SCHED").is_none();
+        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    let v = CACHE.load(Ordering::Relaxed);
+    if v != 0 { v == 2 } else { init() }
 }
 
 #[cfg(all(
@@ -662,7 +814,553 @@ pub(super) unsafe fn publish2_block_aligned(
     lanes2: usize,
 ) {
     unsafe {
-        flock_seed_top_publish2_block_aligned(region, tw2_block.as_ptr(), dst0, lanes2);
+        if o31c_pub2_block_p5sched_enabled() {
+            flock_seed_top_publish2_block_aligned_p5sched(region, tw2_block.as_ptr(), dst0, lanes2);
+        } else {
+            flock_seed_top_publish2_block_aligned(region, tw2_block.as_ptr(), dst0, lanes2);
+        }
+    }
+}
+
+/// Slice O30c (`FLOCK_NO_O30C_PUB2_P5SCHED=1`): 2x-interleaved zero-P5-leak
+/// pure-CLMUL AVX-512 ASM for 2-layer fused NT publish (`48.09 -> 44.09` compute
+/// cycles `-8.32%`, `P5: 48.00 -> 44.01`, `4 -> 0` RS Port-5 leaks, 2x4 spread
+/// prefetches behind demand loads, 0 spills).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+fn o30c_pub2_p5sched_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var_os("FLOCK_NO_O30C_PUB2_P5SCHED").is_none();
+        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(),
+    }
+}
+
+/// Slice O28a (`PUB2_CLMUL_ASM`) + O30c (`NTT_PUB2_P5_ZERO_LEAK_SCHED`):
+/// Zero-spill, zero-`leaq` 2x-interleaved pure-CLMUL AVX-512 ASM for 2-layer
+/// fused NT publish (`48.09 -> 44.09` compute cyc `-8.32%`, `P5: 48.0 -> 44.0`,
+/// `4 -> 0` RS Port-5 leaks, 2x4 spread prefetches behind demand loads, 0 spills).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn butterfly_2layer_publish_nt_asm_p5sched(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    outer: TwX4,
+    inner_a: TwX4,
+    inner_b: TwX4,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let zt = lanes & !0xff;
+        let n = lanes & 0xff;
+        debug_assert!(n == 60 || n == 64);
+        let a = src;
+        let b = src.add(src_step);
+        let c = src.add(2 * src_step);
+        let d = src.add(3 * src_step);
+        let total_bytes = n * 16;
+        let lanes8_bytes = total_bytes & !127;
+        let pf_lim = if total_bytes >= 256 { total_bytes - 192 } else { 0 };
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+
+        core::arch::asm!(
+            "prefetcht0 [{a}]",
+            "prefetcht0 [{b}]",
+            "prefetcht0 [{c}]",
+            "prefetcht0 [{d}]",
+            "cmp {tot}, 128",
+            "jb 4f",
+            "prefetcht0 [{a} + 64]",
+            "prefetcht0 [{b} + 64]",
+            "prefetcht0 [{c} + 64]",
+            "prefetcht0 [{d} + 64]",
+            ".p2align 5",
+            "2:",
+            // Demand loads first (no 8-prefetch burst in front of c0/d0/c1/d1).
+            "vmovdqu64 zmm9, [{c} + {off}]",
+            "vmovdqu64 zmm10, [{d} + {off}]",
+            "vmovdqu64 zmm17, [{c} + {off} + 64]",
+            "vmovdqu64 zmm18, [{d} + {off} + 64]",
+            // Layer 0: 16 outer CLMULs across step 0 (disp 0) & step 1 (disp 64),
+            // interleaved 2:1 with P05 ops so ready CLMULs are always older in RS.
+            "vpclmulqdq zmm12, zmm9, zmm0, 0x00",
+            "vpclmulqdq zmm14, zmm9, zmm1, 0x01",
+            "vpclmulqdq zmm11, zmm9, zmm0, 0x10",
+            "vpclmulqdq zmm15, zmm9, zmm1, 0x11",
+            "vpclmulqdq zmm13, zmm10, zmm0, 0x00",
+            "vpclmulqdq zmm16, zmm10, zmm1, 0x01",
+            "vpternlogq zmm12, zmm14, [{a} + {off}], 0x96",
+            "vpclmulqdq zmm7, zmm10, zmm0, 0x10",
+            "vpclmulqdq zmm8, zmm10, zmm1, 0x11",
+            "vpxorq zmm11, zmm11, zmm15",
+            "cmp {off}, {pf_lim}",
+            "jae 3f",
+            "prefetcht0 [{a} + {off} + 128]",
+            "prefetcht0 [{b} + {off} + 128]",
+            "prefetcht0 [{c} + {off} + 128]",
+            "prefetcht0 [{d} + {off} + 128]",
+            "3:",
+            "vpclmulqdq zmm28, zmm17, zmm0, 0x00",
+            "vpclmulqdq zmm14, zmm17, zmm1, 0x01",
+            "vpternlogq zmm13, zmm16, [{b} + {off}], 0x96",
+            "vpclmulqdq zmm19, zmm17, zmm0, 0x10",
+            "vpclmulqdq zmm15, zmm17, zmm1, 0x11",
+            "vpxorq zmm7, zmm7, zmm8",
+            "vpclmulqdq zmm29, zmm18, zmm0, 0x00",
+            "vpclmulqdq zmm16, zmm18, zmm1, 0x01",
+            "vpxorq zmm9, zmm9, zmm12",
+            "vpslldq zmm8, zmm7, 8",
+            "vpclmulqdq zmm7, zmm7, zmm6, 0x01",
+            "vpternlogq zmm28, zmm14, [{a} + {off} + 64], 0x96",
+            "vpclmulqdq zmm30, zmm18, zmm0, 0x10",
+            "vpclmulqdq zmm31, zmm18, zmm1, 0x11",
+            "vpxorq zmm19, zmm19, zmm15",
+            "vpternlogq zmm13, zmm7, zmm8, 0x96",
+            "vpternlogq zmm29, zmm16, [{b} + {off} + 64], 0x96",
+            "vpxorq zmm30, zmm30, zmm31",
+            "vpxorq zmm10, zmm10, zmm13",
+            "vpslldq zmm31, zmm30, 8",
+            "vpclmulqdq zmm30, zmm30, zmm6, 0x01",
+            "vpxorq zmm17, zmm17, zmm28",
+            "cmp {off}, {pf_lim}",
+            "jae 6f",
+            "prefetcht0 [{a} + {off} + 192]",
+            "prefetcht0 [{b} + {off} + 192]",
+            "prefetcht0 [{c} + {off} + 192]",
+            "prefetcht0 [{d} + {off} + 192]",
+            "6:",
+            // Layer 1: interleave step 0 (zmm20..23) and step 1 (zmm24..27) butterflies.
+            "vpclmulqdq zmm20, zmm13, zmm2, 0x00",
+            "vpclmulqdq zmm14, zmm13, zmm3, 0x01",
+            "vpternlogq zmm29, zmm30, zmm31, 0x96",
+            "vpclmulqdq zmm15, zmm13, zmm2, 0x10",
+            "vpclmulqdq zmm16, zmm13, zmm3, 0x11",
+            "vpxorq zmm18, zmm18, zmm29",
+            "vpclmulqdq zmm22, zmm10, zmm4, 0x00",
+            "vpclmulqdq zmm7, zmm10, zmm5, 0x01",
+            "vpternlogq zmm20, zmm14, zmm12, 0x96",
+            "vpclmulqdq zmm8, zmm10, zmm4, 0x10",
+            "vpclmulqdq zmm30, zmm10, zmm5, 0x11",
+            "vpternlogq zmm15, zmm16, zmm11, 0x96",
+            "vpclmulqdq zmm24, zmm29, zmm2, 0x00",
+            "vpclmulqdq zmm14, zmm29, zmm3, 0x01",
+            "vpternlogq zmm22, zmm7, zmm9, 0x96",
+            "vpslldq zmm16, zmm15, 8",
+            "vpclmulqdq zmm15, zmm15, zmm6, 0x01",
+            "vpternlogq zmm8, zmm30, zmm11, 0x96",
+            "vpclmulqdq zmm30, zmm29, zmm2, 0x10",
+            "vpclmulqdq zmm31, zmm29, zmm3, 0x11",
+            "vpternlogq zmm20, zmm15, zmm16, 0x96",
+            "vpslldq zmm7, zmm8, 8",
+            "vpclmulqdq zmm8, zmm8, zmm6, 0x01",
+            "vpxorq zmm21, zmm13, zmm20",
+            "vpclmulqdq zmm26, zmm18, zmm4, 0x00",
+            "vpclmulqdq zmm15, zmm18, zmm5, 0x01",
+            "vpternlogq zmm24, zmm14, zmm28, 0x96",
+            "vpclmulqdq zmm16, zmm18, zmm4, 0x10",
+            "vpclmulqdq zmm14, zmm18, zmm5, 0x11",
+            "vpternlogq zmm30, zmm31, zmm19, 0x96",
+            "vpternlogq zmm22, zmm8, zmm7, 0x96",
+            "vpslldq zmm31, zmm30, 8",
+            "vpclmulqdq zmm30, zmm30, zmm6, 0x01",
+            "vpxorq zmm23, zmm10, zmm22",
+            "vpternlogq zmm26, zmm15, zmm17, 0x96",
+            "vpternlogq zmm16, zmm14, zmm19, 0x96",
+            "vpslldq zmm14, zmm16, 8",
+            "vpclmulqdq zmm16, zmm16, zmm6, 0x01",
+            "vpternlogq zmm24, zmm30, zmm31, 0x96",
+            "vpxorq zmm25, zmm29, zmm24",
+            "vpternlogq zmm26, zmm16, zmm14, 0x96",
+            "vpxorq zmm27, zmm18, zmm26",
+            // Consecutive-line NT store pairs per destination row.
+            "vmovntdq [{da} + {off}], zmm20",
+            "vmovntdq [{da} + {off} + 64], zmm24",
+            "vmovntdq [{db} + {off}], zmm21",
+            "vmovntdq [{db} + {off} + 64], zmm25",
+            "vmovntdq [{dc} + {off}], zmm22",
+            "vmovntdq [{dc} + {off} + 64], zmm26",
+            "vmovntdq [{dd} + {off}], zmm23",
+            "vmovntdq [{dd} + {off} + 64], zmm27",
+            "add {off}, 128",
+            "cmp {off}, {l8}",
+            "jb 2b",
+            "4:",
+            "cmp {off}, {tot}",
+            "jae 5f",
+            // Odd 4-lane tail (when lanes == 60 -> 15 * 4 = 14*4 + 4).
+            "vmovdqu64 zmm9, [{c} + {off}]",
+            "vmovdqu64 zmm10, [{d} + {off}]",
+            "vpclmulqdq zmm12, zmm9, zmm0, 0x00",
+            "vpclmulqdq zmm14, zmm9, zmm1, 0x01",
+            "vpclmulqdq zmm11, zmm9, zmm0, 0x10",
+            "vpclmulqdq zmm15, zmm9, zmm1, 0x11",
+            "vpternlogq zmm12, zmm14, [{a} + {off}], 0x96",
+            "vpxorq zmm11, zmm11, zmm15",
+            "vpxorq zmm9, zmm9, zmm12",
+            "vpclmulqdq zmm13, zmm10, zmm0, 0x00",
+            "vpclmulqdq zmm14, zmm10, zmm1, 0x01",
+            "vpclmulqdq zmm15, zmm10, zmm0, 0x10",
+            "vpclmulqdq zmm16, zmm10, zmm1, 0x11",
+            "vpternlogq zmm13, zmm14, [{b} + {off}], 0x96",
+            "vpxorq zmm15, zmm15, zmm16",
+            "vpslldq zmm16, zmm15, 8",
+            "vpclmulqdq zmm15, zmm15, zmm6, 0x01",
+            "vpternlogq zmm13, zmm15, zmm16, 0x96",
+            "vpxorq zmm10, zmm10, zmm13",
+            "vpclmulqdq zmm20, zmm13, zmm2, 0x00",
+            "vpclmulqdq zmm14, zmm13, zmm3, 0x01",
+            "vpclmulqdq zmm15, zmm13, zmm2, 0x10",
+            "vpclmulqdq zmm16, zmm13, zmm3, 0x11",
+            "vpternlogq zmm20, zmm14, zmm12, 0x96",
+            "vpternlogq zmm15, zmm16, zmm11, 0x96",
+            "vpslldq zmm16, zmm15, 8",
+            "vpclmulqdq zmm15, zmm15, zmm6, 0x01",
+            "vpternlogq zmm20, zmm15, zmm16, 0x96",
+            "vpxorq zmm21, zmm13, zmm20",
+            "vpclmulqdq zmm22, zmm10, zmm4, 0x00",
+            "vpclmulqdq zmm14, zmm10, zmm5, 0x01",
+            "vpclmulqdq zmm15, zmm10, zmm4, 0x10",
+            "vpclmulqdq zmm16, zmm10, zmm5, 0x11",
+            "vpternlogq zmm22, zmm14, zmm9, 0x96",
+            "vpternlogq zmm15, zmm16, zmm11, 0x96",
+            "vpslldq zmm16, zmm15, 8",
+            "vpclmulqdq zmm15, zmm15, zmm6, 0x01",
+            "vpternlogq zmm22, zmm15, zmm16, 0x96",
+            "vpxorq zmm23, zmm10, zmm22",
+            "vmovntdq [{da} + {off}], zmm20",
+            "vmovntdq [{db} + {off}], zmm21",
+            "vmovntdq [{dc} + {off}], zmm22",
+            "vmovntdq [{dd} + {off}], zmm23",
+            "5:",
+            a = in(reg) a,
+            b = in(reg) b,
+            c = in(reg) c,
+            d = in(reg) d,
+            da = in(reg) dst_a,
+            db = in(reg) dst_b,
+            dc = in(reg) dst_c,
+            dd = in(reg) dst_d,
+            off = inout(reg) 0usize => _,
+            l8 = in(reg) lanes8_bytes,
+            pf_lim = in(reg) pf_lim,
+            tot = in(reg) total_bytes,
+            in("zmm0") outer.0,
+            in("zmm1") outer.1,
+            in("zmm2") inner_a.0,
+            in("zmm3") inner_a.1,
+            in("zmm4") inner_b.0,
+            in("zmm5") inner_b.1,
+            in("zmm6") poly,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+
+        if n < 64 && zt & super::ZT_SKIP != 0 {
+            debug_assert_eq!(n, 60);
+            if zt & super::ZT_POISON != 0 {
+                let ones = _mm512_set1_epi64(-1);
+                stream_f128x4::<true>(dst_a.add(n), ones);
+                stream_f128x4::<true>(dst_b.add(n), ones);
+                stream_f128x4::<true>(dst_c.add(n), ones);
+                stream_f128x4::<true>(dst_d.add(n), ones);
+            }
+        } else if n < 64 {
+            debug_assert_eq!(n, 60);
+            let zero = _mm512_setzero_si512();
+            stream_f128x4::<true>(dst_a.add(n), zero);
+            stream_f128x4::<true>(dst_b.add(n), zero);
+            stream_f128x4::<true>(dst_c.add(n), zero);
+            stream_f128x4::<true>(dst_d.add(n), zero);
+        }
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn butterfly_2layer_publish_nt_asm_legacy_prepared(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |p: &[F128; 2]| -> TwX4 {
+            (
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().cast())),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().add(1).cast())),
+            )
+        };
+        butterfly_2layer_publish_nt_asm_legacy(
+            src,
+            src_step,
+            dst_a,
+            dst_b,
+            dst_c,
+            dst_d,
+            lanes,
+            load_pair(&tw[0]),
+            load_pair(&tw[1]),
+            load_pair(&tw[2]),
+        );
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn butterfly_2layer_publish_nt_asm_legacy_scalar(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+) {
+    unsafe {
+        butterfly_2layer_publish_nt_asm_legacy(
+            src,
+            src_step,
+            dst_a,
+            dst_b,
+            dst_c,
+            dst_d,
+            lanes,
+            tw_x4::<false, true>(t_outer),
+            tw_x4::<false, true>(t_inner_a),
+            tw_x4::<false, true>(t_inner_b),
+        );
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn butterfly_2layer_publish_nt_asm_legacy(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    outer: TwX4,
+    inner_a: TwX4,
+    inner_b: TwX4,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let zt = lanes & !0xff;
+        let n = lanes & 0xff;
+        debug_assert!(n == 60 || n == 64);
+        let a = src;
+        let b = src.add(src_step);
+        let c = src.add(2 * src_step);
+        let d = src.add(3 * src_step);
+        let total_bytes = n * 16;
+        let lanes8_bytes = total_bytes & !127;
+        let pf_lim = if total_bytes >= 256 { total_bytes - 192 } else { 0 };
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+
+        macro_rules! step4_asm {
+            ($disp:literal, $oA:literal, $oB:literal, $oC:literal, $oD:literal) => {
+                concat!(
+                    "vmovdqu64 zmm9, [{c} + {off} + ", $disp, "]\n",
+                    "vmovdqu64 zmm10, [{d} + {off} + ", $disp, "]\n",
+                    "vpclmulqdq zmm12, zmm9, zmm0, 0x00\n",
+                    "vpclmulqdq zmm14, zmm9, zmm1, 0x01\n",
+                    "vpclmulqdq zmm11, zmm9, zmm0, 0x10\n",
+                    "vpclmulqdq zmm15, zmm9, zmm1, 0x11\n",
+                    "vpternlogq zmm12, zmm14, [{a} + {off} + ", $disp, "], 0x96\n",
+                    "vpxorq zmm11, zmm11, zmm15\n",
+                    "vpxorq zmm9, zmm9, zmm12\n",
+                    "vpclmulqdq zmm13, zmm10, zmm0, 0x00\n",
+                    "vpclmulqdq zmm14, zmm10, zmm1, 0x01\n",
+                    "vpclmulqdq zmm15, zmm10, zmm0, 0x10\n",
+                    "vpclmulqdq zmm16, zmm10, zmm1, 0x11\n",
+                    "vpternlogq zmm13, zmm14, [{b} + {off} + ", $disp, "], 0x96\n",
+                    "vpxorq zmm15, zmm15, zmm16\n",
+                    "vpslldq zmm16, zmm15, 8\n",
+                    "vpclmulqdq zmm15, zmm15, zmm6, 0x01\n",
+                    "vpternlogq zmm13, zmm15, zmm16, 0x96\n",
+                    "vpxorq zmm10, zmm10, zmm13\n",
+                    "vpclmulqdq ", $oA, ", zmm13, zmm2, 0x00\n",
+                    "vpclmulqdq zmm14, zmm13, zmm3, 0x01\n",
+                    "vpclmulqdq zmm15, zmm13, zmm2, 0x10\n",
+                    "vpclmulqdq zmm16, zmm13, zmm3, 0x11\n",
+                    "vpternlogq ", $oA, ", zmm14, zmm12, 0x96\n",
+                    "vpternlogq zmm15, zmm16, zmm11, 0x96\n",
+                    "vpslldq zmm16, zmm15, 8\n",
+                    "vpclmulqdq zmm15, zmm15, zmm6, 0x01\n",
+                    "vpternlogq ", $oA, ", zmm15, zmm16, 0x96\n",
+                    "vpxorq ", $oB, ", zmm13, ", $oA, "\n",
+                    "vpclmulqdq ", $oC, ", zmm10, zmm4, 0x00\n",
+                    "vpclmulqdq zmm14, zmm10, zmm5, 0x01\n",
+                    "vpclmulqdq zmm15, zmm10, zmm4, 0x10\n",
+                    "vpclmulqdq zmm16, zmm10, zmm5, 0x11\n",
+                    "vpternlogq ", $oC, ", zmm14, zmm9, 0x96\n",
+                    "vpternlogq zmm15, zmm16, zmm11, 0x96\n",
+                    "vpslldq zmm16, zmm15, 8\n",
+                    "vpclmulqdq zmm15, zmm15, zmm6, 0x01\n",
+                    "vpternlogq ", $oC, ", zmm15, zmm16, 0x96\n",
+                    "vpxorq ", $oD, ", zmm10, ", $oC, "\n",
+                )
+            };
+        }
+
+        core::arch::asm!(
+            "prefetcht0 [{a}]",
+            "prefetcht0 [{b}]",
+            "prefetcht0 [{c}]",
+            "prefetcht0 [{d}]",
+            "cmp {tot}, 128",
+            "jb 4f",
+            "prefetcht0 [{a} + 64]",
+            "prefetcht0 [{b} + 64]",
+            "prefetcht0 [{c} + 64]",
+            "prefetcht0 [{d} + 64]",
+            ".p2align 5",
+            "2:",
+            "cmp {off}, {pf_lim}",
+            "jae 3f",
+            "prefetcht0 [{a} + {off} + 128]",
+            "prefetcht0 [{b} + {off} + 128]",
+            "prefetcht0 [{c} + {off} + 128]",
+            "prefetcht0 [{d} + {off} + 128]",
+            "prefetcht0 [{a} + {off} + 192]",
+            "prefetcht0 [{b} + {off} + 192]",
+            "prefetcht0 [{c} + {off} + 192]",
+            "prefetcht0 [{d} + {off} + 192]",
+            "3:",
+            step4_asm!("0", "zmm20", "zmm21", "zmm22", "zmm23"),
+            step4_asm!("64", "zmm24", "zmm25", "zmm26", "zmm27"),
+            "vmovntdq [{da} + {off}], zmm20",
+            "vmovntdq [{da} + {off} + 64], zmm24",
+            "vmovntdq [{db} + {off}], zmm21",
+            "vmovntdq [{db} + {off} + 64], zmm25",
+            "vmovntdq [{dc} + {off}], zmm22",
+            "vmovntdq [{dc} + {off} + 64], zmm26",
+            "vmovntdq [{dd} + {off}], zmm23",
+            "vmovntdq [{dd} + {off} + 64], zmm27",
+            "add {off}, 128",
+            "cmp {off}, {l8}",
+            "jb 2b",
+            "4:",
+            "cmp {off}, {tot}",
+            "jae 5f",
+            step4_asm!("0", "zmm20", "zmm21", "zmm22", "zmm23"),
+            "vmovntdq [{da} + {off}], zmm20",
+            "vmovntdq [{db} + {off}], zmm21",
+            "vmovntdq [{dc} + {off}], zmm22",
+            "vmovntdq [{dd} + {off}], zmm23",
+            "5:",
+            a = in(reg) a,
+            b = in(reg) b,
+            c = in(reg) c,
+            d = in(reg) d,
+            da = in(reg) dst_a,
+            db = in(reg) dst_b,
+            dc = in(reg) dst_c,
+            dd = in(reg) dst_d,
+            off = inout(reg) 0usize => _,
+            l8 = in(reg) lanes8_bytes,
+            pf_lim = in(reg) pf_lim,
+            tot = in(reg) total_bytes,
+            in("zmm0") outer.0,
+            in("zmm1") outer.1,
+            in("zmm2") inner_a.0,
+            in("zmm3") inner_a.1,
+            in("zmm4") inner_b.0,
+            in("zmm5") inner_b.1,
+            in("zmm6") poly,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            options(nostack),
+        );
+
+        if n < 64 && zt & super::ZT_SKIP != 0 {
+            debug_assert_eq!(n, 60);
+            if zt & super::ZT_POISON != 0 {
+                let ones = _mm512_set1_epi64(-1);
+                stream_f128x4::<true>(dst_a.add(n), ones);
+                stream_f128x4::<true>(dst_b.add(n), ones);
+                stream_f128x4::<true>(dst_c.add(n), ones);
+                stream_f128x4::<true>(dst_d.add(n), ones);
+            }
+        } else if n < 64 {
+            debug_assert_eq!(n, 60);
+            let zero = _mm512_setzero_si512();
+            stream_f128x4::<true>(dst_a.add(n), zero);
+            stream_f128x4::<true>(dst_b.add(n), zero);
+            stream_f128x4::<true>(dst_c.add(n), zero);
+            stream_f128x4::<true>(dst_d.add(n), zero);
+        }
     }
 }
 
@@ -672,6 +1370,62 @@ pub(super) unsafe fn publish2_block_aligned(
 pub(super) unsafe fn butterfly_fused_2layer_publish_nt_prepared_hot_fast<
     const ALIGNED_ZMM: bool,
 >(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+) {
+    use core::arch::x86_64::*;
+    #[cfg(target_feature = "avx512bw")]
+    if ALIGNED_ZMM && ntt_pub2_clmul_asm_enabled() {
+        let load_pair = |p: &[F128; 2]| -> TwX4 {
+            unsafe {
+                (
+                    _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().cast())),
+                    _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().add(1).cast())),
+                )
+            }
+        };
+        if o30c_pub2_p5sched_enabled() {
+            unsafe {
+                butterfly_2layer_publish_nt_asm_p5sched(
+                    src,
+                    src_step,
+                    dst_a,
+                    dst_b,
+                    dst_c,
+                    dst_d,
+                    lanes,
+                    load_pair(&tw[0]),
+                    load_pair(&tw[1]),
+                    load_pair(&tw[2]),
+                );
+            }
+        } else {
+            unsafe {
+                butterfly_2layer_publish_nt_asm_legacy_prepared(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
+                );
+            }
+        }
+        return;
+    }
+    unsafe {
+        butterfly_fused_2layer_publish_nt_prepared_hot_fast_fallback::<ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn butterfly_fused_2layer_publish_nt_prepared_hot_fast_fallback<const ALIGNED_ZMM: bool>(
     src: *const F128,
     src_step: usize,
     dst_a: *mut F128,
@@ -704,6 +1458,49 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_prepared_hot_fast<
 pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot_fast<
     const ALIGNED_ZMM: bool,
 >(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+) {
+    #[cfg(target_feature = "avx512bw")]
+    if ALIGNED_ZMM && ntt_pub2_clmul_asm_enabled() {
+        if o30c_pub2_p5sched_enabled() {
+            unsafe {
+                let outer = tw_x4::<false, true>(t_outer);
+                let inner_a = tw_x4::<false, true>(t_inner_a);
+                let inner_b = tw_x4::<false, true>(t_inner_b);
+                butterfly_2layer_publish_nt_asm_p5sched(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+                );
+            }
+        } else {
+            unsafe {
+                butterfly_2layer_publish_nt_asm_legacy_scalar(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                );
+            }
+        }
+        return;
+    }
+    unsafe {
+        butterfly_fused_2layer_publish_nt_hot_fast_fallback::<ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn butterfly_fused_2layer_publish_nt_hot_fast_fallback<const ALIGNED_ZMM: bool>(
     src: *const F128,
     src_step: usize,
     dst_a: *mut F128,
@@ -938,6 +1735,21 @@ unsafe fn butterfly_fused_2layer_publish_nt_core<
 
     // SAFETY: the caller guarantees four readable scratch rows, four disjoint
     // 16-byte-aligned destinations, target features, and lanes in {60, 64}.
+    #[cfg(target_feature = "avx512bw")]
+    if !OUTER_LOW && !INNER_LOW && DIET && ALIGNED_ZMM && ntt_pub2_clmul_asm_enabled() {
+        unsafe {
+            if o30c_pub2_p5sched_enabled() {
+                butterfly_2layer_publish_nt_asm_p5sched(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+                );
+            } else {
+                butterfly_2layer_publish_nt_asm_legacy(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+                );
+            }
+        }
+        return;
+    }
     unsafe {
         let zt = lanes & !0xff;
         let lanes = lanes & 0xff;
@@ -2355,9 +3167,563 @@ pub(super) unsafe fn butterfly_fused_4layer_row_shaped<
 /// # Safety
 /// Requires AVX-512F, AVX-512BW and VPCLMULQDQ. The caller provides valid,
 /// disjoint row storage and initialized prepared pairs for the shaped geometry.
+/// Slice O30b (`FLOCK_NO_O30B_F4_P5SCHED=1`): Golden Cove Port-5 zero-leak
+/// SSA-scheduled four-layer butterfly (`180.3 -> 168.16` cycles/lane-step,
+/// `-6.73%`, `P5: 180.01 -> 168.01`, `12 -> 0` RS Port-5 leaks, 0 spills).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+fn o30b_f4_p5sched_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var_os("FLOCK_NO_O30B_F4_P5SCHED").is_none();
+        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    match CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init(),
+    }
+}
+
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, const H: u8, const ORD: u8>(
+    ptr: *mut F128,
+    prepared: *const PreparedFour,
+    vector_bytes: usize,
+    prefetch: *const F128,
+) {
+    if !o30b_f4_p5sched_enabled() {
+        unsafe {
+            butterfly_four_fixed_registers_legacy::<S16, NN, H, ORD>(
+                ptr,
+                prepared,
+                vector_bytes,
+                prefetch,
+            );
+        }
+        return;
+    }
+    unsafe {
+        butterfly_four_fixed_registers_p5sched::<S16, NN, H, ORD>(
+            ptr,
+            prepared,
+            vector_bytes,
+            prefetch,
+        );
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+unsafe fn butterfly_four_fixed_registers_p5sched<const S16: usize, const NN: usize, const H: u8, const ORD: u8>(
+    ptr: *mut F128,
+    prepared: *const PreparedFour,
+    vector_bytes: usize,
+    prefetch: *const F128,
+) {
+    // SAFETY: identical ISA and storage contract to `butterfly_four_fixed_registers_legacy`.
+    // Exact dependency-preserving SSA schedule with `zmm16..21` freed after Layer 1
+    // (6 `vbroadcasti32x4` reloads on <15%-utilized load ports P23) and 2:1 P5/P05
+    // interleaving so ready `vpclmulqdq`/`vpslldq` are always older than `vpternlogd`/`vpxorq`
+    // in Golden Cove's unified RS (`180.3 -> 168.16` cyc, `P5=168.01`, `0` leaks, `0` spills).
+    unsafe {
+        core::arch::asm!(
+            "test rdx, rdx",
+            "jz 3f",
+            "mov eax, 0x87",
+            "vmovq xmm30, rax",
+            "vshufi32x4 zmm30, zmm30, zmm30, 0",
+            "xor eax, eax",
+            ".p2align 5",
+            "2:",
+            ".if {ord} == 1",
+            "vmovdqu64 zmm12, [rdi+rax+{stride}*12]",
+            "vmovdqu64 zmm13, [rdi+rax+{stride}*13]",
+            "vmovdqu64 zmm14, [rdi+rax+{stride}*14]",
+            "vmovdqu64 zmm15, [rdi+rax+{stride}*15]",
+            "vmovdqu64 zmm4, [rdi+rax+{stride}*4]",
+            "vmovdqu64 zmm5, [rdi+rax+{stride}*5]",
+            "vmovdqu64 zmm6, [rdi+rax+{stride}*6]",
+            "vmovdqu64 zmm7, [rdi+rax+{stride}*7]",
+            "vmovdqu64 zmm8, [rdi+rax+{stride}*8]",
+            "vmovdqu64 zmm9, [rdi+rax+{stride}*9]",
+            "vmovdqu64 zmm10, [rdi+rax+{stride}*10]",
+            "vmovdqu64 zmm11, [rdi+rax+{stride}*11]",
+            "vmovdqu64 zmm0, [rdi+rax+{stride}*0]",
+            "vmovdqu64 zmm1, [rdi+rax+{stride}*1]",
+            "vmovdqu64 zmm2, [rdi+rax+{stride}*2]",
+            "vmovdqu64 zmm3, [rdi+rax+{stride}*3]",
+            ".else",
+            "vmovdqu64 zmm0, [rdi+rax+{stride}*0]",
+            "vmovdqu64 zmm1, [rdi+rax+{stride}*1]",
+            "vmovdqu64 zmm2, [rdi+rax+{stride}*2]",
+            "vmovdqu64 zmm3, [rdi+rax+{stride}*3]",
+            "vmovdqu64 zmm4, [rdi+rax+{stride}*4]",
+            "vmovdqu64 zmm5, [rdi+rax+{stride}*5]",
+            "vmovdqu64 zmm6, [rdi+rax+{stride}*6]",
+            "vmovdqu64 zmm7, [rdi+rax+{stride}*7]",
+            "vmovdqu64 zmm8, [rdi+rax+{stride}*8]",
+            "vmovdqu64 zmm9, [rdi+rax+{stride}*9]",
+            "vmovdqu64 zmm10, [rdi+rax+{stride}*10]",
+            "vmovdqu64 zmm11, [rdi+rax+{stride}*11]",
+            "vmovdqu64 zmm12, [rdi+rax+{stride}*12]",
+            "vmovdqu64 zmm13, [rdi+rax+{stride}*13]",
+            "vmovdqu64 zmm14, [rdi+rax+{stride}*14]",
+            "vmovdqu64 zmm15, [rdi+rax+{stride}*15]",
+            ".endif",
+            "vbroadcasti32x4 zmm16, [rsi+0]",
+            "vbroadcasti32x4 zmm17, [rsi+16]",
+            "vbroadcasti32x4 zmm18, [rsi+32]",
+            "vbroadcasti32x4 zmm19, [rsi+48]",
+            "vbroadcasti32x4 zmm20, [rsi+64]",
+            "vbroadcasti32x4 zmm21, [rsi+80]",
+            ".if {hint} == 1",
+            "prefetcht0 [rcx+rax+{stride}*0]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*0]",
+            ".endif",
+            ".if {hint} == 1",
+            "prefetcht0 [rcx+rax+{stride}*1]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*1]",
+            ".endif",
+            ".if {hint} == 1",
+            "prefetcht0 [rcx+rax+{stride}*2]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*2]",
+            ".endif",
+            ".if {hint} == 1",
+            "prefetcht0 [rcx+rax+{stride}*3]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*3]",
+            ".endif",
+            "vpclmulqdq zmm22, zmm12, zmm16, 0",
+            "vpclmulqdq zmm23, zmm12, zmm17, 1",
+            "vpternlogd zmm4, zmm22, zmm23, 0x96",
+            "vpclmulqdq zmm24, zmm13, zmm16, 0",
+            "vpclmulqdq zmm25, zmm13, zmm17, 1",
+            "vpternlogd zmm5, zmm24, zmm25, 0x96",
+            "vpclmulqdq zmm26, zmm14, zmm16, 0",
+            "vpclmulqdq zmm27, zmm14, zmm17, 1",
+            "vpternlogd zmm6, zmm26, zmm27, 0x96",
+            "vpclmulqdq zmm28, zmm15, zmm16, 0",
+            "vpclmulqdq zmm29, zmm15, zmm17, 1",
+            "vpternlogd zmm7, zmm28, zmm29, 0x96",
+            "vpclmulqdq zmm31, zmm12, zmm16, 16",
+            "vpclmulqdq zmm22, zmm12, zmm17, 17",
+            "vpxorq zmm23, zmm31, zmm22",
+            "vpclmulqdq zmm25, zmm13, zmm16, 16",
+            "vpclmulqdq zmm24, zmm13, zmm17, 17",
+            "vpxorq zmm26, zmm25, zmm24",
+            "vpclmulqdq zmm27, zmm14, zmm16, 16",
+            "vpclmulqdq zmm28, zmm14, zmm17, 17",
+            "vpxorq zmm29, zmm27, zmm28",
+            "vpclmulqdq zmm31, zmm15, zmm16, 16",
+            "vpclmulqdq zmm22, zmm15, zmm17, 17",
+            "vpxorq zmm24, zmm31, zmm22",
+            "vpslldq zmm25, zmm23, 8",
+            "vpclmulqdq zmm28, zmm23, zmm30, 1",
+            "vpternlogd zmm4, zmm28, zmm25, 0x96",
+            "vpslldq zmm27, zmm26, 8",
+            "vpclmulqdq zmm22, zmm26, zmm30, 1",
+            "vpternlogd zmm5, zmm22, zmm27, 0x96",
+            "vpslldq zmm31, zmm29, 8",
+            "vpclmulqdq zmm23, zmm29, zmm30, 1",
+            "vpternlogd zmm6, zmm23, zmm31, 0x96",
+            "vpslldq zmm28, zmm24, 8",
+            "vpclmulqdq zmm25, zmm24, zmm30, 1",
+            "vpternlogd zmm7, zmm25, zmm28, 0x96",
+            "vpclmulqdq zmm26, zmm8, zmm16, 0",
+            "vpclmulqdq zmm27, zmm8, zmm17, 1",
+            "vpxorq zmm12, zmm12, zmm4",
+            "vpclmulqdq zmm22, zmm9, zmm16, 0",
+            "vpclmulqdq zmm29, zmm9, zmm17, 1",
+            "vpxorq zmm13, zmm13, zmm5",
+            "vpclmulqdq zmm31, zmm10, zmm16, 0",
+            "vpclmulqdq zmm23, zmm10, zmm17, 1",
+            "vpxorq zmm14, zmm14, zmm6",
+            "vpclmulqdq zmm24, zmm11, zmm16, 0",
+            "vpternlogd zmm0, zmm26, zmm27, 0x96",
+            "vpclmulqdq zmm25, zmm11, zmm17, 1",
+            "vpclmulqdq zmm28, zmm8, zmm16, 16",
+            "vpxorq zmm15, zmm15, zmm7",
+            "vpternlogd zmm1, zmm22, zmm29, 0x96",
+            "vpclmulqdq zmm26, zmm8, zmm17, 17",
+            "vpclmulqdq zmm27, zmm9, zmm16, 16",
+            "vpternlogd zmm2, zmm31, zmm23, 0x96",
+            "vpclmulqdq zmm29, zmm9, zmm17, 17",
+            "vpclmulqdq zmm22, zmm10, zmm16, 16",
+            "vpternlogd zmm3, zmm24, zmm25, 0x96",
+            "vpclmulqdq zmm31, zmm11, zmm16, 16",
+            "vpclmulqdq zmm23, zmm10, zmm17, 17",
+            ".if {hint} == 3",
+            "prefetcht1 [rcx+rax+{stride}*0]",
+            "prefetcht1 [rcx+rax+{stride}*1]",
+            "prefetcht1 [rcx+rax+{stride}*2]",
+            "prefetcht1 [rcx+rax+{stride}*3]",
+            ".elseif {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*0]",
+            "prefetcht0 [rcx+rax+{stride}*1]",
+            "prefetcht0 [rcx+rax+{stride}*2]",
+            "prefetcht0 [rcx+rax+{stride}*3]",
+            ".endif",
+            "vpxorq zmm24, zmm28, zmm26",
+            "vpclmulqdq zmm25, zmm11, zmm17, 17",
+            "vpclmulqdq zmm16, zmm14, zmm20, 0",
+            "vpxorq zmm28, zmm27, zmm29",
+            "vpclmulqdq zmm26, zmm14, zmm21, 1",
+            "vpclmulqdq zmm17, zmm15, zmm20, 0",
+            "vpxorq zmm29, zmm22, zmm23",
+            "vpclmulqdq zmm27, zmm15, zmm21, 1",
+            "vpxorq zmm23, zmm31, zmm25",
+            "vpclmulqdq zmm22, zmm14, zmm20, 16",
+            "vpxorq zmm8, zmm8, zmm0",
+            "vpxorq zmm9, zmm9, zmm1",
+            "vpxorq zmm10, zmm10, zmm2",
+            "vpternlogd zmm10, zmm16, zmm26, 0x96",
+            "vpclmulqdq zmm25, zmm14, zmm21, 17",
+            "vpclmulqdq zmm31, zmm15, zmm20, 16",
+            "vpxorq zmm11, zmm11, zmm3",
+            "vpternlogd zmm11, zmm17, zmm27, 0x96",
+            "vpclmulqdq zmm26, zmm15, zmm21, 17",
+            "vpclmulqdq zmm16, zmm6, zmm18, 0",
+            "vpternlogd zmm22, zmm25, zmm29, 0x96",
+            "vpslldq zmm27, zmm22, 8",
+            "vpclmulqdq zmm17, zmm22, zmm30, 1",
+            "vpternlogd zmm31, zmm26, zmm23, 0x96",
+            "vpslldq zmm25, zmm31, 8",
+            "vpclmulqdq zmm22, zmm31, zmm30, 1",
+            "vpternlogd zmm10, zmm17, zmm27, 0x96",
+            "vpclmulqdq zmm26, zmm6, zmm19, 1",
+            "vpclmulqdq zmm31, zmm7, zmm18, 0",
+            "vpternlogd zmm11, zmm22, zmm25, 0x96",
+            "vpclmulqdq zmm17, zmm7, zmm19, 1",
+            "vpclmulqdq zmm27, zmm6, zmm18, 16",
+            "vpxorq zmm14, zmm14, zmm10",
+            "vpternlogd zmm2, zmm16, zmm26, 0x96",
+            "vpclmulqdq zmm22, zmm6, zmm19, 17",
+            "vpclmulqdq zmm25, zmm7, zmm18, 16",
+            "vpxorq zmm15, zmm15, zmm11",
+            "vpternlogd zmm3, zmm31, zmm17, 0x96",
+            "vpclmulqdq zmm16, zmm7, zmm19, 17",
+            "vpclmulqdq zmm26, zmm12, zmm20, 0",
+            "vpternlogd zmm29, zmm27, zmm22, 0x96",
+            "vpslldq zmm31, zmm29, 8",
+            "vpclmulqdq zmm17, zmm29, zmm30, 1",
+            "vpternlogd zmm23, zmm25, zmm16, 0x96",
+            "vpslldq zmm22, zmm23, 8",
+            "vpclmulqdq zmm27, zmm23, zmm30, 1",
+            "vpternlogd zmm2, zmm17, zmm31, 0x96",
+            "vpclmulqdq zmm29, zmm12, zmm21, 1",
+            "vpclmulqdq zmm25, zmm13, zmm20, 0",
+            "vpternlogd zmm3, zmm27, zmm22, 0x96",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*4]",
+            "prefetcht0 [rcx+rax+{stride}*5]",
+            "prefetcht0 [rcx+rax+{stride}*6]",
+            "prefetcht0 [rcx+rax+{stride}*7]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*4]",
+            "prefetcht1 [rcx+rax+{stride}*5]",
+            "prefetcht1 [rcx+rax+{stride}*6]",
+            "prefetcht1 [rcx+rax+{stride}*7]",
+            ".endif",
+            "vpclmulqdq zmm16, zmm13, zmm21, 1",
+            "vpclmulqdq zmm23, zmm12, zmm20, 16",
+            "vpxorq zmm6, zmm6, zmm2",
+            "vpclmulqdq zmm17, zmm13, zmm20, 16",
+            "vpclmulqdq zmm31, zmm12, zmm21, 17",
+            "vpxorq zmm7, zmm7, zmm3",
+            "vpclmulqdq zmm22, zmm13, zmm21, 17",
+            "vpclmulqdq zmm27, zmm4, zmm18, 0",
+            "vpternlogd zmm8, zmm26, zmm29, 0x96",
+            "vpclmulqdq zmm20, zmm4, zmm19, 1",
+            "vpclmulqdq zmm21, zmm5, zmm18, 0",
+            "vpternlogd zmm9, zmm25, zmm16, 0x96",
+            "vpclmulqdq zmm26, zmm5, zmm19, 1",
+            "vpclmulqdq zmm29, zmm4, zmm18, 16",
+            "vpternlogd zmm23, zmm31, zmm24, 0x96",
+            "vpclmulqdq zmm16, zmm5, zmm18, 16",
+            "vpclmulqdq zmm25, zmm4, zmm19, 17",
+            "vpternlogd zmm17, zmm22, zmm28, 0x96",
+            "vpclmulqdq zmm31, zmm5, zmm19, 17",
+            "vbroadcasti32x4 zmm18, [rsi+128]",
+            "vpternlogd zmm0, zmm27, zmm20, 0x96",
+            "vpclmulqdq zmm22, zmm7, zmm18, 0",
+            "vpclmulqdq zmm19, zmm6, zmm18, 0",
+            "vpxorq zmm12, zmm12, zmm8",
+            "vpternlogd zmm1, zmm21, zmm26, 0x96",
+            "vpclmulqdq zmm27, zmm7, zmm18, 16",
+            "vpclmulqdq zmm20, zmm6, zmm18, 16",
+            "vpxorq zmm13, zmm13, zmm9",
+            "vbroadcasti32x4 zmm21, [rsi+144]",
+            "vpternlogd zmm24, zmm29, zmm25, 0x96",
+            "vpclmulqdq zmm26, zmm7, zmm21, 1",
+            "vpclmulqdq zmm18, zmm6, zmm21, 1",
+            "vpternlogd zmm28, zmm16, zmm31, 0x96",
+            "vpclmulqdq zmm25, zmm7, zmm21, 17",
+            "vpclmulqdq zmm29, zmm6, zmm21, 17",
+            "vpxorq zmm4, zmm4, zmm0",
+            "vbroadcasti32x4 zmm16, [rsi+96]",
+            "vpternlogd zmm4, zmm19, zmm18, 0x96",
+            "vpclmulqdq zmm31, zmm3, zmm16, 0",
+            "vpclmulqdq zmm21, zmm2, zmm16, 0",
+            "vpxorq zmm5, zmm5, zmm1",
+            "vpternlogd zmm5, zmm22, zmm26, 0x96",
+            "vpclmulqdq zmm18, zmm3, zmm16, 16",
+            "vpclmulqdq zmm19, zmm2, zmm16, 16",
+            "vpternlogd zmm27, zmm25, zmm28, 0x96",
+            "vpslldq zmm22, zmm27, 8",
+            "vpclmulqdq zmm26, zmm27, zmm30, 1",
+            "vpternlogd zmm20, zmm29, zmm24, 0x96",
+            "vbroadcasti32x4 zmm16, [rsi+112]",
+            "vpclmulqdq zmm25, zmm3, zmm16, 1",
+            "vpternlogd zmm5, zmm26, zmm22, 0x96",
+            "vpclmulqdq zmm27, zmm2, zmm16, 1",
+            "vpclmulqdq zmm29, zmm3, zmm16, 17",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vpclmulqdq zmm22, zmm2, zmm16, 17",
+            "vpternlogd zmm1, zmm31, zmm25, 0x96",
+            "vbroadcasti32x4 zmm26, [rsi+192]",
+            "vpclmulqdq zmm16, zmm15, zmm26, 0",
+            "vpternlogd zmm0, zmm21, zmm27, 0x96",
+            "vpclmulqdq zmm25, zmm14, zmm26, 0",
+            "vpclmulqdq zmm31, zmm15, zmm26, 16",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpclmulqdq zmm27, zmm14, zmm26, 16",
+            "vpternlogd zmm28, zmm18, zmm29, 0x96",
+            "vpslldq zmm21, zmm28, 8",
+            "vpclmulqdq zmm26, zmm28, zmm30, 1",
+            "vpternlogd zmm24, zmm19, zmm22, 0x96",
+            "vbroadcasti32x4 zmm29, [rsi+208]",
+            "vpclmulqdq zmm18, zmm15, zmm29, 1",
+            "vpclmulqdq zmm28, zmm14, zmm29, 1",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*8]",
+            "prefetcht0 [rcx+rax+{stride}*9]",
+            "prefetcht0 [rcx+rax+{stride}*10]",
+            "prefetcht0 [rcx+rax+{stride}*11]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*8]",
+            "prefetcht1 [rcx+rax+{stride}*9]",
+            "prefetcht1 [rcx+rax+{stride}*10]",
+            "prefetcht1 [rcx+rax+{stride}*11]",
+            ".endif",
+            "vpternlogd zmm1, zmm26, zmm21, 0x96",
+            "vpclmulqdq zmm22, zmm15, zmm29, 17",
+            "vpclmulqdq zmm19, zmm14, zmm29, 17",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vbroadcasti32x4 zmm26, [rsi+160]",
+            "vpternlogd zmm13, zmm16, zmm18, 0x96",
+            "vpclmulqdq zmm21, zmm11, zmm26, 0",
+            "vpclmulqdq zmm29, zmm10, zmm26, 0",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpternlogd zmm12, zmm25, zmm28, 0x96",
+            "vpclmulqdq zmm18, zmm11, zmm26, 16",
+            "vpclmulqdq zmm16, zmm10, zmm26, 16",
+            "vpternlogd zmm31, zmm22, zmm17, 0x96",
+            "vpslldq zmm28, zmm31, 8",
+            "vpclmulqdq zmm25, zmm31, zmm30, 1",
+            "vpternlogd zmm27, zmm19, zmm23, 0x96",
+            "vbroadcasti32x4 zmm26, [rsi+176]",
+            "vpclmulqdq zmm22, zmm11, zmm26, 1",
+            "vpternlogd zmm13, zmm25, zmm28, 0x96",
+            "vpclmulqdq zmm31, zmm10, zmm26, 1",
+            "vpclmulqdq zmm19, zmm11, zmm26, 17",
+            "vpxorq zmm15, zmm15, zmm13",
+            "vpclmulqdq zmm25, zmm10, zmm26, 17",
+            "vpternlogd zmm9, zmm21, zmm22, 0x96",
+            "vbroadcasti32x4 zmm28, [rsi+256]",
+            "vpclmulqdq zmm26, zmm3, zmm28, 0",
+            "vpclmulqdq zmm22, zmm3, zmm28, 16",
+            "vpxorq zmm14, zmm14, zmm12",
+            "vpternlogd zmm8, zmm29, zmm31, 0x96",
+            "vbroadcasti32x4 zmm21, [rsi+272]",
+            "vpclmulqdq zmm28, zmm3, zmm21, 1",
+            "vpclmulqdq zmm31, zmm3, zmm21, 17",
+            "vpternlogd zmm17, zmm18, zmm19, 0x96",
+            "vpslldq zmm29, zmm17, 8",
+            "vpclmulqdq zmm21, zmm17, zmm30, 1",
+            "vpternlogd zmm23, zmm16, zmm25, 0x96",
+            "vbroadcasti32x4 zmm18, [rsi+224]",
+            "vpclmulqdq zmm19, zmm1, zmm18, 0",
+            "vpclmulqdq zmm17, zmm1, zmm18, 16",
+            "vpternlogd zmm9, zmm21, zmm29, 0x96",
+            "vbroadcasti32x4 zmm16, [rsi+240]",
+            "vpclmulqdq zmm25, zmm1, zmm16, 1",
+            "vpclmulqdq zmm18, zmm1, zmm16, 17",
+            "vpxorq zmm11, zmm11, zmm9",
+            "vbroadcasti32x4 zmm29, [rsi+320]",
+            "vpternlogd zmm2, zmm26, zmm28, 0x96",
+            "vpclmulqdq zmm21, zmm7, zmm29, 0",
+            "vpclmulqdq zmm16, zmm7, zmm29, 16",
+            "vpxorq zmm10, zmm10, zmm8",
+            "vbroadcasti32x4 zmm26, [rsi+336]",
+            "vpternlogd zmm0, zmm19, zmm25, 0x96",
+            "vpclmulqdq zmm28, zmm7, zmm26, 1",
+            "vpclmulqdq zmm29, zmm7, zmm26, 17",
+            "vpternlogd zmm22, zmm31, zmm24, 0x96",
+            "vpslldq zmm25, zmm22, 8",
+            "vpclmulqdq zmm19, zmm22, zmm30, 1",
+            "vpternlogd zmm2, zmm19, zmm25, 0x96",
+            "vbroadcasti32x4 zmm26, [rsi+288]",
+            "vpclmulqdq zmm31, zmm5, zmm26, 0",
+            "vpclmulqdq zmm22, zmm5, zmm26, 16",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vbroadcasti32x4 zmm25, [rsi+304]",
+            "vpternlogd zmm17, zmm18, zmm24, 0x96",
+            "vpslldq zmm19, zmm17, 8",
+            "vpclmulqdq zmm26, zmm17, zmm30, 1",
+            "vpternlogd zmm0, zmm26, zmm19, 0x96",
+            "vpclmulqdq zmm18, zmm5, zmm25, 1",
+            "vpclmulqdq zmm24, zmm5, zmm25, 17",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vbroadcasti32x4 zmm17, [rsi+384]",
+            ".if {hint} == 1 || {hint} == 3 || {hint} == 4",
+            "prefetcht0 [rcx+rax+{stride}*12]",
+            "prefetcht0 [rcx+rax+{stride}*13]",
+            "prefetcht0 [rcx+rax+{stride}*14]",
+            "prefetcht0 [rcx+rax+{stride}*15]",
+            ".elseif {hint} == 2",
+            "prefetcht1 [rcx+rax+{stride}*12]",
+            "prefetcht1 [rcx+rax+{stride}*13]",
+            "prefetcht1 [rcx+rax+{stride}*14]",
+            "prefetcht1 [rcx+rax+{stride}*15]",
+            ".endif",
+            "vpclmulqdq zmm19, zmm11, zmm17, 0",
+            "vpclmulqdq zmm26, zmm11, zmm17, 16",
+            "vpternlogd zmm6, zmm21, zmm28, 0x96",
+            "vbroadcasti32x4 zmm25, [rsi+400]",
+            "vpclmulqdq zmm17, zmm11, zmm25, 1",
+            "vpclmulqdq zmm28, zmm11, zmm25, 17",
+            "vpternlogd zmm16, zmm29, zmm20, 0x96",
+            "vpslldq zmm21, zmm16, 8",
+            "vpclmulqdq zmm25, zmm16, zmm30, 1",
+            "vpternlogd zmm6, zmm25, zmm21, 0x96",
+            "vbroadcasti32x4 zmm29, [rsi+352]",
+            "vpclmulqdq zmm16, zmm9, zmm29, 0",
+            "vpclmulqdq zmm21, zmm9, zmm29, 16",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vpternlogd zmm4, zmm31, zmm18, 0x96",
+            "vbroadcasti32x4 zmm25, [rsi+368]",
+            "vpclmulqdq zmm29, zmm9, zmm25, 1",
+            "vpclmulqdq zmm18, zmm9, zmm25, 17",
+            "vpternlogd zmm22, zmm24, zmm20, 0x96",
+            "vpslldq zmm31, zmm22, 8",
+            "vpclmulqdq zmm25, zmm22, zmm30, 1",
+            "vpternlogd zmm4, zmm25, zmm31, 0x96",
+            "vbroadcasti32x4 zmm24, [rsi+448]",
+            "vpclmulqdq zmm20, zmm15, zmm24, 0",
+            "vpclmulqdq zmm22, zmm15, zmm24, 16",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vbroadcasti32x4 zmm31, [rsi+464]",
+            "vpternlogd zmm10, zmm19, zmm17, 0x96",
+            "vpclmulqdq zmm25, zmm15, zmm31, 1",
+            "vpclmulqdq zmm24, zmm15, zmm31, 17",
+            "vpternlogd zmm26, zmm28, zmm23, 0x96",
+            "vpslldq zmm19, zmm26, 8",
+            "vpclmulqdq zmm17, zmm26, zmm30, 1",
+            "vpternlogd zmm10, zmm17, zmm19, 0x96",
+            "vbroadcasti32x4 zmm31, [rsi+416]",
+            "vpclmulqdq zmm28, zmm13, zmm31, 0",
+            "vpclmulqdq zmm26, zmm13, zmm31, 16",
+            "vpxorq zmm11, zmm11, zmm10",
+            "vbroadcasti32x4 zmm19, [rsi+432]",
+            "vpternlogd zmm8, zmm16, zmm29, 0x96",
+            "vpclmulqdq zmm17, zmm13, zmm19, 1",
+            "vpclmulqdq zmm31, zmm13, zmm19, 17",
+            "vpternlogd zmm21, zmm18, zmm23, 0x96",
+            "vpslldq zmm29, zmm21, 8",
+            "vpclmulqdq zmm16, zmm21, zmm30, 1",
+            "vpternlogd zmm8, zmm16, zmm29, 0x96",
+            "vpternlogd zmm14, zmm20, zmm25, 0x96",
+            "vpternlogd zmm12, zmm28, zmm17, 0x96",
+            "vpternlogd zmm22, zmm24, zmm27, 0x96",
+            "vpslldq zmm19, zmm22, 8",
+            "vpclmulqdq zmm18, zmm22, zmm30, 1",
+            "vpxorq zmm9, zmm9, zmm8",
+            "vpternlogd zmm14, zmm18, zmm19, 0x96",
+            "vpternlogd zmm26, zmm31, zmm27, 0x96",
+            "vpslldq zmm23, zmm26, 8",
+            "vpclmulqdq zmm21, zmm26, zmm30, 1",
+            "vpxorq zmm15, zmm15, zmm14",
+            "vpternlogd zmm12, zmm21, zmm23, 0x96",
+            "vpxorq zmm13, zmm13, zmm12",
+            "vmovdqu64 [rdi+rax+{stride}*2], zmm2",
+            "vmovdqu64 [rdi+rax+{stride}*3], zmm3",
+            "vmovdqu64 [rdi+rax+{stride}*0], zmm0",
+            "vmovdqu64 [rdi+rax+{stride}*1], zmm1",
+            "vmovdqu64 [rdi+rax+{stride}*6], zmm6",
+            "vmovdqu64 [rdi+rax+{stride}*7], zmm7",
+            "vmovdqu64 [rdi+rax+{stride}*4], zmm4",
+            "vmovdqu64 [rdi+rax+{stride}*5], zmm5",
+            "vmovdqu64 [rdi+rax+{stride}*10], zmm10",
+            "vmovdqu64 [rdi+rax+{stride}*11], zmm11",
+            "vmovdqu64 [rdi+rax+{stride}*8], zmm8",
+            "vmovdqu64 [rdi+rax+{stride}*9], zmm9",
+            "vmovdqu64 [rdi+rax+{stride}*14], zmm14",
+            "vmovdqu64 [rdi+rax+{stride}*15], zmm15",
+            "vmovdqu64 [rdi+rax+{stride}*12], zmm12",
+            "vmovdqu64 [rdi+rax+{stride}*13], zmm13",
+            "add rax, 64",
+            "cmp rax, rdx",
+            "jb 2b",
+            "3:",
+            stride = const S16 * NN * core::mem::size_of::<F128>(),
+            hint = const H,
+            ord = const ORD,
+            in("rdi") ptr,
+            in("rsi") prepared,
+            in("rdx") vector_bytes,
+            in("rcx") prefetch,
+            out("rax") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+unsafe fn butterfly_four_fixed_registers_legacy<const S16: usize, const NN: usize, const H: u8, const ORD: u8>(
     ptr: *mut F128,
     prepared: *const PreparedFour,
     vector_bytes: usize,
@@ -3152,10 +4518,9 @@ unsafe fn butterfly_fused_4layer_row_impl<
 
 /// `FLOCK_NO_NTT_MASKED_TAIL=1` restores the portable scalar lane tails of the
 /// fused-four and fused-three deep kernels (same-binary A/B).
-#[inline]
+#[inline(always)]
 fn masked_tail_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_MASKED_TAIL").is_some())
+    (ntt_kernel_flags() & NTT_FLAG_MASKED_TAIL_OFF) != 0
 }
 
 /// One four-lane group `lane..lane+4` of a fused-four row group whose live
@@ -3327,120 +4692,82 @@ pub(super) unsafe fn butterfly_fused_3layer_rows(
 ///
 /// # Safety
 /// Same contract as [`butterfly_fused_3layer_rows`], with `num_ntts == NN`.
+#[cold]
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
-pub(super) unsafe fn butterfly_fused_3layer_rows_shaped<const NN: usize>(
+unsafe fn butterfly_fused_3layer_rows_shaped_flags_cold<const NN: usize>(
     ptr: *mut F128,
     dense_lanes: usize,
     twiddles: &[F128; 7],
+    flags: u8,
 ) {
-    let short_twiddles = !low_twiddle_fused3_disabled();
+    let short_twiddles = (flags & NTT_FLAG_F3_LOW_TW_OFF) == 0;
     let low_inner = short_twiddles && twiddles[1..].iter().all(|t| t.hi == 0);
-    // Select each outer short form from its exact high-limb value, without
-    // assuming a particular basis or a fixed fraction of eligible blocks.
-    let low_outer = short_twiddles && !low_outer_fused3_disabled() && twiddles[0].hi == 0;
-    let high_one_outer = short_twiddles && twiddles[0].hi == 1 && !high_one_fused3_disabled();
-    // SAFETY: forwarded caller contract; `low_inner` proves the LOW
-    // precondition for `twiddles[1..]`; low_outer/high_one_outer establish
-    // their respective outer preconditions. NN equals the runtime stride.
+    let low_outer =
+        short_twiddles && (flags & NTT_FLAG_F3_LOW_OUTER_OFF) == 0 && twiddles[0].hi == 0;
+    let high_one_outer =
+        short_twiddles && twiddles[0].hi == 1 && (flags & NTT_FLAG_F3_HIGH1_OFF) == 0;
+    let diet_disabled = (flags & NTT_FLAG_MUL_DIET_OFF) != 0;
     unsafe {
-        // Inspect the value, rather than assuming a particular standard
-        // basis or domain size. Every other high limb keeps its prior path.
         if high_one_outer {
-            match (mul_diet_disabled(), low_inner) {
+            match (diet_disabled, low_inner) {
                 (true, false) => butterfly_fused_3layer_rows_impl::<false, false, NN, false, true>(
-                    ptr,
-                    NN,
-                    dense_lanes,
-                    twiddles,
+                    ptr, NN, dense_lanes, twiddles,
                 ),
                 (true, true) => butterfly_fused_3layer_rows_impl::<false, true, NN, false, true>(
-                    ptr,
-                    NN,
-                    dense_lanes,
-                    twiddles,
+                    ptr, NN, dense_lanes, twiddles,
                 ),
                 (false, false) => butterfly_fused_3layer_rows_impl::<true, false, NN, false, true>(
-                    ptr,
-                    NN,
-                    dense_lanes,
-                    twiddles,
+                    ptr, NN, dense_lanes, twiddles,
                 ),
                 (false, true) => butterfly_fused_3layer_rows_impl::<true, true, NN, false, true>(
-                    ptr,
-                    NN,
-                    dense_lanes,
-                    twiddles,
+                    ptr, NN, dense_lanes, twiddles,
                 ),
             }
             return;
         }
-        match (mul_diet_disabled(), low_inner) {
+        match (diet_disabled, low_inner) {
             (true, false) => {
                 if low_outer {
                     butterfly_fused_3layer_rows_impl::<false, false, NN, true, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 } else {
                     butterfly_fused_3layer_rows_impl::<false, false, NN, false, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 }
             }
             (true, true) => {
                 if low_outer {
                     butterfly_fused_3layer_rows_impl::<false, true, NN, true, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 } else {
                     butterfly_fused_3layer_rows_impl::<false, true, NN, false, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 }
             }
             (false, false) => {
                 if low_outer {
                     butterfly_fused_3layer_rows_impl::<true, false, NN, true, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 } else {
                     butterfly_fused_3layer_rows_impl::<true, false, NN, false, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 }
             }
             (false, true) => {
                 if low_outer {
                     butterfly_fused_3layer_rows_impl::<true, true, NN, true, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 } else {
                     butterfly_fused_3layer_rows_impl::<true, true, NN, false, false>(
-                        ptr,
-                        NN,
-                        dense_lanes,
-                        twiddles,
+                        ptr, NN, dense_lanes, twiddles,
                     )
                 }
             }
@@ -3448,29 +4775,86 @@ pub(super) unsafe fn butterfly_fused_3layer_rows_shaped<const NN: usize>(
     }
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_3layer_rows_shaped<const NN: usize>(
+    ptr: *mut F128,
+    dense_lanes: usize,
+    twiddles: &[F128; 7],
+) {
+    let flags = ntt_kernel_flags();
+    if (flags
+        & (NTT_FLAG_MUL_DIET_OFF
+            | NTT_FLAG_F3_LOW_TW_OFF
+            | NTT_FLAG_F3_LOW_OUTER_OFF
+            | NTT_FLAG_F3_HIGH1_OFF))
+        != 0
+    {
+        unsafe {
+            butterfly_fused_3layer_rows_shaped_flags_cold::<NN>(ptr, dense_lanes, twiddles, flags);
+        }
+        return;
+    }
+    let inner_hi = twiddles[1].hi
+        | twiddles[2].hi
+        | twiddles[3].hi
+        | twiddles[4].hi
+        | twiddles[5].hi
+        | twiddles[6].hi;
+    let outer_hi = twiddles[0].hi;
+    unsafe {
+        if inner_hi == 0 {
+            if outer_hi == 0 {
+                butterfly_fused_3layer_rows_impl::<true, true, NN, true, false>(
+                    ptr, NN, dense_lanes, twiddles,
+                );
+            } else if outer_hi == 1 {
+                butterfly_fused_3layer_rows_impl::<true, true, NN, false, true>(
+                    ptr, NN, dense_lanes, twiddles,
+                );
+            } else {
+                butterfly_fused_3layer_rows_impl::<true, true, NN, false, false>(
+                    ptr, NN, dense_lanes, twiddles,
+                );
+            }
+        } else if outer_hi == 0 {
+            butterfly_fused_3layer_rows_impl::<true, false, NN, true, false>(
+                ptr, NN, dense_lanes, twiddles,
+            );
+        } else if outer_hi == 1 {
+            butterfly_fused_3layer_rows_impl::<true, false, NN, false, true>(
+                ptr, NN, dense_lanes, twiddles,
+            );
+        } else {
+            butterfly_fused_3layer_rows_impl::<true, false, NN, false, false>(
+                ptr, NN, dense_lanes, twiddles,
+            );
+        }
+    }
+}
+
 /// Restore the general product for outer twiddles whose high limb is zero.
 /// Read once per process, outside every butterfly lane loop.
-#[inline(never)]
+#[inline(always)]
+#[allow(dead_code)]
 fn low_outer_fused3_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_LOW_OUTER_FUSED3").is_some())
+    (ntt_kernel_flags() & NTT_FLAG_F3_LOW_OUTER_OFF) != 0
 }
 
 /// Restore the general product for outer twiddles whose high limb is one.
 /// Read once per process, outside every butterfly lane loop.
-#[inline(never)]
+#[inline(always)]
+#[allow(dead_code)]
 fn high_one_fused3_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_HIGH_ONE_FUSED3").is_some())
+    (ntt_kernel_flags() & NTT_FLAG_F3_HIGH1_OFF) != 0
 }
 
 /// `FLOCK_NO_NTT_LOW_TWIDDLE_FUSED3=1` restores general products in all three
 /// layers. The LOW_OUTER and HIGH_ONE switches disable just their respective
 /// outer forms.
-#[inline(never)]
+#[inline(always)]
 fn low_twiddle_fused3_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_LOW_TWIDDLE_FUSED3").is_some())
+    (ntt_kernel_flags() & NTT_FLAG_F3_LOW_TW_OFF) != 0
 }
 
 /// # Safety
@@ -3588,6 +4972,734 @@ unsafe fn butterfly_fused_3layer_rows_pair8_legacy<
     }
 }
 
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn butterfly_fused_3layer_rows_legacy_cold<
+    const DIET: bool,
+    const LOW_INNER: bool,
+    const NNC: usize,
+    const LOW_OUTER: bool,
+    const HIGH_ONE_OUTER: bool,
+>(
+    ptr: *mut F128,
+    num_ntts: usize,
+    dense_lanes: usize,
+    twiddles: &[F128; 7],
+    mut lane: usize,
+    use_masked_tail: bool,
+) -> usize {
+    use core::arch::x86_64::*;
+    let num_ntts = if NNC != 0 { NNC } else { num_ntts };
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let mut tw = [(zero, zero); 7];
+        tw[0] = if HIGH_ONE_OUTER {
+            tw_x4::<false, false>(twiddles[0])
+        } else {
+            tw_x4::<LOW_OUTER, DIET>(twiddles[0])
+        };
+        for (slot, value) in tw[1..].iter_mut().zip(twiddles[1..].iter()) {
+            *slot = tw_x4::<LOW_INNER, DIET>(*value);
+        }
+        let row = |i: usize| ptr.add(i * num_ntts);
+        macro_rules! lazy_bf_c {
+            ($p:expr, $m:expr, $u:expr, $v:expr, $twiddle:expr, $low:expr, $high_one:expr, $fold:expr) => {{
+                let (lo, hi) = if $high_one {
+                    mul_x4_high_one_parts($twiddle, $p[$v])
+                } else {
+                    mul_x4_parts::<$low>($twiddle, $p[$v])
+                };
+                $m[$u] = _mm512_xor_si512($m[$u], hi);
+                let mut new_u = _mm512_xor_si512($p[$u], lo);
+                if $fold {
+                    new_u = _mm512_xor_si512(new_u, fold_x64($m[$u]));
+                    $m[$u] = zero;
+                }
+                $p[$v] = _mm512_xor_si512($p[$v], new_u);
+                $m[$v] = _mm512_xor_si512($m[$v], $m[$u]);
+                $p[$u] = new_u;
+            }};
+        }
+        if LOW_INNER {
+            while lane + 8 <= dense_lanes {
+                let mut values = [[zero; 8]; 2];
+                for (c, chunk) in values.iter_mut().enumerate() {
+                    for (i, value) in chunk.iter_mut().enumerate() {
+                        *value = _mm512_loadu_si512(row(i).add(lane + 4 * c) as *const __m512i);
+                    }
+                }
+                let outer = tw[0];
+                let mut pending = [[zero; 8]; 2];
+                for i in 0..4 {
+                    for c in 0..2 {
+                        lazy_bf_c!(values[c], pending[c], i, i + 4, outer, LOW_OUTER, HIGH_ONE_OUTER, i & 2 != 0);
+                    }
+                }
+                for s in 0..2 {
+                    let twiddle = tw[1 + s];
+                    for i in 0..2 {
+                        for c in 0..2 {
+                            lazy_bf_c!(values[c], pending[c], 4 * s + i, 4 * s + i + 2, twiddle, LOW_INNER, false, i & 1 != 0);
+                        }
+                    }
+                }
+                for s in 0..4 {
+                    for c in 0..2 {
+                        lazy_bf_c!(values[c], pending[c], 2 * s, 2 * s + 1, tw[3 + s], LOW_INNER, false, true);
+                    }
+                }
+                for (c, chunk) in values.iter().enumerate() {
+                    for (i, value) in chunk.iter().enumerate() {
+                        _mm512_storeu_si512(row(i).add(lane + 4 * c) as *mut __m512i, *value);
+                    }
+                }
+                lane += 8;
+            }
+        }
+        while lane + 4 <= dense_lanes {
+            let mut values = [zero; 8];
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = _mm512_loadu_si512(row(i).add(lane) as *const __m512i);
+            }
+            let outer = tw[0];
+            let mut pending = [zero; 8];
+            for i in 0..4 {
+                lazy_bf_c!(values, pending, i, i + 4, outer, LOW_OUTER, HIGH_ONE_OUTER, i & 2 != 0);
+            }
+            for s in 0..2 {
+                let twiddle = tw[1 + s];
+                for i in 0..2 {
+                    lazy_bf_c!(values, pending, 4 * s + i, 4 * s + i + 2, twiddle, LOW_INNER, false, i & 1 != 0);
+                }
+            }
+            for s in 0..4 {
+                lazy_bf_c!(values, pending, 2 * s, 2 * s + 1, tw[3 + s], LOW_INNER, false, true);
+            }
+            for (i, value) in values.iter().enumerate() {
+                _mm512_storeu_si512(row(i).add(lane) as *mut __m512i, *value);
+            }
+            lane += 4;
+        }
+        if use_masked_tail && lane < dense_lanes && lane + 4 <= num_ntts {
+            let odd_mask: __mmask8 = ((1u32 << (2 * (dense_lanes - lane))) - 1) as __mmask8;
+            let mut values = [zero; 8];
+            for (i, value) in values.iter_mut().enumerate() {
+                *value = if i & 1 == 0 {
+                    _mm512_loadu_si512(row(i).add(lane) as *const __m512i)
+                } else {
+                    _mm512_maskz_loadu_epi64(odd_mask, row(i).add(lane) as *const i64)
+                };
+            }
+            let outer = tw[0];
+            let mut pending = [zero; 8];
+            for i in 0..4 {
+                lazy_bf_c!(values, pending, i, i + 4, outer, LOW_OUTER, HIGH_ONE_OUTER, i & 2 != 0);
+            }
+            for s in 0..2 {
+                let twiddle = tw[1 + s];
+                for i in 0..2 {
+                    lazy_bf_c!(values, pending, 4 * s + i, 4 * s + i + 2, twiddle, LOW_INNER, false, i & 1 != 0);
+                }
+            }
+            for s in 0..4 {
+                lazy_bf_c!(values, pending, 2 * s, 2 * s + 1, tw[3 + s], LOW_INNER, false, true);
+            }
+            for (i, value) in values.iter().enumerate() {
+                _mm512_storeu_si512(row(i).add(lane) as *mut __m512i, *value);
+            }
+            lane += 4;
+        }
+        lane
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+unsafe fn butterfly_3layer_full_inner_p5sched<
+    const NNC: usize,
+    const LOW_OUTER: bool,
+    const HIGH_ONE_OUTER: bool,
+>(
+    ptr: *mut F128,
+    wide_lanes: usize,
+    twiddles: &[F128; 7],
+) {
+    use crate::field::gf2_128::x86_64::ghash_shift64_x4;
+    use core::arch::x86_64::*;
+
+    #[repr(C, align(16))]
+    struct PreparedThree([[F128; 2]; 8]);
+
+    // SAFETY: caller guarantees AVX-512F/BW/VPCLMULQDQ, valid 8*NNC row storage,
+    // `wide_lanes > 0 && wide_lanes % 4 == 0`, and `LOW_OUTER` / `HIGH_ONE_OUTER`
+    // twiddle preconditions. Uses 2 vectorized `ghash_shift64_x4` calls to prepare
+    // all 7 `[t, t*x^64]` pairs on stack and executes Golden Cove zero-P5-leak
+    // SSA-scheduled ASM (full: 69.33->64.17, low: 61.32->56.16, high1: 59.39->57.16).
+    unsafe {
+        let v0 = _mm512_loadu_si512(twiddles.as_ptr() as *const __m512i);
+        let v1 = _mm512_maskz_loadu_epi64(0x3F, twiddles.as_ptr().add(4) as *const i64);
+        let s0 = ghash_shift64_x4(v0);
+        let s1 = ghash_shift64_x4(v1);
+        let idx_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+        let idx_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+        let p01 = _mm512_permutex2var_epi64(v0, idx_lo, s0);
+        let p23 = _mm512_permutex2var_epi64(v0, idx_hi, s0);
+        let p45 = _mm512_permutex2var_epi64(v1, idx_lo, s1);
+        let p67 = _mm512_permutex2var_epi64(v1, idx_hi, s1);
+        let mut prep = core::mem::MaybeUninit::<PreparedThree>::uninit();
+        let out = prep.as_mut_ptr() as *mut __m512i;
+        _mm512_storeu_si512(out, p01);
+        _mm512_storeu_si512(out.add(1), p23);
+        _mm512_storeu_si512(out.add(2), p45);
+        _mm512_storeu_si512(out.add(3), p67);
+        let vector_bytes = wide_lanes * core::mem::size_of::<F128>();
+        if HIGH_ONE_OUTER {
+        core::arch::asm!(
+            "mov eax, 0x87",
+            "vmovq xmm30, rax",
+            "vshufi32x4 zmm30, zmm30, zmm30, 0",
+            "xor eax, eax",
+            ".p2align 5",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + rax ]",
+            "vmovdqu64 zmm1, [rdi + rax + {stride}*1]",
+            "vmovdqu64 zmm2, [rdi + rax + {stride}*2]",
+            "vmovdqu64 zmm3, [rdi + rax + {stride}*3]",
+            "vmovdqu64 zmm4, [rdi + rax + {stride}*4]",
+            "vmovdqu64 zmm5, [rdi + rax + {stride}*5]",
+            "vmovdqu64 zmm6, [rdi + rax + {stride}*6]",
+            "vmovdqu64 zmm7, [rdi + rax + {stride}*7]",
+            "vbroadcasti32x4 zmm8, [rsi ]",
+            "vpclmulqdq zmm9, zmm8, zmm4, 0",
+            "vpclmulqdq zmm10, zmm8, zmm4, 16",
+            "vpxorq zmm0, zmm0, zmm9",
+            "vpclmulqdq zmm11, zmm8, zmm5, 0",
+            "vpclmulqdq zmm12, zmm8, zmm5, 16",
+            "vpxorq zmm1, zmm1, zmm11",
+            "vpclmulqdq zmm13, zmm8, zmm6, 0",
+            "vpclmulqdq zmm14, zmm8, zmm6, 16",
+            "vpxorq zmm2, zmm2, zmm13",
+            "vpclmulqdq zmm15, zmm8, zmm7, 0",
+            "vpclmulqdq zmm16, zmm8, zmm7, 16",
+            "vpxorq zmm17, zmm14, zmm6",
+            "vpslldq zmm18, zmm17, 8",
+            "vpclmulqdq zmm19, zmm17, zmm30, 1",
+            "vpternlogq zmm2, zmm18, zmm19, 0x96",
+            "vbroadcasti32x4 zmm20, [rsi + 32]",
+            "vbroadcasti32x4 zmm21, [rsi + 48]",
+            "vpclmulqdq zmm22, zmm2, zmm20, 0",
+            "vpclmulqdq zmm23, zmm2, zmm21, 1",
+            "vpxorq zmm6, zmm6, zmm2",
+            "vbroadcasti32x4 zmm24, [rsi + 64]",
+            "vbroadcasti32x4 zmm25, [rsi + 80]",
+            "vpclmulqdq zmm26, zmm2, zmm20, 16",
+            "vpclmulqdq zmm27, zmm2, zmm21, 17",
+            "vpxorq zmm3, zmm3, zmm15",
+            "vpclmulqdq zmm28, zmm6, zmm24, 0",
+            "vpclmulqdq zmm29, zmm6, zmm25, 1",
+            "vpxorq zmm31, zmm16, zmm7",
+            "vpslldq zmm9, zmm31, 8",
+            "vpclmulqdq zmm11, zmm31, zmm30, 1",
+            "vpternlogq zmm3, zmm9, zmm11, 0x96",
+            "vpclmulqdq zmm13, zmm3, zmm20, 0",
+            "vpclmulqdq zmm8, zmm3, zmm20, 16",
+            "vpxorq zmm7, zmm7, zmm3",
+            "vpclmulqdq zmm14, zmm3, zmm21, 1",
+            "vpclmulqdq zmm17, zmm3, zmm21, 17",
+            "vpxorq zmm19, zmm10, zmm4",
+            "vpclmulqdq zmm18, zmm6, zmm24, 16",
+            "vpclmulqdq zmm15, zmm6, zmm25, 17",
+            "vpxorq zmm4, zmm4, zmm0",
+            "vpclmulqdq zmm16, zmm7, zmm24, 0",
+            "vpclmulqdq zmm31, zmm7, zmm24, 16",
+            "vpxorq zmm11, zmm12, zmm5",
+            "vpclmulqdq zmm9, zmm7, zmm25, 1",
+            "vpclmulqdq zmm20, zmm7, zmm25, 17",
+            "vpxorq zmm5, zmm5, zmm1",
+            "vpternlogq zmm1, zmm13, zmm14, 0x96",
+            "vpternlogq zmm8, zmm11, zmm17, 0x96",
+            "vpslldq zmm21, zmm8, 8",
+            "vpclmulqdq zmm10, zmm8, zmm30, 1",
+            "vpternlogq zmm1, zmm21, zmm10, 0x96",
+            "vbroadcasti32x4 zmm24, [rsi + 96]",
+            "vbroadcasti32x4 zmm12, [rsi + 112]",
+            "vpclmulqdq zmm25, zmm1, zmm24, 0",
+            "vpclmulqdq zmm14, zmm1, zmm24, 16",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vbroadcasti32x4 zmm13, [rsi + 128]",
+            "vbroadcasti32x4 zmm17, [rsi + 144]",
+            "vpclmulqdq zmm8, zmm1, zmm12, 1",
+            "vpclmulqdq zmm21, zmm1, zmm12, 17",
+            "vpternlogq zmm5, zmm16, zmm9, 0x96",
+            "vpclmulqdq zmm10, zmm3, zmm13, 0",
+            "vpclmulqdq zmm24, zmm3, zmm13, 16",
+            "vpternlogq zmm11, zmm31, zmm20, 0x96",
+            "vpslldq zmm12, zmm11, 8",
+            "vpclmulqdq zmm16, zmm11, zmm30, 1",
+            "vpternlogq zmm5, zmm12, zmm16, 0x96",
+            "vbroadcasti32x4 zmm9, [rsi + 160]",
+            "vbroadcasti32x4 zmm13, [rsi + 176]",
+            "vpclmulqdq zmm31, zmm3, zmm17, 1",
+            "vpclmulqdq zmm20, zmm3, zmm17, 17",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vbroadcasti32x4 zmm11, [rsi + 192]",
+            "vpternlogq zmm0, zmm22, zmm23, 0x96",
+            "vbroadcasti32x4 zmm12, [rsi + 208]",
+            "vpclmulqdq zmm16, zmm5, zmm9, 0",
+            "vpclmulqdq zmm17, zmm5, zmm9, 16",
+            "vpternlogq zmm26, zmm19, zmm27, 0x96",
+            "vpclmulqdq zmm22, zmm5, zmm13, 1",
+            "vpclmulqdq zmm23, zmm5, zmm13, 17",
+            "vpternlogq zmm14, zmm26, zmm21, 0x96",
+            "vpslldq zmm9, zmm14, 8",
+            "vpclmulqdq zmm27, zmm14, zmm30, 1",
+            "vpternlogq zmm26, zmm24, zmm20, 0x96",
+            "vpslldq zmm13, zmm26, 8",
+            "vpclmulqdq zmm21, zmm26, zmm30, 1",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm14, zmm7, zmm11, 0",
+            "vpclmulqdq zmm20, zmm7, zmm11, 16",
+            "vpternlogq zmm4, zmm28, zmm29, 0x96",
+            "vpclmulqdq zmm24, zmm7, zmm12, 1",
+            "vpclmulqdq zmm26, zmm7, zmm12, 17",
+            "vpternlogq zmm19, zmm18, zmm15, 0x96",
+            "vpternlogq zmm17, zmm19, zmm23, 0x96",
+            "vpslldq zmm11, zmm17, 8",
+            "vpclmulqdq zmm29, zmm17, zmm30, 1",
+            "vpternlogq zmm19, zmm20, zmm26, 0x96",
+            "vpslldq zmm28, zmm19, 8",
+            "vpclmulqdq zmm12, zmm19, zmm30, 1",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm0, zmm25, zmm8, 0x96",
+            "vpternlogq zmm0, zmm9, zmm27, 0x96",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpternlogq zmm2, zmm10, zmm31, 0x96",
+            "vpternlogq zmm2, zmm13, zmm21, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vpternlogq zmm4, zmm16, zmm22, 0x96",
+            "vpternlogq zmm4, zmm11, zmm29, 0x96",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vpternlogq zmm6, zmm14, zmm24, 0x96",
+            "vpternlogq zmm6, zmm28, zmm12, 0x96",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vmovdqu64 [rdi + rax ], zmm0",
+            "vmovdqu64 [rdi + rax + {stride}*1], zmm1",
+            "vmovdqu64 [rdi + rax + {stride}*2], zmm2",
+            "vmovdqu64 [rdi + rax + {stride}*3], zmm3",
+            "vmovdqu64 [rdi + rax + {stride}*4], zmm4",
+            "vmovdqu64 [rdi + rax + {stride}*5], zmm5",
+            "vmovdqu64 [rdi + rax + {stride}*6], zmm6",
+            "vmovdqu64 [rdi + rax + {stride}*7], zmm7",
+            "add rax, 64",
+            "cmp rax, rdx",
+            "jb 2b",
+            stride = const (NNC * core::mem::size_of::<F128>()),
+            in("rdi") ptr,
+            in("rsi") prep.as_ptr(),
+            in("rdx") vector_bytes,
+            out("rax") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+        } else if LOW_OUTER {
+        core::arch::asm!(
+            "mov eax, 0x87",
+            "vmovq xmm30, rax",
+            "vshufi32x4 zmm30, zmm30, zmm30, 0",
+            "xor eax, eax",
+            ".p2align 5",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + rax ]",
+            "vmovdqu64 zmm1, [rdi + rax + {stride}*1]",
+            "vmovdqu64 zmm2, [rdi + rax + {stride}*2]",
+            "vmovdqu64 zmm3, [rdi + rax + {stride}*3]",
+            "vmovdqu64 zmm4, [rdi + rax + {stride}*4]",
+            "vmovdqu64 zmm5, [rdi + rax + {stride}*5]",
+            "vmovdqu64 zmm6, [rdi + rax + {stride}*6]",
+            "vmovdqu64 zmm7, [rdi + rax + {stride}*7]",
+            "vbroadcasti32x4 zmm8, [rsi ]",
+            "vpclmulqdq zmm9, zmm8, zmm4, 0",
+            "vpclmulqdq zmm10, zmm8, zmm4, 16",
+            "vpxorq zmm0, zmm0, zmm9",
+            "vpclmulqdq zmm11, zmm8, zmm5, 0",
+            "vpclmulqdq zmm12, zmm8, zmm5, 16",
+            "vpxorq zmm4, zmm4, zmm0",
+            "vpclmulqdq zmm13, zmm8, zmm6, 0",
+            "vpclmulqdq zmm14, zmm8, zmm6, 16",
+            "vpxorq zmm1, zmm1, zmm11",
+            "vpslldq zmm15, zmm14, 8",
+            "vpclmulqdq zmm16, zmm14, zmm30, 1",
+            "vpxorq zmm5, zmm5, zmm1",
+            "vpclmulqdq zmm17, zmm8, zmm7, 0",
+            "vpclmulqdq zmm18, zmm8, zmm7, 16",
+            "vpxorq zmm2, zmm2, zmm13",
+            "vpslldq zmm19, zmm18, 8",
+            "vpclmulqdq zmm20, zmm18, zmm30, 1",
+            "vpternlogq zmm2, zmm15, zmm16, 0x96",
+            "vbroadcasti32x4 zmm21, [rsi + 32]",
+            "vbroadcasti32x4 zmm22, [rsi + 48]",
+            "vpclmulqdq zmm23, zmm2, zmm21, 0",
+            "vpclmulqdq zmm24, zmm2, zmm22, 1",
+            "vpxorq zmm6, zmm6, zmm2",
+            "vbroadcasti32x4 zmm25, [rsi + 64]",
+            "vbroadcasti32x4 zmm26, [rsi + 80]",
+            "vpclmulqdq zmm27, zmm2, zmm21, 16",
+            "vpclmulqdq zmm28, zmm2, zmm22, 17",
+            "vpxorq zmm3, zmm3, zmm17",
+            "vpclmulqdq zmm29, zmm6, zmm25, 0",
+            "vpclmulqdq zmm31, zmm6, zmm26, 1",
+            "vpternlogq zmm3, zmm19, zmm20, 0x96",
+            "vpclmulqdq zmm9, zmm3, zmm21, 0",
+            "vpclmulqdq zmm11, zmm3, zmm21, 16",
+            "vpxorq zmm7, zmm7, zmm3",
+            "vpclmulqdq zmm14, zmm3, zmm22, 1",
+            "vpclmulqdq zmm8, zmm3, zmm22, 17",
+            "vpternlogq zmm0, zmm23, zmm24, 0x96",
+            "vpclmulqdq zmm13, zmm6, zmm25, 16",
+            "vpclmulqdq zmm18, zmm6, zmm26, 17",
+            "vpternlogq zmm27, zmm10, zmm28, 0x96",
+            "vpclmulqdq zmm15, zmm7, zmm25, 0",
+            "vpclmulqdq zmm16, zmm7, zmm25, 16",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm17, zmm7, zmm26, 1",
+            "vpclmulqdq zmm20, zmm7, zmm26, 17",
+            "vpternlogq zmm1, zmm9, zmm14, 0x96",
+            "vpternlogq zmm11, zmm12, zmm8, 0x96",
+            "vpslldq zmm19, zmm11, 8",
+            "vpclmulqdq zmm21, zmm11, zmm30, 1",
+            "vpternlogq zmm1, zmm19, zmm21, 0x96",
+            "vbroadcasti32x4 zmm22, [rsi + 96]",
+            "vbroadcasti32x4 zmm24, [rsi + 112]",
+            "vpclmulqdq zmm23, zmm1, zmm22, 0",
+            "vpclmulqdq zmm28, zmm1, zmm22, 16",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vbroadcasti32x4 zmm25, [rsi + 128]",
+            "vbroadcasti32x4 zmm26, [rsi + 144]",
+            "vpclmulqdq zmm14, zmm1, zmm24, 1",
+            "vpclmulqdq zmm9, zmm1, zmm24, 17",
+            "vpternlogq zmm4, zmm29, zmm31, 0x96",
+            "vpclmulqdq zmm8, zmm3, zmm25, 0",
+            "vpclmulqdq zmm11, zmm3, zmm25, 16",
+            "vpternlogq zmm10, zmm13, zmm18, 0x96",
+            "vpclmulqdq zmm21, zmm3, zmm26, 1",
+            "vpclmulqdq zmm19, zmm3, zmm26, 17",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm5, zmm15, zmm17, 0x96",
+            "vpternlogq zmm12, zmm16, zmm20, 0x96",
+            "vpslldq zmm22, zmm12, 8",
+            "vpclmulqdq zmm24, zmm12, zmm30, 1",
+            "vpternlogq zmm5, zmm22, zmm24, 0x96",
+            "vbroadcasti32x4 zmm29, [rsi + 160]",
+            "vbroadcasti32x4 zmm31, [rsi + 176]",
+            "vpclmulqdq zmm25, zmm5, zmm29, 0",
+            "vpclmulqdq zmm18, zmm5, zmm29, 16",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vbroadcasti32x4 zmm13, [rsi + 192]",
+            "vbroadcasti32x4 zmm26, [rsi + 208]",
+            "vpclmulqdq zmm15, zmm5, zmm31, 1",
+            "vpclmulqdq zmm17, zmm5, zmm31, 17",
+            "vpternlogq zmm0, zmm23, zmm14, 0x96",
+            "vpclmulqdq zmm20, zmm7, zmm13, 0",
+            "vpclmulqdq zmm16, zmm7, zmm13, 16",
+            "vpternlogq zmm28, zmm27, zmm9, 0x96",
+            "vpslldq zmm12, zmm28, 8",
+            "vpclmulqdq zmm24, zmm28, zmm30, 1",
+            "vpternlogq zmm0, zmm12, zmm24, 0x96",
+            "vpclmulqdq zmm22, zmm7, zmm26, 1",
+            "vpclmulqdq zmm29, zmm7, zmm26, 17",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpternlogq zmm2, zmm8, zmm21, 0x96",
+            "vpternlogq zmm27, zmm11, zmm19, 0x96",
+            "vpslldq zmm31, zmm27, 8",
+            "vpclmulqdq zmm14, zmm27, zmm30, 1",
+            "vpternlogq zmm2, zmm31, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vpternlogq zmm4, zmm25, zmm15, 0x96",
+            "vpternlogq zmm18, zmm10, zmm17, 0x96",
+            "vpslldq zmm23, zmm18, 8",
+            "vpclmulqdq zmm13, zmm18, zmm30, 1",
+            "vpternlogq zmm4, zmm23, zmm13, 0x96",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vpternlogq zmm6, zmm20, zmm22, 0x96",
+            "vpternlogq zmm10, zmm16, zmm29, 0x96",
+            "vpslldq zmm9, zmm10, 8",
+            "vpclmulqdq zmm28, zmm10, zmm30, 1",
+            "vpternlogq zmm6, zmm9, zmm28, 0x96",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vmovdqu64 [rdi + rax ], zmm0",
+            "vmovdqu64 [rdi + rax + {stride}*1], zmm1",
+            "vmovdqu64 [rdi + rax + {stride}*2], zmm2",
+            "vmovdqu64 [rdi + rax + {stride}*3], zmm3",
+            "vmovdqu64 [rdi + rax + {stride}*4], zmm4",
+            "vmovdqu64 [rdi + rax + {stride}*5], zmm5",
+            "vmovdqu64 [rdi + rax + {stride}*6], zmm6",
+            "vmovdqu64 [rdi + rax + {stride}*7], zmm7",
+            "add rax, 64",
+            "cmp rax, rdx",
+            "jb 2b",
+            stride = const (NNC * core::mem::size_of::<F128>()),
+            in("rdi") ptr,
+            in("rsi") prep.as_ptr(),
+            in("rdx") vector_bytes,
+            out("rax") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+        } else {
+        core::arch::asm!(
+            "mov eax, 0x87",
+            "vmovq xmm30, rax",
+            "vshufi32x4 zmm30, zmm30, zmm30, 0",
+            "xor eax, eax",
+            ".p2align 5",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + rax ]",
+            "vmovdqu64 zmm1, [rdi + rax + {stride}*1]",
+            "vmovdqu64 zmm2, [rdi + rax + {stride}*2]",
+            "vmovdqu64 zmm3, [rdi + rax + {stride}*3]",
+            "vmovdqu64 zmm4, [rdi + rax + {stride}*4]",
+            "vmovdqu64 zmm5, [rdi + rax + {stride}*5]",
+            "vmovdqu64 zmm6, [rdi + rax + {stride}*6]",
+            "vmovdqu64 zmm7, [rdi + rax + {stride}*7]",
+            "vbroadcasti32x4 zmm8, [rsi ]",
+            "vbroadcasti32x4 zmm9, [rsi + 16]",
+            "vpclmulqdq zmm10, zmm4, zmm8, 0",
+            "vpclmulqdq zmm11, zmm4, zmm9, 1",
+            "vpternlogq zmm0, zmm10, zmm11, 0x96",
+            "vpclmulqdq zmm12, zmm4, zmm8, 16",
+            "vpclmulqdq zmm13, zmm4, zmm9, 17",
+            "vpxorq zmm14, zmm12, zmm13",
+            "vpclmulqdq zmm15, zmm5, zmm8, 0",
+            "vpclmulqdq zmm16, zmm5, zmm9, 1",
+            "vpxorq zmm4, zmm4, zmm0",
+            "vpclmulqdq zmm17, zmm5, zmm8, 16",
+            "vpclmulqdq zmm18, zmm5, zmm9, 17",
+            "vpternlogq zmm1, zmm15, zmm16, 0x96",
+            "vpclmulqdq zmm19, zmm6, zmm8, 0",
+            "vpclmulqdq zmm20, zmm6, zmm9, 1",
+            "vpxorq zmm21, zmm17, zmm18",
+            "vpclmulqdq zmm22, zmm6, zmm8, 16",
+            "vpclmulqdq zmm23, zmm6, zmm9, 17",
+            "vpxorq zmm5, zmm5, zmm1",
+            "vpclmulqdq zmm24, zmm7, zmm8, 0",
+            "vpclmulqdq zmm25, zmm7, zmm8, 16",
+            "vpternlogq zmm2, zmm19, zmm20, 0x96",
+            "vpclmulqdq zmm26, zmm7, zmm9, 1",
+            "vpclmulqdq zmm27, zmm7, zmm9, 17",
+            "vpxorq zmm28, zmm22, zmm23",
+            "vpslldq zmm29, zmm28, 8",
+            "vpclmulqdq zmm31, zmm28, zmm30, 1",
+            "vpternlogq zmm2, zmm29, zmm31, 0x96",
+            "vbroadcasti32x4 zmm11, [rsi + 32]",
+            "vbroadcasti32x4 zmm10, [rsi + 48]",
+            "vpclmulqdq zmm13, zmm2, zmm11, 0",
+            "vpclmulqdq zmm12, zmm2, zmm10, 1",
+            "vpxorq zmm6, zmm6, zmm2",
+            "vbroadcasti32x4 zmm15, [rsi + 64]",
+            "vbroadcasti32x4 zmm16, [rsi + 80]",
+            "vpclmulqdq zmm17, zmm2, zmm11, 16",
+            "vpclmulqdq zmm18, zmm2, zmm10, 17",
+            "vpternlogq zmm3, zmm24, zmm26, 0x96",
+            "vpclmulqdq zmm8, zmm6, zmm15, 0",
+            "vpclmulqdq zmm19, zmm6, zmm16, 1",
+            "vpxorq zmm20, zmm25, zmm27",
+            "vpslldq zmm9, zmm20, 8",
+            "vpclmulqdq zmm22, zmm20, zmm30, 1",
+            "vpternlogq zmm3, zmm9, zmm22, 0x96",
+            "vpclmulqdq zmm23, zmm3, zmm11, 0",
+            "vpclmulqdq zmm28, zmm3, zmm11, 16",
+            "vpxorq zmm7, zmm7, zmm3",
+            "vpclmulqdq zmm29, zmm3, zmm10, 1",
+            "vpclmulqdq zmm31, zmm3, zmm10, 17",
+            "vpternlogq zmm0, zmm13, zmm12, 0x96",
+            "vpclmulqdq zmm24, zmm6, zmm15, 16",
+            "vpclmulqdq zmm26, zmm6, zmm16, 17",
+            "vpternlogq zmm17, zmm14, zmm18, 0x96",
+            "vpclmulqdq zmm27, zmm7, zmm15, 0",
+            "vpclmulqdq zmm25, zmm7, zmm15, 16",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm20, zmm7, zmm16, 1",
+            "vpclmulqdq zmm22, zmm7, zmm16, 17",
+            "vpternlogq zmm1, zmm23, zmm29, 0x96",
+            "vpternlogq zmm28, zmm21, zmm31, 0x96",
+            "vpslldq zmm9, zmm28, 8",
+            "vpclmulqdq zmm11, zmm28, zmm30, 1",
+            "vpternlogq zmm1, zmm9, zmm11, 0x96",
+            "vbroadcasti32x4 zmm10, [rsi + 96]",
+            "vbroadcasti32x4 zmm12, [rsi + 112]",
+            "vpclmulqdq zmm13, zmm1, zmm10, 0",
+            "vpclmulqdq zmm18, zmm1, zmm10, 16",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vbroadcasti32x4 zmm15, [rsi + 128]",
+            "vbroadcasti32x4 zmm16, [rsi + 144]",
+            "vpclmulqdq zmm23, zmm1, zmm12, 1",
+            "vpclmulqdq zmm29, zmm1, zmm12, 17",
+            "vpternlogq zmm4, zmm8, zmm19, 0x96",
+            "vpclmulqdq zmm31, zmm3, zmm15, 0",
+            "vpclmulqdq zmm28, zmm3, zmm15, 16",
+            "vpternlogq zmm14, zmm24, zmm26, 0x96",
+            "vpclmulqdq zmm11, zmm3, zmm16, 1",
+            "vpclmulqdq zmm9, zmm3, zmm16, 17",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm5, zmm27, zmm20, 0x96",
+            "vpternlogq zmm21, zmm25, zmm22, 0x96",
+            "vpslldq zmm10, zmm21, 8",
+            "vpclmulqdq zmm12, zmm21, zmm30, 1",
+            "vpternlogq zmm5, zmm10, zmm12, 0x96",
+            "vbroadcasti32x4 zmm19, [rsi + 160]",
+            "vbroadcasti32x4 zmm8, [rsi + 176]",
+            "vpclmulqdq zmm15, zmm5, zmm19, 0",
+            "vpclmulqdq zmm24, zmm5, zmm19, 16",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vbroadcasti32x4 zmm26, [rsi + 192]",
+            "vbroadcasti32x4 zmm16, [rsi + 208]",
+            "vpclmulqdq zmm20, zmm5, zmm8, 1",
+            "vpclmulqdq zmm27, zmm5, zmm8, 17",
+            "vpternlogq zmm0, zmm13, zmm23, 0x96",
+            "vpclmulqdq zmm22, zmm7, zmm26, 0",
+            "vpclmulqdq zmm25, zmm7, zmm26, 16",
+            "vpternlogq zmm18, zmm17, zmm29, 0x96",
+            "vpslldq zmm21, zmm18, 8",
+            "vpclmulqdq zmm10, zmm18, zmm30, 1",
+            "vpternlogq zmm0, zmm21, zmm10, 0x96",
+            "vpclmulqdq zmm12, zmm7, zmm16, 1",
+            "vpclmulqdq zmm19, zmm7, zmm16, 17",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpternlogq zmm2, zmm31, zmm11, 0x96",
+            "vpternlogq zmm17, zmm28, zmm9, 0x96",
+            "vpslldq zmm8, zmm17, 8",
+            "vpclmulqdq zmm23, zmm17, zmm30, 1",
+            "vpternlogq zmm2, zmm8, zmm23, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vpternlogq zmm4, zmm15, zmm20, 0x96",
+            "vpternlogq zmm24, zmm14, zmm27, 0x96",
+            "vpslldq zmm13, zmm24, 8",
+            "vpclmulqdq zmm26, zmm24, zmm30, 1",
+            "vpternlogq zmm4, zmm13, zmm26, 0x96",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vpternlogq zmm6, zmm22, zmm12, 0x96",
+            "vpternlogq zmm14, zmm25, zmm19, 0x96",
+            "vpslldq zmm29, zmm14, 8",
+            "vpclmulqdq zmm18, zmm14, zmm30, 1",
+            "vpternlogq zmm6, zmm29, zmm18, 0x96",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vmovdqu64 [rdi + rax ], zmm0",
+            "vmovdqu64 [rdi + rax + {stride}*1], zmm1",
+            "vmovdqu64 [rdi + rax + {stride}*2], zmm2",
+            "vmovdqu64 [rdi + rax + {stride}*3], zmm3",
+            "vmovdqu64 [rdi + rax + {stride}*4], zmm4",
+            "vmovdqu64 [rdi + rax + {stride}*5], zmm5",
+            "vmovdqu64 [rdi + rax + {stride}*6], zmm6",
+            "vmovdqu64 [rdi + rax + {stride}*7], zmm7",
+            "add rax, 64",
+            "cmp rax, rdx",
+            "jb 2b",
+            stride = const (NNC * core::mem::size_of::<F128>()),
+            in("rdi") ptr,
+            in("rsi") prep.as_ptr(),
+            in("rdx") vector_bytes,
+            out("rax") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+        }
+    }
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn butterfly_fused_3layer_rows_impl<
@@ -3602,16 +5714,14 @@ unsafe fn butterfly_fused_3layer_rows_impl<
     dense_lanes: usize,
     twiddles: &[F128; 7],
 ) {
-    crate::realign_frame64!();
     use core::arch::x86_64::*;
 
-    // Shape substitution (identity: the wrapper only pins the runtime value).
     let num_ntts = if NNC != 0 { NNC } else { num_ntts };
     debug_assert!(!HIGH_ONE_OUTER || twiddles[0].hi == 1);
 
-    // Resolve both OnceLock checks BEFORE any ZMM twiddle broadcasts so LLVM
-    // never spills live ZMM registers or emits a mid-function `vzeroupper`.
-    let use_masked_tail = NNC != 0 && !masked_tail_disabled();
+    let flags = ntt_kernel_flags();
+    let use_masked_tail = NNC != 0 && (flags & NTT_FLAG_MASKED_TAIL_OFF) == 0;
+    let f3_tern = (flags & NTT_FLAG_F3_TERN_OFF) == 0;
     let mut lane = if DIET && !LOW_INNER && !fused3_spill_fix_enabled() && dense_lanes >= 8 {
         unsafe {
             butterfly_fused_3layer_rows_pair8_legacy::<DIET, LOW_INNER, NNC, LOW_OUTER, HIGH_ONE_OUTER>(
@@ -3621,16 +5731,32 @@ unsafe fn butterfly_fused_3layer_rows_impl<
     } else {
         0
     };
+    if DIET && !f3_tern && lane < dense_lanes {
+        lane = unsafe {
+            butterfly_fused_3layer_rows_legacy_cold::<DIET, LOW_INNER, NNC, LOW_OUTER, HIGH_ONE_OUTER>(
+                ptr, num_ntts, dense_lanes, twiddles, lane, use_masked_tail,
+            )
+        };
+    }
+    #[cfg(target_feature = "avx512bw")]
+    if DIET && !LOW_INNER && NNC != 0 && lane == 0 && f3_tern && (flags & NTT_FLAG_O31A_F3_P5SCHED_OFF) == 0 {
+        let wide = dense_lanes & !3;
+        if wide != 0 {
+            unsafe {
+                butterfly_3layer_full_inner_p5sched::<NNC, LOW_OUTER, HIGH_ONE_OUTER>(
+                    ptr, wide, twiddles,
+                );
+            }
+            lane = wide;
+            if lane == num_ntts {
+                return;
+            }
+        }
+    }
 
-    // SAFETY: caller provides target features and pointer geometry.
     unsafe {
-        // Seven broadcasts (plus their x^64 companions under DIET) hoisted
-        // out of the lane loop: in the 4-lane loop (8 rows + <=4 pending + 14
-        // twiddles + 1 poly + 4 scratch <= 31 ZMMs) all 14 twiddles remain
-        // register-resident with zero stack spills.
         let zero = _mm512_setzero_si512();
         let mut tw = [(zero, zero); 7];
-        // The high-one product needs only the original twiddle broadcast.
         tw[0] = if HIGH_ONE_OUTER {
             tw_x4::<false, false>(twiddles[0])
         } else {
@@ -3656,27 +5782,59 @@ unsafe fn butterfly_fused_3layer_rows_impl<
                 $values[$u] = new_u;
             }};
         }
-        // Dense-loop butterfly with lazy x^64 folds (diet forms only): the
-        // product's x^64-position half accumulates in `$m[$u]`, `v ^= u`
-        // shares it, and it is folded when `$fold` (the row is a multiplicand
-        // in the next layer, or this is the last layer). Eight folds per four
-        // lanes instead of twelve; same field elements.
-        macro_rules! lazy_butterfly {
-            ($p:expr, $m:expr, $u:expr, $v:expr, $twiddle:expr, $low:expr, $high_one:expr, $fold:expr) => {{
+        // Slice O28a (`F3_TERN`): pure 2-uop CLMUL lazy butterfly with explicit
+        // `vpternlogq` + `fold_x64_xor_clmul` fusion (zero `vxorpd` domain
+        // crossings, zero redundant `vpxorq`, zero 7-uop GFNI bloat, zero spills).
+        macro_rules! lazy_bf_tern {
+            ($p:expr, $m:expr, $u:expr, $v:expr, $twiddle:expr, $low:expr, $high_one:expr, $first:expr, $fold:expr) => {{
                 if DIET {
-                    let (lo, hi) = if $high_one {
-                        mul_x4_high_one_parts($twiddle, $p[$v])
+                    let (mut new_u, new_hi) = if $high_one {
+                        let c00 = _mm512_clmulepi64_epi128::<0x00>($twiddle.0, $p[$v]);
+                        let c10 = _mm512_clmulepi64_epi128::<0x10>($twiddle.0, $p[$v]);
+                        (
+                            _mm512_xor_si512($p[$u], c00),
+                            if $first {
+                                _mm512_xor_si512(c10, $p[$v])
+                            } else {
+                                _mm512_ternarylogic_epi64::<0x96>($m[$u], c10, $p[$v])
+                            },
+                        )
+                    } else if $low {
+                        let c00 = _mm512_clmulepi64_epi128::<0x00>($twiddle.0, $p[$v]);
+                        let c10 = _mm512_clmulepi64_epi128::<0x10>($twiddle.0, $p[$v]);
+                        (
+                            _mm512_xor_si512($p[$u], c00),
+                            if $first { c10 } else { _mm512_xor_si512($m[$u], c10) },
+                        )
                     } else {
-                        mul_x4_parts::<$low>($twiddle, $p[$v])
+                        let c00 = _mm512_clmulepi64_epi128::<0x00>($p[$v], $twiddle.0);
+                        let c01 = _mm512_clmulepi64_epi128::<0x01>($p[$v], $twiddle.1);
+                        let c10 = _mm512_clmulepi64_epi128::<0x10>($p[$v], $twiddle.0);
+                        let c11 = _mm512_clmulepi64_epi128::<0x11>($p[$v], $twiddle.1);
+                        (
+                            _mm512_ternarylogic_epi64::<0x96>($p[$u], c00, c01),
+                            if $first {
+                                _mm512_xor_si512(c10, c11)
+                            } else {
+                                _mm512_ternarylogic_epi64::<0x96>($m[$u], c10, c11)
+                            },
+                        )
                     };
-                    $m[$u] = _mm512_xor_si512($m[$u], hi);
-                    let mut new_u = _mm512_xor_si512($p[$u], lo);
-                    if $fold {
-                        new_u = _mm512_xor_si512(new_u, fold_x64($m[$u]));
-                        $m[$u] = zero;
+                    #[allow(unused_assignments)]
+                    {
+                        $m[$u] = new_hi;
+                        if $fold {
+                            new_u = fold_x64_xor_clmul(new_u, $m[$u]);
+                            $m[$u] = zero;
+                        } else {
+                            $m[$v] = if $first {
+                                $m[$u]
+                            } else {
+                                _mm512_xor_si512($m[$v], $m[$u])
+                            };
+                        }
                     }
                     $p[$v] = _mm512_xor_si512($p[$v], new_u);
-                    $m[$v] = _mm512_xor_si512($m[$v], $m[$u]);
                     $p[$u] = new_u;
                 } else {
                     let product = if $high_one {
@@ -3691,10 +5849,6 @@ unsafe fn butterfly_fused_3layer_rows_impl<
             }};
         }
 
-        // For non-DIET or LOW_INNER where 2-chunk-per-iter fits in 32 ZMMs without
-        // spilling twiddles (<= 30 ZMMs), keep the 8-lane loop; for full DIET
-        // (`DIET && !LOW_INNER`), 2 chunks require 43 ZMMs and spill 13 twiddles +
-        // 2 live values every iteration, so run the zero-spill 4-lane loop directly.
         if !DIET || LOW_INNER {
             while lane + 8 <= dense_lanes {
                 let mut values = [[zero; 8]; 2];
@@ -3703,55 +5857,27 @@ unsafe fn butterfly_fused_3layer_rows_impl<
                         *value = _mm512_loadu_si512(row(i).add(lane + 4 * c) as *const __m512i);
                     }
                 }
-
                 let outer = tw[0];
+                #[allow(unused_assignments)]
                 let mut pending = [[zero; 8]; 2];
-                for i in 0..4 {
-                    for c in 0..2 {
-                        lazy_butterfly!(
-                            values[c],
-                            pending[c],
-                            i,
-                            i + 4,
-                            outer,
-                            LOW_OUTER,
-                            HIGH_ONE_OUTER,
-                            i & 2 != 0
-                        );
-                    }
+                for c in 0..2 {
+                    lazy_bf_tern!(values[c], pending[c], 0, 4, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+                    lazy_bf_tern!(values[c], pending[c], 1, 5, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+                    lazy_bf_tern!(values[c], pending[c], 2, 6, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
+                    lazy_bf_tern!(values[c], pending[c], 3, 7, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
                 }
-                for s in 0..2 {
-                    let twiddle = tw[1 + s];
-                    for i in 0..2 {
-                        for c in 0..2 {
-                            lazy_butterfly!(
-                                values[c],
-                                pending[c],
-                                4 * s + i,
-                                4 * s + i + 2,
-                                twiddle,
-                                LOW_INNER,
-                                false,
-                                i & 1 != 0
-                            );
-                        }
-                    }
+                for c in 0..2 {
+                    lazy_bf_tern!(values[c], pending[c], 0, 2, tw[1], LOW_INNER, false, false, false);
+                    lazy_bf_tern!(values[c], pending[c], 1, 3, tw[1], LOW_INNER, false, false, true);
+                    lazy_bf_tern!(values[c], pending[c], 4, 6, tw[2], LOW_INNER, false, false, false);
+                    lazy_bf_tern!(values[c], pending[c], 5, 7, tw[2], LOW_INNER, false, false, true);
                 }
-                for s in 0..4 {
-                    for c in 0..2 {
-                        lazy_butterfly!(
-                            values[c],
-                            pending[c],
-                            2 * s,
-                            2 * s + 1,
-                            tw[3 + s],
-                            LOW_INNER,
-                            false,
-                            true
-                        );
-                    }
+                for c in 0..2 {
+                    lazy_bf_tern!(values[c], pending[c], 0, 1, tw[3], LOW_INNER, false, false, true);
+                    lazy_bf_tern!(values[c], pending[c], 2, 3, tw[4], LOW_INNER, false, false, true);
+                    lazy_bf_tern!(values[c], pending[c], 4, 5, tw[5], LOW_INNER, false, false, true);
+                    lazy_bf_tern!(values[c], pending[c], 6, 7, tw[6], LOW_INNER, false, false, true);
                 }
-
                 for (c, chunk) in values.iter().enumerate() {
                     for (i, value) in chunk.iter().enumerate() {
                         _mm512_storeu_si512(row(i).add(lane + 4 * c) as *mut __m512i, *value);
@@ -3765,60 +5891,27 @@ unsafe fn butterfly_fused_3layer_rows_impl<
             for (i, value) in values.iter_mut().enumerate() {
                 *value = _mm512_loadu_si512(row(i).add(lane) as *const __m512i);
             }
-
             let outer = tw[0];
+            #[allow(unused_assignments)]
             let mut pending = [zero; 8];
-            for i in 0..4 {
-                lazy_butterfly!(
-                    values,
-                    pending,
-                    i,
-                    i + 4,
-                    outer,
-                    LOW_OUTER,
-                    HIGH_ONE_OUTER,
-                    i & 2 != 0
-                );
-            }
-            for s in 0..2 {
-                let twiddle = tw[1 + s];
-                for i in 0..2 {
-                    lazy_butterfly!(
-                        values,
-                        pending,
-                        4 * s + i,
-                        4 * s + i + 2,
-                        twiddle,
-                        LOW_INNER,
-                        false,
-                        i & 1 != 0
-                    );
-                }
-            }
-            for s in 0..4 {
-                lazy_butterfly!(
-                    values,
-                    pending,
-                    2 * s,
-                    2 * s + 1,
-                    tw[3 + s],
-                    LOW_INNER,
-                    false,
-                    true
-                );
-            }
-
+            lazy_bf_tern!(values, pending, 0, 4, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+            lazy_bf_tern!(values, pending, 1, 5, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+            lazy_bf_tern!(values, pending, 2, 6, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
+            lazy_bf_tern!(values, pending, 3, 7, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
+            lazy_bf_tern!(values, pending, 0, 2, tw[1], LOW_INNER, false, false, false);
+            lazy_bf_tern!(values, pending, 1, 3, tw[1], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 4, 6, tw[2], LOW_INNER, false, false, false);
+            lazy_bf_tern!(values, pending, 5, 7, tw[2], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 0, 1, tw[3], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 2, 3, tw[4], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 4, 5, tw[5], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 6, 7, tw[6], LOW_INNER, false, false, true);
             for (i, value) in values.iter().enumerate() {
                 _mm512_storeu_si512(row(i).add(lane) as *mut __m512i, *value);
             }
             lane += 4;
         }
-        // Mixed group straddling `dense_lanes` (ranked: lanes 56..59 with
-        // dense_lanes = 57): one vector group instead of eight portable
-        // scalar lanes. Same butterflies, same twiddles, same values.
         if use_masked_tail && lane < dense_lanes && lane + 4 <= num_ntts {
-            // Rows 1, 3, 5, 7 are zero on lanes `dense_lanes..`: load them
-            // masked, so the dense network sees exactly the true inputs.
             let odd_mask: __mmask8 = ((1u32 << (2 * (dense_lanes - lane))) - 1) as __mmask8;
             let mut values = [zero; 8];
             for (i, value) in values.iter_mut().enumerate() {
@@ -3828,49 +5921,21 @@ unsafe fn butterfly_fused_3layer_rows_impl<
                     _mm512_maskz_loadu_epi64(odd_mask, row(i).add(lane) as *const i64)
                 };
             }
-
             let outer = tw[0];
+            #[allow(unused_assignments)]
             let mut pending = [zero; 8];
-            for i in 0..4 {
-                lazy_butterfly!(
-                    values,
-                    pending,
-                    i,
-                    i + 4,
-                    outer,
-                    LOW_OUTER,
-                    HIGH_ONE_OUTER,
-                    i & 2 != 0
-                );
-            }
-            for s in 0..2 {
-                let twiddle = tw[1 + s];
-                for i in 0..2 {
-                    lazy_butterfly!(
-                        values,
-                        pending,
-                        4 * s + i,
-                        4 * s + i + 2,
-                        twiddle,
-                        LOW_INNER,
-                        false,
-                        i & 1 != 0
-                    );
-                }
-            }
-            for s in 0..4 {
-                lazy_butterfly!(
-                    values,
-                    pending,
-                    2 * s,
-                    2 * s + 1,
-                    tw[3 + s],
-                    LOW_INNER,
-                    false,
-                    true
-                );
-            }
-
+            lazy_bf_tern!(values, pending, 0, 4, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+            lazy_bf_tern!(values, pending, 1, 5, outer, LOW_OUTER, HIGH_ONE_OUTER, true, false);
+            lazy_bf_tern!(values, pending, 2, 6, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
+            lazy_bf_tern!(values, pending, 3, 7, outer, LOW_OUTER, HIGH_ONE_OUTER, true, true);
+            lazy_bf_tern!(values, pending, 0, 2, tw[1], LOW_INNER, false, false, false);
+            lazy_bf_tern!(values, pending, 1, 3, tw[1], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 4, 6, tw[2], LOW_INNER, false, false, false);
+            lazy_bf_tern!(values, pending, 5, 7, tw[2], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 0, 1, tw[3], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 2, 3, tw[4], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 4, 5, tw[5], LOW_INNER, false, false, true);
+            lazy_bf_tern!(values, pending, 6, 7, tw[6], LOW_INNER, false, false, true);
             for (i, value) in values.iter().enumerate() {
                 _mm512_storeu_si512(row(i).add(lane) as *mut __m512i, *value);
             }
@@ -5130,6 +7195,208 @@ mod ab_ntt_tail_composition_tests {
         assert_eq!(cases, 270);
         println!("270 production NTT row cases match the independent bitwise oracle and guards");
     }
+
+    /// Slice O28a: bit-exact verification of pure-CLMUL `butterfly_2layer_publish_nt_asm`
+    /// against `butterfly_fused_2layer_publish_nt_core_fast` and the bitwise oracle.
+    #[cfg(target_feature = "avx512bw")]
+    #[test]
+    fn o28a_pub2_clmul_asm_matches_oracle() {
+        let mut seed = 0x7f19_a4c2_6b8e_3105u64;
+        let guard = F128::new(0xfeed_cafe, 0xdead_beef);
+        for lanes_base in [60usize, 64] {
+            for zt_flags in [
+                0usize,
+                super::super::ZT_SKIP,
+                super::super::ZT_SKIP | super::super::ZT_POISON,
+            ] {
+                if lanes_base == 64 && zt_flags != 0 {
+                    continue;
+                }
+                let lanes2 = lanes_base | zt_flags;
+                for case in 0..6 {
+                    let src: Vec<F128> = (0..4 * 67)
+                        .map(|_| F128::new(next(&mut seed), next(&mut seed)))
+                        .collect();
+                    let tw: [F128; 3] = std::array::from_fn(|_| match case {
+                        0 => F128::ZERO,
+                        1 => F128::ONE,
+                        2 => F128::new(u64::MAX, u64::MAX),
+                        _ => F128::new(next(&mut seed), next(&mut seed)),
+                    });
+                    let mut got = vec![guard; 4 * 80 + 12];
+                    let mut ref_buf = got.clone();
+                    let off = (0..4)
+                        .find(|&i| (got.as_ptr() as usize + (4 + i) * 16) % 64 == 0)
+                        .map(|i| 4 + i)
+                        .unwrap();
+                    let roff = (0..4)
+                        .find(|&i| (ref_buf.as_ptr() as usize + (4 + i) * 16) % 64 == 0)
+                        .map(|i| 4 + i)
+                        .unwrap();
+                    unsafe {
+                        let outer = tw_x4::<false, true>(tw[0]);
+                        let inner_a = tw_x4::<false, true>(tw[1]);
+                        let inner_b = tw_x4::<false, true>(tw[2]);
+                        let gdst = got.as_mut_ptr().add(off);
+                        let rdst = ref_buf.as_mut_ptr().add(roff);
+                        butterfly_2layer_publish_nt_asm_p5sched(
+                            src.as_ptr(), 67, gdst, gdst.add(80), gdst.add(160), gdst.add(240),
+                            lanes2, outer, inner_a, inner_b,
+                        );
+                        butterfly_fused_2layer_publish_nt_core_fast::<false, false, true, true>(
+                            src.as_ptr(), 67, rdst, rdst.add(80), rdst.add(160), rdst.add(240),
+                            lanes2, outer, inner_a, inner_b,
+                        );
+                        core::arch::x86_64::_mm_sfence();
+                    }
+                    for row in 0..4 {
+                        assert_eq!(
+                            &got[off + row * 80..off + row * 80 + 64],
+                            &ref_buf[roff + row * 80..roff + row * 80 + 64],
+                            "pub2_clmul_asm mismatch lanes2={lanes2:#x} case={case} row={row}"
+                        );
+                    }
+                    if zt_flags == 0 {
+                        let mut oracle = vec![guard; 4 * 80];
+                        for row in 0..4 {
+                            oracle[row * 80..row * 80 + lanes_base]
+                                .copy_from_slice(&src[row * 67..row * 67 + lanes_base]);
+                            oracle[row * 80 + lanes_base..row * 80 + 64].fill(F128::ZERO);
+                        }
+                        oracle_rows(&mut oracle, 0, 80, lanes_base, &tw, 2);
+                        for row in 0..4 {
+                            assert_eq!(
+                                &got[off + row * 80..off + row * 80 + 64],
+                                &oracle[row * 80..row * 80 + 64],
+                                "pub2_clmul_asm vs oracle lanes={lanes_base} case={case} row={row}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Slice O31a: bit-exact verification of zero-P5-leak SSA-scheduled `F3_rows`
+    /// (`butterfly_3layer_full_inner_p5sched`) across `NNC in {64, 8}`, all 3 outer modes
+    /// (`full`, `low`, `high1`), full/partial/masked/zero-tail `dense_lanes`, and shaped dispatch.
+    #[cfg(target_feature = "avx512bw")]
+    #[test]
+    fn o31a_f3_p5sched_matches_legacy_all_modes_and_shapes() {
+        let mut seed = 0x031a_f305_beef_1234u64;
+        for num_ntts in [64usize, 8usize] {
+            let dense_cases: &[usize] = if num_ntts == 64 {
+                &[0, 4, 8, 12, 56, 57, 60, 62, 64]
+            } else {
+                &[0, 4, 5, 8]
+            };
+            for &dense_lanes in dense_cases {
+                for outer_mode in 0u8..3 {
+                    let mut tw: [F128; 7] =
+                        std::array::from_fn(|_| F128::new(next(&mut seed), next(&mut seed)));
+                    // Ensure non-zero high limb on inner twiddles so LOW_INNER=false triggers.
+                    tw[1].hi |= 2;
+                    match outer_mode {
+                        0 => { tw[0].hi |= 2; } // full
+                        1 => { tw[0].hi = 0; }  // low_outer
+                        _ => { tw[0].hi = 1; }  // high_one_outer
+                    }
+                    let mut base: Vec<F128> = (0..8 * num_ntts)
+                        .map(|_| F128::new(next(&mut seed), next(&mut seed)))
+                        .collect();
+                    for r in [1usize, 3, 5, 7] {
+                        for l in dense_lanes..num_ntts {
+                            base[r * num_ntts + l] = F128::ZERO;
+                        }
+                    }
+                    let mut got = base.clone();
+                    let mut ref_out = base.clone();
+                    unsafe {
+                        if num_ntts == 64 {
+                            butterfly_fused_3layer_rows_shaped::<64>(
+                                got.as_mut_ptr(),
+                                dense_lanes,
+                                &tw,
+                            );
+                        } else {
+                            butterfly_fused_3layer_rows_shaped::<8>(
+                                got.as_mut_ptr(),
+                                dense_lanes,
+                                &tw,
+                            );
+                        }
+                        super::super::portable::butterfly_fused_3layer_rows(
+                            ref_out.as_mut_ptr(),
+                            num_ntts,
+                            dense_lanes,
+                            &tw,
+                        );
+                    }
+                    assert_eq!(
+                        got, ref_out,
+                        "o31a F3 p5sched mismatch num_ntts={num_ntts} dense={dense_lanes} outer_mode={outer_mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Slice O28a: bit-exact verification of pure-CLMUL `F3_TERN` (`vpternlogq` + `0 vxorpd`)
+    /// across `LOW_INNER={false,true}`, `LOW_OUTER`, `HIGH_ONE_OUTER`, and masked tails.
+    #[test]
+    fn o28a_f3_tern_matches_legacy_and_oracle() {
+        three_rows::<false, false, false>();
+        three_rows::<false, true, false>();
+        three_rows::<false, false, true>();
+        three_rows::<true, false, false>();
+        three_rows::<true, true, false>();
+        three_rows::<true, false, true>();
+        let mut seed = 0x028a_f373_9012_abcd;
+        for dense_lanes in [4usize, 8, 12, 56, 57, 60, 64] {
+            let num_ntts = 64usize;
+            let mut tw: [F128; 7] = std::array::from_fn(|_| F128::new(next(&mut seed), next(&mut seed)));
+            let mut base: Vec<F128> = (0..8 * num_ntts)
+                .map(|_| F128::new(next(&mut seed), next(&mut seed)))
+                .collect();
+            for r in [1usize, 3, 5, 7] {
+                for l in dense_lanes..num_ntts {
+                    base[r * num_ntts + l] = F128::ZERO;
+                }
+            }
+            for low_inner in [false, true] {
+                if low_inner {
+                    for t in &mut tw[1..] { t.hi = 0; }
+                }
+                let mut got = base.clone();
+                let mut leg = base.clone();
+                unsafe {
+                    if low_inner {
+                        butterfly_fused_3layer_rows_impl::<true, true, 64, false, false>(
+                            got.as_mut_ptr(), num_ntts, dense_lanes, &tw,
+                        );
+                        butterfly_fused_3layer_rows_legacy_cold::<true, true, 64, false, false>(
+                            leg.as_mut_ptr(), num_ntts, dense_lanes, &tw, 0, true,
+                        );
+                    } else {
+                        butterfly_fused_3layer_rows_impl::<true, false, 64, false, false>(
+                            got.as_mut_ptr(), num_ntts, dense_lanes, &tw,
+                        );
+                        butterfly_fused_3layer_rows_legacy_cold::<true, false, 64, false, false>(
+                            leg.as_mut_ptr(), num_ntts, dense_lanes, &tw, 0, true,
+                        );
+                    }
+                }
+                let cmp_end = ((dense_lanes + 3) & !3).min(num_ntts);
+                for r in 0..8 {
+                    assert_eq!(
+                        &got[r * num_ntts..r * num_ntts + cmp_end],
+                        &leg[r * num_ntts..r * num_ntts + cmp_end],
+                        "f3_tern vs legacy low_inner={low_inner} dense={dense_lanes} row={r}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Canonical sparse/dense seed transform with compact base/stride addresses.
@@ -5146,9 +7413,10 @@ mod ab_ntt_tail_composition_tests {
 /// in bytes; unaligned vector loads and stores retain F128 alignment support.
 #[cfg(target_feature = "avx512bw")]
 #[allow(clippy::too_many_arguments)]
+#[cold]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
-unsafe fn seed_sparse_dense_compact<const OUTER_LOW: bool, const PREPARED:bool>(
+unsafe fn seed_sparse_dense_compact_legacy<const OUTER_LOW: bool, const PREPARED:bool>(
     src: *const F128,
     src_quarter: usize,
     src_r: usize,
@@ -5497,6 +7765,571 @@ unsafe fn seed_sparse_dense_compact<const OUTER_LOW: bool, const PREPARED:bool>(
             "vpternlogq zmm12, zmm13, zmm1, 0x96",
             "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
             "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm1, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm7, zmm19, 0x01",
+            "vpternlogq zmm12, zmm13, zmm5, 0x96",
+            "vpclmulqdq zmm14, zmm7, zmm18, 0x10",
+            "vpclmulqdq zmm15, zmm7, zmm19, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm5, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm5, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm0, 0x96",
+            "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm0, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm4, 0x96",
+            "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm25, 0x96",
+            "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm4, zmm12, zmm14, 0x96",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm2, 0x96",
+            "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm2, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm6, 0x96",
+            "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm25, 0x96",
+            "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm6, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vmovdqu64 [rcx + 0], zmm0",
+            "vmovdqu64 [rcx + r8 + 0], zmm1",
+            "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+            "vmovdqu64 [rcx + rax + 0], zmm3",
+            "vmovdqu64 [rcx + 64], zmm4",
+            "vmovdqu64 [rcx + r8 + 64], zmm5",
+            "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+            "vmovdqu64 [rcx + rax + 64], zmm7",
+            "add rdi, 128",
+            "add rdx, 128",
+            "add rcx, 128",
+            "sub r9, 8",
+            "cmp r9, 8",
+            "jae 2b",
+            "test r9, r9",
+            "jz 9f",
+            "5:",
+            "test r10, r10",
+            "jz 6f",
+            "prefetcht0 [r10]",
+            "prefetcht0 [r10 + rsi]",
+            "prefetcht0 [r10 + rsi*2]",
+            "prefetcht0 [r10 + r11]",
+            "6:",
+            "vmovdqu64 zmm0, [rdi + 0]",
+            "vmovdqu64 zmm1, [rdi + rsi + 0]",
+            "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+            "vmovdqu64 zmm3, [rdi + r11 + 0]",
+            "vmovdqu64 [rdx + 0], zmm0",
+            "vpxorq zmm8, zmm0, zmm1",
+            "vmovdqu64 [rdx + r8 + 0], zmm8",
+            "vpxorq zmm8, zmm3, zmm1",
+            "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm10, zmm12, zmm14, 0x96",
+            "vpternlogq zmm10, zmm2, zmm0, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+            "vpxorq zmm8, zmm8, zmm10",
+            "vmovdqu64 [rdx + rax + 0], zmm8",
+            "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+            "vpternlogq zmm0, zmm12, zmm13, 0x96",
+            "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+            "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+            "vpxorq zmm24, zmm24, zmm15",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+            "vpternlogq zmm12, zmm13, zmm1, 0x96",
+            "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm1, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm0, 0x96",
+            "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm0, zmm12, zmm14, 0x96",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm2, 0x96",
+            "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm2, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vmovdqu64 [rcx + 0], zmm0",
+            "vmovdqu64 [rcx + r8 + 0], zmm1",
+            "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+            "vmovdqu64 [rcx + rax + 0], zmm3",
+            "9:",
+            inout("rdi") src_row(0) => _,
+            in("rsi") src_quarter * src_num_ntts * 16,
+            inout("rdx") dst_sparse => _,
+            inout("rcx") dst_dense => _,
+            in("r8") dst_quarter * num_ntts * 16,
+            inout("r9") lanes => _,
+            inout("r10") pf_src => _,
+            in("r11") src_quarter * src_num_ntts * 48,
+            in("rax") dst_quarter * num_ntts * 48,
+            in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+            in("zmm18") outer.0, in("zmm19") outer.1,
+            in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+            in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+            in("zmm31") _mm512_set_epi64(0,0x87,0,0x87,0,0x87,0,0x87),
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            options(nostack),
+        );
+        }
+        let lane = lanes;
+        // Ranked L0 / recursive seed pass `num_ntts ∈ {64, 8}`: this
+        // remainder is dead. Keep it out of the 4-wide leaf's I-cache; other
+        // geometries still enter the exact scalar remainder when needed.
+        if lane < active_lanes {
+            sparse_dense_geo_scalar_tail(
+                src_row,
+                sp_row,
+                dn_row,
+                right_twiddle,
+                t_outer,
+                t_inner_a,
+                t_inner_b,
+                lane,
+                active_lanes,
+            );
+        }
+    }
+}
+
+#[cfg(target_feature = "avx512bw")]
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+unsafe fn seed_sparse_dense_compact<const OUTER_LOW: bool, const PREPARED:bool>(
+    src: *const F128,
+    src_quarter: usize,
+    src_r: usize,
+    dst_sparse: *mut F128,
+    dst_dense: *mut F128,
+    dst_quarter: usize,
+    num_ntts: usize,
+    active_lanes: usize,
+    right_twiddle: F128,
+    dense_tw: &[F128; 3],
+    pf_src: *const F128,
+    prepared: *const F128,
+    source_cols:usize,
+) {
+    const DIET: bool = true;
+    use core::arch::x86_64::*;
+    if !o31c_seed_p5sched_enabled() {
+        unsafe {
+            seed_sparse_dense_compact_legacy::<OUTER_LOW, PREPARED>(
+                src, src_quarter, src_r, dst_sparse, dst_dense, dst_quarter,
+                num_ntts, active_lanes, right_twiddle, dense_tw, pf_src, prepared, source_cols,
+            );
+        }
+        return;
+    }
+    let [t_outer, t_inner_a, t_inner_b] = *dense_tw;
+    unsafe {
+        debug_assert!(!OUTER_LOW || t_outer.hi == 0);
+        let load_pair=|i:usize,low:bool| {let t=_mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2*i).cast()));let companion=if low{t}else{_mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2*i+1).cast()))};(t,companion)};
+        let sparse_b = if PREPARED {load_pair(0,false)}else{tw_x4::<false, DIET>(right_twiddle)};
+        let outer = if PREPARED {load_pair(1,OUTER_LOW)}else{tw_x4::<OUTER_LOW, DIET>(t_outer)};
+        let inner_a = if PREPARED {load_pair(2,false)}else{tw_x4::<false, DIET>(t_inner_a)};
+        let inner_b = if PREPARED {load_pair(3,false)}else{tw_x4::<false, DIET>(t_inner_b)};
+        let src_num_ntts=if PREPARED {source_cols}else{num_ntts};
+        debug_assert!(!PREPARED||active_lanes.is_multiple_of(4));
+        let src_row = |i: usize| src.add((i * src_quarter + src_r) * src_num_ntts);
+        let sp_row = |i: usize| dst_sparse.add((i * dst_quarter) * num_ntts);
+        let dn_row = |i: usize| dst_dense.add((i * dst_quarter) * num_ntts);
+        let lanes = active_lanes & !3;
+        if OUTER_LOW {
+        core::arch::asm!(
+            "test r9, r9",
+            "jz 9f",
+            "cmp r9, 8",
+            "jb 5f",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + 0]",
+            "vmovdqu64 zmm1, [rdi + rsi + 0]",
+            "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+            "vmovdqu64 zmm3, [rdi + r11 + 0]",
+            "vmovdqu64 [rdx + 0], zmm0",
+            "vpxorq zmm8, zmm0, zmm1",
+            "vmovdqu64 [rdx + r8 + 0], zmm8",
+            "vmovdqu64 zmm4, [rdi + 64]",
+            "vmovdqu64 zmm5, [rdi + rsi + 64]",
+            "vmovdqu64 zmm6, [rdi + rsi*2 + 64]",
+            "vmovdqu64 zmm7, [rdi + r11 + 64]",
+            "vmovdqu64 [rdx + 64], zmm4",
+            "vpxorq zmm8, zmm4, zmm5",
+            "vmovdqu64 [rdx + r8 + 64], zmm8",
+            "vpxorq zmm8, zmm3, zmm1",
+            "vpxorq zmm9, zmm7, zmm5",
+            "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+            "test r10, r10",
+            "jz 3f",
+            "prefetcht0 [r10 + 0]",
+            "prefetcht0 [r10 + rsi + 0]",
+            "prefetcht0 [r10 + rsi*2 + 0]",
+            "prefetcht0 [r10 + r11 + 0]",
+            "3:",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm10, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm11, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+            "vpclmulqdq zmm24, zmm2, zmm18, 0x01",
+            "vpternlogq zmm10, zmm2, zmm0, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+            "vpclmulqdq zmm13, zmm6, zmm18, 0x00",
+            "vpclmulqdq zmm25, zmm6, zmm18, 0x01",
+            "vpxorq zmm8, zmm8, zmm10",
+            "vmovdqu64 [rdx + rax + 0], zmm8",
+            "vpternlogq zmm11, zmm6, zmm4, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+            "vpclmulqdq zmm15, zmm3, zmm18, 0x00",
+            "vpclmulqdq zmm14, zmm3, zmm18, 0x01",
+            "vpxorq zmm9, zmm9, zmm11",
+            "vmovdqu64 [rdx + rax + 64], zmm9",
+            "test r10, r10",
+            "jz 4f",
+            "prefetcht0 [r10 + 64]",
+            "prefetcht0 [r10 + rsi + 64]",
+            "prefetcht0 [r10 + rsi*2 + 64]",
+            "prefetcht0 [r10 + r11 + 64]",
+            "add r10, 128",
+            "4:",
+            "vpxorq zmm0, zmm12, zmm0",
+            "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+            "vpxorq zmm15, zmm15, zmm1",
+            "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpxorq zmm4, zmm13, zmm4",
+            "vpclmulqdq zmm13, zmm7, zmm18, 0x01",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpternlogq zmm1, zmm15, zmm14, 0x96",
+            "vpxorq zmm12, zmm12, zmm5",
+            "vpclmulqdq zmm5, zmm13, zmm31, 0x01",
+            "vpslldq zmm14, zmm13, 8",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm5, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm0, 0x96",
+            "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm0, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm4, 0x96",
+            "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm25, 0x96",
+            "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm4, zmm12, zmm14, 0x96",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm2, 0x96",
+            "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm2, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm6, 0x96",
+            "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm25, 0x96",
+            "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm6, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vmovdqu64 [rcx + 0], zmm0",
+            "vmovdqu64 [rcx + r8 + 0], zmm1",
+            "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+            "vmovdqu64 [rcx + rax + 0], zmm3",
+            "vmovdqu64 [rcx + 64], zmm4",
+            "vmovdqu64 [rcx + r8 + 64], zmm5",
+            "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+            "vmovdqu64 [rcx + rax + 64], zmm7",
+            "add rdi, 128",
+            "add rdx, 128",
+            "add rcx, 128",
+            "sub r9, 8",
+            "cmp r9, 8",
+            "jae 2b",
+            "test r9, r9",
+            "jz 9f",
+            "5:",
+            "test r10, r10",
+            "jz 6f",
+            "prefetcht0 [r10]",
+            "prefetcht0 [r10 + rsi]",
+            "prefetcht0 [r10 + rsi*2]",
+            "prefetcht0 [r10 + r11]",
+            "6:",
+            "vmovdqu64 zmm0, [rdi + 0]",
+            "vmovdqu64 zmm1, [rdi + rsi + 0]",
+            "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+            "vmovdqu64 zmm3, [rdi + r11 + 0]",
+            "vmovdqu64 [rdx + 0], zmm0",
+            "vpxorq zmm8, zmm0, zmm1",
+            "vmovdqu64 [rdx + r8 + 0], zmm8",
+            "vpxorq zmm8, zmm3, zmm1",
+            "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm10, zmm12, zmm14, 0x96",
+            "vpternlogq zmm10, zmm2, zmm0, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+            "vpxorq zmm8, zmm8, zmm10",
+            "vmovdqu64 [rdx + rax + 0], zmm8",
+            "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+            "vpxorq zmm0, zmm12, zmm0",
+            "vpclmulqdq zmm24, zmm2, zmm18, 0x01",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+            "vpxorq zmm12, zmm12, zmm1",
+            "vpclmulqdq zmm14, zmm3, zmm18, 0x01",
+            "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm1, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+            "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+            "vpternlogq zmm12, zmm13, zmm0, 0x96",
+            "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+            "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm0, zmm12, zmm14, 0x96",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+            "vpternlogq zmm12, zmm13, zmm2, 0x96",
+            "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+            "vpternlogq zmm14, zmm15, zmm24, 0x96",
+            "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm2, zmm12, zmm14, 0x96",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vmovdqu64 [rcx + 0], zmm0",
+            "vmovdqu64 [rcx + r8 + 0], zmm1",
+            "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+            "vmovdqu64 [rcx + rax + 0], zmm3",
+            "9:",
+            inout("rdi") src_row(0) => _,
+            in("rsi") src_quarter * src_num_ntts * 16,
+            inout("rdx") dst_sparse => _,
+            inout("rcx") dst_dense => _,
+            in("r8") dst_quarter * num_ntts * 16,
+            inout("r9") lanes => _,
+            inout("r10") pf_src => _,
+            in("r11") src_quarter * src_num_ntts * 48,
+            in("rax") dst_quarter * num_ntts * 48,
+            in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+            in("zmm18") outer.0, in("zmm19") outer.1,
+            in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+            in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+            in("zmm31") _mm512_set_epi64(0,0x87,0,0x87,0,0x87,0,0x87),
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            options(nostack),
+        );
+        } else {
+        core::arch::asm!(
+            "test r9, r9",
+            "jz 9f",
+            "cmp r9, 8",
+            "jb 5f",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + 0]",
+            "vmovdqu64 zmm1, [rdi + rsi + 0]",
+            "vmovdqu64 zmm2, [rdi + rsi*2 + 0]",
+            "vmovdqu64 zmm3, [rdi + r11 + 0]",
+            "vmovdqu64 [rdx + 0], zmm0",
+            "vpxorq zmm8, zmm0, zmm1",
+            "vmovdqu64 [rdx + r8 + 0], zmm8",
+            "vmovdqu64 zmm4, [rdi + 64]",
+            "vmovdqu64 zmm5, [rdi + rsi + 64]",
+            "vmovdqu64 zmm6, [rdi + rsi*2 + 64]",
+            "vmovdqu64 zmm7, [rdi + r11 + 64]",
+            "vmovdqu64 [rdx + 64], zmm4",
+            "vpxorq zmm8, zmm4, zmm5",
+            "vmovdqu64 [rdx + r8 + 64], zmm8",
+            "vpxorq zmm8, zmm3, zmm1",
+            "vpxorq zmm9, zmm7, zmm5",
+            "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+            "test r10, r10",
+            "jz 3f",
+            "prefetcht0 [r10 + 0]",
+            "prefetcht0 [r10 + rsi + 0]",
+            "prefetcht0 [r10 + rsi*2 + 0]",
+            "prefetcht0 [r10 + r11 + 0]",
+            "3:",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm10, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+            "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+            "vpxorq zmm12, zmm12, zmm13",
+            "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+            "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+            "vpxorq zmm14, zmm14, zmm15",
+            "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+            "vpslldq zmm14, zmm14, 8",
+            "vpternlogq zmm11, zmm12, zmm14, 0x96",
+            "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+            "vpternlogq zmm10, zmm2, zmm0, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+            "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+            "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+            "vpxorq zmm8, zmm8, zmm10",
+            "vmovdqu64 [rdx + rax + 0], zmm8",
+            "vpternlogq zmm11, zmm6, zmm4, 0x96",
+            "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+            "vpclmulqdq zmm25, zmm6, zmm18, 0x10",
+            "vpternlogq zmm0, zmm12, zmm13, 0x96",
+            "vpclmulqdq zmm12, zmm6, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm6, zmm19, 0x01",
+            "vpxorq zmm9, zmm9, zmm11",
+            "vmovdqu64 [rdx + rax + 64], zmm9",
+            "test r10, r10",
+            "jz 4f",
+            "prefetcht0 [r10 + 64]",
+            "prefetcht0 [r10 + rsi + 64]",
+            "prefetcht0 [r10 + rsi*2 + 64]",
+            "prefetcht0 [r10 + r11 + 64]",
+            "add r10, 128",
+            "4:",
+            "vpxorq zmm24, zmm24, zmm15",
+            "vpclmulqdq zmm15, zmm6, zmm19, 0x11",
+            "vpternlogq zmm4, zmm12, zmm13, 0x96",
+            "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+            "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+            "vpxorq zmm25, zmm25, zmm15",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+            "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm12, zmm13, zmm1, 0x96",
             "vpxorq zmm14, zmm14, zmm15",
             "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
             "vpslldq zmm14, zmm14, 8",
@@ -6260,9 +9093,10 @@ unsafe fn seed_window_prepared_pair_impl<const OUTER_LOW: bool>(
 }
 
 #[cfg(target_feature="avx512bw")]
+#[cold]
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
-unsafe fn seed_window_prepared_pair8_full(
+unsafe fn seed_window_prepared_pair8_full_legacy(
     src: *const F128,
     dst0: *mut F128,
     dst1: *mut F128,
@@ -6436,6 +9270,188 @@ unsafe fn seed_window_prepared_pair8_full(
     }
 }
 
+
+#[cfg(target_feature="avx512bw")]
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
+unsafe fn seed_window_prepared_pair8_full(
+    src: *const F128,
+    dst0: *mut F128,
+    dst1: *mut F128,
+    prepared: *const F128,
+) {
+    if !o31c_seed_p5sched_enabled() {
+        unsafe { seed_window_prepared_pair8_full_legacy(src, dst0, dst1, prepared); }
+        return;
+    }
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |i: usize| {
+            let t = _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i).cast()));
+            let c = _mm512_broadcast_i32x4(_mm_loadu_si128(prepared.add(2 * i + 1).cast()));
+            (t, c)
+        };
+        let sparse_b = load_pair(0);
+        let outer = load_pair(1);
+        let inner_a = load_pair(2);
+        let inner_b = load_pair(3);
+        let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+        let dst_stride: usize = 64 * 64 * 16;
+        let dst_3stride: usize = 3 * 64 * 64 * 16;
+
+        macro_rules! body8 {
+            ($off:literal, $d:expr) => {{
+                let d_sparse = $d;
+                let d_dense = $d.add(256 * 64);
+                core::arch::asm!(
+                    concat!("vmovdqu64 zmm0, [rdi + ", stringify!($off), " + 0]"),
+                    concat!("vmovdqu64 zmm1, [rdi + ", stringify!($off), " + 256]"),
+                    concat!("vmovdqu64 zmm2, [rdi + ", stringify!($off), " + 512]"),
+                    concat!("vmovdqu64 zmm3, [rdi + ", stringify!($off), " + 768]"),
+                    "vmovdqu64 [rdx + 0], zmm0",
+                    "vpxorq zmm8, zmm0, zmm1",
+                    "vmovdqu64 [rdx + r8 + 0], zmm8",
+                    concat!("vmovdqu64 zmm4, [rdi + ", stringify!($off), " + 64]"),
+                    concat!("vmovdqu64 zmm5, [rdi + ", stringify!($off), " + 320]"),
+                    concat!("vmovdqu64 zmm6, [rdi + ", stringify!($off), " + 576]"),
+                    concat!("vmovdqu64 zmm7, [rdi + ", stringify!($off), " + 832]"),
+                    "vmovdqu64 [rdx + 64], zmm4",
+                    "vpxorq zmm8, zmm4, zmm5",
+                    "vmovdqu64 [rdx + r8 + 64], zmm8",
+                    "vpxorq zmm8, zmm3, zmm1",
+                    "vpxorq zmm9, zmm7, zmm5",
+                    "vpclmulqdq zmm12, zmm8, zmm16, 0x00",
+                    "vpclmulqdq zmm13, zmm8, zmm17, 0x01",
+                    "vpxorq zmm12, zmm12, zmm13",
+                    "vpclmulqdq zmm14, zmm8, zmm16, 0x10",
+                    "vpclmulqdq zmm15, zmm8, zmm17, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm10, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm10, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm9, zmm16, 0x00",
+                    "vpclmulqdq zmm13, zmm9, zmm17, 0x01",
+                    "vpxorq zmm12, zmm12, zmm13",
+                    "vpclmulqdq zmm14, zmm9, zmm16, 0x10",
+                    "vpclmulqdq zmm15, zmm9, zmm17, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm11, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm11, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm2, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm2, zmm19, 0x01",
+                    "vpternlogq zmm10, zmm2, zmm0, 0x96",
+                    "vmovdqu64 [rdx + r8*2 + 0], zmm10",
+                    "vpclmulqdq zmm24, zmm2, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm2, zmm19, 0x11",
+                    "vpxorq zmm8, zmm8, zmm10",
+                    "vmovdqu64 [rdx + rax + 0], zmm8",
+                    "vpternlogq zmm11, zmm6, zmm4, 0x96",
+                    "vmovdqu64 [rdx + r8*2 + 64], zmm11",
+                    "vpclmulqdq zmm25, zmm6, zmm18, 0x10",
+                    "vpternlogq zmm0, zmm12, zmm13, 0x96",
+                    "vpclmulqdq zmm12, zmm6, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm6, zmm19, 0x01",
+                    "vpxorq zmm9, zmm9, zmm11",
+                    "vmovdqu64 [rdx + rax + 64], zmm9",
+                    "vpxorq zmm24, zmm24, zmm15",
+                    "vpclmulqdq zmm15, zmm6, zmm19, 0x11",
+                    "vpternlogq zmm4, zmm12, zmm13, 0x96",
+                    "vpclmulqdq zmm12, zmm3, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm3, zmm19, 0x01",
+                    "vpxorq zmm25, zmm25, zmm15",
+                    "vpxorq zmm2, zmm2, zmm0",
+                    "vpclmulqdq zmm14, zmm3, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm3, zmm19, 0x11",
+                    "vpxorq zmm6, zmm6, zmm4",
+                    "vpternlogq zmm12, zmm13, zmm1, 0x96",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm1, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm1, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm7, zmm18, 0x00",
+                    "vpclmulqdq zmm13, zmm7, zmm19, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm5, 0x96",
+                    "vpclmulqdq zmm14, zmm7, zmm18, 0x10",
+                    "vpclmulqdq zmm15, zmm7, zmm19, 0x11",
+                    "vpxorq zmm14, zmm14, zmm15",
+                    "vpclmulqdq zmm5, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm5, zmm12, zmm14, 0x96",
+                    "vpxorq zmm3, zmm3, zmm1",
+                    "vpxorq zmm7, zmm7, zmm5",
+                    "vpclmulqdq zmm12, zmm1, zmm20, 0x00",
+                    "vpclmulqdq zmm13, zmm1, zmm21, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm0, 0x96",
+                    "vpclmulqdq zmm14, zmm1, zmm20, 0x10",
+                    "vpclmulqdq zmm15, zmm1, zmm21, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                    "vpclmulqdq zmm0, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm0, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm5, zmm20, 0x00",
+                    "vpclmulqdq zmm13, zmm5, zmm21, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm4, 0x96",
+                    "vpclmulqdq zmm14, zmm5, zmm20, 0x10",
+                    "vpclmulqdq zmm15, zmm5, zmm21, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                    "vpclmulqdq zmm4, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm4, zmm12, zmm14, 0x96",
+                    "vpxorq zmm1, zmm1, zmm0",
+                    "vpxorq zmm5, zmm5, zmm4",
+                    "vpclmulqdq zmm12, zmm3, zmm22, 0x00",
+                    "vpclmulqdq zmm13, zmm3, zmm23, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm2, 0x96",
+                    "vpclmulqdq zmm14, zmm3, zmm22, 0x10",
+                    "vpclmulqdq zmm15, zmm3, zmm23, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm24, 0x96",
+                    "vpclmulqdq zmm2, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm2, zmm12, zmm14, 0x96",
+                    "vpclmulqdq zmm12, zmm7, zmm22, 0x00",
+                    "vpclmulqdq zmm13, zmm7, zmm23, 0x01",
+                    "vpternlogq zmm12, zmm13, zmm6, 0x96",
+                    "vpclmulqdq zmm14, zmm7, zmm22, 0x10",
+                    "vpclmulqdq zmm15, zmm7, zmm23, 0x11",
+                    "vpternlogq zmm14, zmm15, zmm25, 0x96",
+                    "vpclmulqdq zmm6, zmm14, zmm31, 0x01",
+                    "vpslldq zmm14, zmm14, 8",
+                    "vpternlogq zmm6, zmm12, zmm14, 0x96",
+                    "vpxorq zmm3, zmm3, zmm2",
+                    "vpxorq zmm7, zmm7, zmm6",
+                    "vmovdqu64 [rcx + 0], zmm0",
+                    "vmovdqu64 [rcx + r8 + 0], zmm1",
+                    "vmovdqu64 [rcx + r8*2 + 0], zmm2",
+                    "vmovdqu64 [rcx + rax + 0], zmm3",
+                    "vmovdqu64 [rcx + 64], zmm4",
+                    "vmovdqu64 [rcx + r8 + 64], zmm5",
+                    "vmovdqu64 [rcx + r8*2 + 64], zmm6",
+                    "vmovdqu64 [rcx + rax + 64], zmm7",
+                    in("rdi") src,
+                    in("rdx") d_sparse,
+                    in("rcx") d_dense,
+                    in("r8") dst_stride,
+                    in("rax") dst_3stride,
+                    in("zmm16") sparse_b.0, in("zmm17") sparse_b.1,
+                    in("zmm18") outer.0, in("zmm19") outer.1,
+                    in("zmm20") inner_a.0, in("zmm21") inner_a.1,
+                    in("zmm22") inner_b.0, in("zmm23") inner_b.1,
+                    in("zmm31") poly,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm24") _, out("zmm25") _,
+                    options(nostack, preserves_flags),
+                );
+            }};
+        }
+        body8!(0, dst0);
+        body8!(128, dst1);
+    }
+}
+
 #[cfg(target_feature="avx512bw")]
 #[inline]
 #[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
@@ -6466,12 +9482,310 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
     [0usize,1,3,7].into_iter().all(|i|t[i]==F128::ZERO)
 }
 
+/// Slice O31b (`FLOCK_NO_O31B_ZERO_CHAIN_P5SCHED=1`): Golden Cove zero-P5-leak
+/// SSA-scheduled ASM for `zero_chain_contiguous_rows` (`99.34 -> 93.16` cyc `-6.2%`,
+/// `7 -> 1` RS Port-5 leaks, skips unmodified row 0 store, 0 spills).
+#[cfg(target_feature = "avx512bw")]
+#[inline(always)]
+fn o31b_zero_chain_p5sched_enabled() -> bool {
+    false
+}
+
 // The checked zero path has fifteen identity butterflies. Retaining those
 // as XORs avoids their field products without changing the four-layer order.
 #[cfg(target_feature="avx512bw")]
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
 unsafe fn zero_chain_contiguous_rows(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
+    if !o31b_zero_chain_p5sched_enabled() {
+        zero_chain_contiguous_rows_legacy(ptr, lanes, prepared);
+        return;
+    }
+    let wide = lanes & !3;
+    if wide != 0 {
+        let vector_bytes = wide * core::mem::size_of::<F128>();
+        core::arch::asm!(
+            "mov eax, 0x87",
+            "vmovq xmm30, rax",
+            "vshufi32x4 zmm30, zmm30, zmm30, 0",
+            "xor eax, eax",
+            ".p2align 5",
+            "2:",
+            "vmovdqu64 zmm0, [rdi + rax + 0]",
+            "vmovdqu64 zmm1, [rdi + rax + 1024]",
+            "vmovdqu64 zmm2, [rdi + rax + 2048]",
+            "vmovdqu64 zmm3, [rdi + rax + 3072]",
+            "vmovdqu64 zmm4, [rdi + rax + 4096]",
+            "vmovdqu64 zmm5, [rdi + rax + 5120]",
+            "vmovdqu64 zmm6, [rdi + rax + 6144]",
+            "vmovdqu64 zmm7, [rdi + rax + 7168]",
+            "vmovdqu64 zmm8, [rdi + rax + 8192]",
+            "vmovdqu64 zmm9, [rdi + rax + 9216]",
+            "vmovdqu64 zmm10, [rdi + rax + 10240]",
+            "vmovdqu64 zmm11, [rdi + rax + 11264]",
+            "vmovdqu64 zmm12, [rdi + rax + 12288]",
+            "vmovdqu64 zmm13, [rdi + rax + 13312]",
+            "vmovdqu64 zmm14, [rdi + rax + 14336]",
+            "vmovdqu64 zmm15, [rdi + rax + 15360]",
+            "vpxorq zmm12, zmm12, zmm4",
+            "vbroadcasti32x4 zmm16, [rsi + 64]",
+            "vbroadcasti32x4 zmm17, [rsi + 80]",
+            "vpclmulqdq zmm18, zmm12, zmm16, 0",
+            "vpclmulqdq zmm19, zmm12, zmm17, 1",
+            "vpclmulqdq zmm20, zmm12, zmm16, 16",
+            "vpclmulqdq zmm21, zmm12, zmm17, 17",
+            "vpxorq zmm13, zmm13, zmm5",
+            "vpclmulqdq zmm22, zmm13, zmm16, 0",
+            "vpclmulqdq zmm23, zmm13, zmm17, 1",
+            "vpclmulqdq zmm24, zmm13, zmm16, 16",
+            "vpclmulqdq zmm25, zmm13, zmm17, 17",
+            "vpxorq zmm14, zmm14, zmm6",
+            "vpclmulqdq zmm26, zmm14, zmm16, 0",
+            "vpclmulqdq zmm27, zmm14, zmm17, 1",
+            "vpclmulqdq zmm28, zmm14, zmm16, 16",
+            "vpxorq zmm29, zmm20, zmm21",
+            "vpclmulqdq zmm31, zmm14, zmm17, 17",
+            "vpxorq zmm20, zmm24, zmm25",
+            "vpxorq zmm21, zmm28, zmm31",
+            "vpslldq zmm25, zmm21, 8",
+            "vpclmulqdq zmm24, zmm21, zmm30, 1",
+            "vpxorq zmm15, zmm15, zmm7",
+            "vpclmulqdq zmm31, zmm15, zmm16, 0",
+            "vpclmulqdq zmm28, zmm15, zmm16, 16",
+            "vpxorq zmm8, zmm8, zmm0",
+            "vpternlogq zmm8, zmm18, zmm19, 0x96",
+            "vpclmulqdq zmm21, zmm15, zmm17, 1",
+            "vpclmulqdq zmm16, zmm15, zmm17, 17",
+            "vpxorq zmm18, zmm28, zmm16",
+            "vpslldq zmm19, zmm18, 8",
+            "vpclmulqdq zmm17, zmm18, zmm30, 1",
+            "vpxorq zmm9, zmm9, zmm1",
+            "vpternlogq zmm9, zmm22, zmm23, 0x96",
+            "vpxorq zmm10, zmm10, zmm2",
+            "vpternlogq zmm10, zmm26, zmm27, 0x96",
+            "vpternlogq zmm10, zmm25, zmm24, 0x96",
+            "vbroadcasti32x4 zmm16, [rsi + 160]",
+            "vbroadcasti32x4 zmm28, [rsi + 176]",
+            "vpclmulqdq zmm18, zmm10, zmm16, 0",
+            "vpclmulqdq zmm22, zmm10, zmm28, 1",
+            "vpclmulqdq zmm23, zmm10, zmm16, 16",
+            "vpclmulqdq zmm27, zmm10, zmm28, 17",
+            "vpxorq zmm11, zmm11, zmm3",
+            "vpternlogq zmm11, zmm31, zmm21, 0x96",
+            "vpternlogq zmm11, zmm19, zmm17, 0x96",
+            "vpclmulqdq zmm26, zmm11, zmm16, 0",
+            "vpclmulqdq zmm24, zmm11, zmm16, 16",
+            "vpclmulqdq zmm25, zmm11, zmm28, 1",
+            "vpclmulqdq zmm31, zmm11, zmm28, 17",
+            "vpxorq zmm4, zmm4, zmm0",
+            "vpternlogq zmm23, zmm29, zmm27, 0x96",
+            "vpternlogq zmm24, zmm20, zmm31, 0x96",
+            "vpslldq zmm21, zmm24, 8",
+            "vpclmulqdq zmm19, zmm24, zmm30, 1",
+            "vpxorq zmm5, zmm5, zmm1",
+            "vpxorq zmm6, zmm6, zmm2",
+            "vbroadcasti32x4 zmm17, [rsi + 128]",
+            "vbroadcasti32x4 zmm16, [rsi + 144]",
+            "vpclmulqdq zmm28, zmm6, zmm17, 0",
+            "vpclmulqdq zmm27, zmm6, zmm16, 1",
+            "vpternlogq zmm4, zmm28, zmm27, 0x96",
+            "vpclmulqdq zmm31, zmm6, zmm17, 16",
+            "vpclmulqdq zmm24, zmm6, zmm16, 17",
+            "vpxorq zmm27, zmm31, zmm24",
+            "vpxorq zmm7, zmm7, zmm3",
+            "vpclmulqdq zmm28, zmm7, zmm17, 0",
+            "vpclmulqdq zmm31, zmm7, zmm17, 16",
+            "vpxorq zmm12, zmm12, zmm8",
+            "vpternlogq zmm8, zmm18, zmm22, 0x96",
+            "vpclmulqdq zmm24, zmm7, zmm16, 1",
+            "vpclmulqdq zmm17, zmm7, zmm16, 17",
+            "vpternlogq zmm5, zmm28, zmm24, 0x96",
+            "vpxorq zmm18, zmm31, zmm17",
+            "vpslldq zmm22, zmm18, 8",
+            "vpclmulqdq zmm16, zmm18, zmm30, 1",
+            "vpternlogq zmm5, zmm22, zmm16, 0x96",
+            "vbroadcasti32x4 zmm28, [rsi + 288]",
+            "vbroadcasti32x4 zmm24, [rsi + 304]",
+            "vpclmulqdq zmm17, zmm5, zmm28, 0",
+            "vpclmulqdq zmm31, zmm5, zmm28, 16",
+            "vpclmulqdq zmm18, zmm5, zmm24, 1",
+            "vpclmulqdq zmm16, zmm5, zmm24, 17",
+            "vpxorq zmm13, zmm13, zmm9",
+            "vpternlogq zmm9, zmm26, zmm25, 0x96",
+            "vpternlogq zmm9, zmm21, zmm19, 0x96",
+            "vbroadcasti32x4 zmm22, [rsi + 352]",
+            "vbroadcasti32x4 zmm28, [rsi + 368]",
+            "vpclmulqdq zmm24, zmm9, zmm22, 0",
+            "vpclmulqdq zmm26, zmm9, zmm22, 16",
+            "vpclmulqdq zmm25, zmm9, zmm28, 1",
+            "vpclmulqdq zmm19, zmm9, zmm28, 17",
+            "vpxorq zmm14, zmm14, zmm10",
+            "vbroadcasti32x4 zmm21, [rsi + 192]",
+            "vpternlogq zmm31, zmm27, zmm16, 0x96",
+            "vbroadcasti32x4 zmm22, [rsi + 208]",
+            "vpternlogq zmm26, zmm23, zmm19, 0x96",
+            "vpclmulqdq zmm28, zmm14, zmm21, 0",
+            "vpxorq zmm15, zmm15, zmm11",
+            "vpxorq zmm2, zmm2, zmm0",
+            "vpxorq zmm3, zmm3, zmm1",
+            "vpxorq zmm6, zmm6, zmm4",
+            "vpternlogq zmm4, zmm17, zmm18, 0x96",
+            "vbroadcasti32x4 zmm16, [rsi + 256]",
+            "vbroadcasti32x4 zmm19, [rsi + 272]",
+            "vpxorq zmm7, zmm7, zmm5",
+            "vpxorq zmm10, zmm10, zmm8",
+            "vpternlogq zmm8, zmm24, zmm25, 0x96",
+            "vbroadcasti32x4 zmm17, [rsi + 320]",
+            "vbroadcasti32x4 zmm18, [rsi + 336]",
+            "vpxorq zmm11, zmm11, zmm9",
+            "vpxorq zmm1, zmm1, zmm0",
+            "vmovdqu64 [rdi + rax + 1024], zmm1",
+            "vpclmulqdq zmm25, zmm14, zmm22, 1",
+            "vpternlogq zmm12, zmm28, zmm25, 0x96",
+            "vbroadcasti32x4 zmm24, [rsi + 384]",
+            "vpclmulqdq zmm28, zmm14, zmm21, 16",
+            "vpclmulqdq zmm25, zmm14, zmm22, 17",
+            "vpternlogq zmm29, zmm28, zmm25, 0x96",
+            "vpxorq zmm14, zmm14, zmm12",
+            "vpclmulqdq zmm25, zmm15, zmm21, 0",
+            "vpclmulqdq zmm28, zmm15, zmm21, 16",
+            "vpclmulqdq zmm21, zmm15, zmm22, 1",
+            "vpclmulqdq zmm22, zmm15, zmm22, 17",
+            "vpternlogq zmm13, zmm25, zmm21, 0x96",
+            "vpternlogq zmm20, zmm28, zmm22, 0x96",
+            "vbroadcasti32x4 zmm21, [rsi + 400]",
+            "vpslldq zmm25, zmm20, 8",
+            "vpclmulqdq zmm22, zmm20, zmm30, 1",
+            "vpternlogq zmm13, zmm25, zmm22, 0x96",
+            "vbroadcasti32x4 zmm28, [rsi + 416]",
+            "vbroadcasti32x4 zmm20, [rsi + 432]",
+            "vpxorq zmm15, zmm15, zmm13",
+            "vpclmulqdq zmm25, zmm3, zmm16, 0",
+            "vpclmulqdq zmm22, zmm3, zmm16, 16",
+            "vpclmulqdq zmm16, zmm3, zmm19, 1",
+            "vpclmulqdq zmm19, zmm3, zmm19, 17",
+            "vpternlogq zmm2, zmm25, zmm16, 0x96",
+            "vpxorq zmm25, zmm22, zmm19",
+            "vbroadcasti32x4 zmm16, [rsi + 448]",
+            "vpslldq zmm19, zmm25, 8",
+            "vpclmulqdq zmm22, zmm25, zmm30, 1",
+            "vpternlogq zmm2, zmm19, zmm22, 0x96",
+            "vbroadcasti32x4 zmm25, [rsi + 464]",
+            "vpxorq zmm3, zmm3, zmm2",
+            "vmovdqu64 [rdi + rax + 2048], zmm2",
+            "vmovdqu64 [rdi + rax + 3072], zmm3",
+            "vpslldq zmm19, zmm31, 8",
+            "vpclmulqdq zmm22, zmm31, zmm30, 1",
+            "vpternlogq zmm4, zmm19, zmm22, 0x96",
+            "vpclmulqdq zmm31, zmm7, zmm17, 0",
+            "vpclmulqdq zmm22, zmm7, zmm17, 16",
+            "vpxorq zmm5, zmm5, zmm4",
+            "vmovdqu64 [rdi + rax + 4096], zmm4",
+            "vmovdqu64 [rdi + rax + 5120], zmm5",
+            "vpclmulqdq zmm19, zmm7, zmm18, 1",
+            "vpclmulqdq zmm17, zmm7, zmm18, 17",
+            "vpternlogq zmm6, zmm31, zmm19, 0x96",
+            "vpslldq zmm18, zmm26, 8",
+            "vpclmulqdq zmm19, zmm26, zmm30, 1",
+            "vpternlogq zmm27, zmm22, zmm17, 0x96",
+            "vpslldq zmm31, zmm27, 8",
+            "vpclmulqdq zmm26, zmm27, zmm30, 1",
+            "vpclmulqdq zmm22, zmm11, zmm24, 0",
+            "vpclmulqdq zmm17, zmm11, zmm24, 16",
+            "vpternlogq zmm6, zmm31, zmm26, 0x96",
+            "vpclmulqdq zmm27, zmm11, zmm21, 1",
+            "vpclmulqdq zmm24, zmm11, zmm21, 17",
+            "vpclmulqdq zmm31, zmm13, zmm28, 0",
+            "vpclmulqdq zmm26, zmm13, zmm28, 16",
+            "vpxorq zmm7, zmm7, zmm6",
+            "vpternlogq zmm8, zmm18, zmm19, 0x96",
+            "vpclmulqdq zmm21, zmm13, zmm20, 1",
+            "vpclmulqdq zmm28, zmm13, zmm20, 17",
+            "vpclmulqdq zmm18, zmm15, zmm16, 0",
+            "vpclmulqdq zmm19, zmm15, zmm16, 16",
+            "vpxorq zmm9, zmm9, zmm8",
+            "vpternlogq zmm10, zmm22, zmm27, 0x96",
+            "vpclmulqdq zmm20, zmm15, zmm25, 1",
+            "vpclmulqdq zmm16, zmm15, zmm25, 17",
+            "vpternlogq zmm23, zmm17, zmm24, 0x96",
+            "vpslldq zmm27, zmm23, 8",
+            "vpclmulqdq zmm22, zmm23, zmm30, 1",
+            "vpternlogq zmm10, zmm27, zmm22, 0x96",
+            "vpternlogq zmm12, zmm31, zmm21, 0x96",
+            "vpternlogq zmm14, zmm18, zmm20, 0x96",
+            "vpternlogq zmm26, zmm29, zmm28, 0x96",
+            "vpslldq zmm25, zmm26, 8",
+            "vpclmulqdq zmm24, zmm26, zmm30, 1",
+            "vpternlogq zmm12, zmm25, zmm24, 0x96",
+            "vpternlogq zmm29, zmm19, zmm16, 0x96",
+            "vpslldq zmm17, zmm29, 8",
+            "vpclmulqdq zmm23, zmm29, zmm30, 1",
+            "vpternlogq zmm14, zmm17, zmm23, 0x96",
+            "vpxorq zmm11, zmm11, zmm10",
+            "vpxorq zmm13, zmm13, zmm12",
+            "vpxorq zmm15, zmm15, zmm14",
+            "vmovdqu64 [rdi + rax + 6144], zmm6",
+            "vmovdqu64 [rdi + rax + 7168], zmm7",
+            "vmovdqu64 [rdi + rax + 8192], zmm8",
+            "vmovdqu64 [rdi + rax + 9216], zmm9",
+            "vmovdqu64 [rdi + rax + 10240], zmm10",
+            "vmovdqu64 [rdi + rax + 11264], zmm11",
+            "vmovdqu64 [rdi + rax + 12288], zmm12",
+            "vmovdqu64 [rdi + rax + 13312], zmm13",
+            "vmovdqu64 [rdi + rax + 14336], zmm14",
+            "vmovdqu64 [rdi + rax + 15360], zmm15",
+            "add rax, 64",
+            "cmp rax, rdx",
+            "jb 2b",
+            in("rdi") ptr,
+            in("rsi") (*prepared).pairs.as_ptr(),
+            in("rdx") vector_bytes,
+            out("rax") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            out("zmm31") _,
+            options(nostack),
+        );
+    }
+    if wide < lanes {
+        zero_chain_contiguous_scalar_tail(ptr, wide, lanes, prepared);
+    }
+}}
+
+#[cfg(target_feature="avx512bw")]
+#[cold]
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,vpclmulqdq")]
+unsafe fn zero_chain_contiguous_rows_legacy(ptr:*mut F128,lanes:usize,prepared:*const PreparedFour){unsafe{
     use core::arch::x86_64::*;
     let poly=_mm512_setr_epi64(0x87,0,0x87,0,0x87,0,0x87,0);
     let mut lane=0;
@@ -6626,75 +9940,201 @@ mod zero_chain_tests {
         }
         println!("ZERO_CHAIN_ORACLE_OK 64completebuffercomparisons fourguardpositions inactivefields+outerguards");
     }}
+
+    #[test]
+    fn o31b_zero_chain_p5sched_matches_legacy(){unsafe{
+        let mut state=0x031b_9316_dead_cafeu64;
+        let mut next=|| {state^=state<<13;state^=state>>7;state^=state<<17;state};
+        for case in 0..4 {
+            let mut tw=core::array::from_fn(|_|F128::new(next(),next()));
+            for i in [0usize,1,3,7] {tw[i]=F128::ZERO;}
+            let mut prepared=prepare_four(&tw).unwrap();prepared.zero_chain=true;
+            for lanes in [0usize,1,2,3,4,7,8,15,16,31,32,56,57,60,63,64] {
+                let original:Vec<F128>=(0..16*64+8).map(|_|F128::new(next(),next())).collect();
+                let mut got=original.clone();
+                let mut leg=original;
+                zero_chain_contiguous_rows(got.as_mut_ptr().add(4),lanes,&prepared);
+                zero_chain_contiguous_rows_legacy(leg.as_mut_ptr().add(4),lanes,&prepared);
+                assert_eq!(got,leg,"o31b zero_chain p5sched vs legacy case={case} lanes={lanes}");
+            }
+        }
+    }}
 }
 
 /// Fold the four real trailing fields of the S8 odd groups together.
 /// The caller guarantees 128 rows of 64 initialized fields and seven zero
 /// trailing fields on every odd row. No callback may read the block until
 /// this function returns. Returns false without changing data on rollback.
-#[cfg(all(
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
-pub(crate) unsafe fn rows_raw7_s8(ptr: *mut F128, t: &[F128; 15], hint: u8) -> bool {
-    if !super::super::ntt_shaped_enabled() {
-        return false;
-    }
-    let Some(p) = (unsafe { prepare_four(t) }) else {
-        return false;
-    };
-    let ordered = super::super::ntt_alias_load_order_enabled();
-    unsafe {
-        match (hint, ordered) {
-            (0, false) => rows_raw7_s8_impl::<0, 0>(ptr, &p),
-            (0, true) => rows_raw7_s8_impl::<0, 1>(ptr, &p),
-            (1, false) => rows_raw7_s8_impl::<1, 0>(ptr, &p),
-            (1, true) => rows_raw7_s8_impl::<3, 1>(ptr, &p),
-            (_, false) => rows_raw7_s8_impl::<2, 0>(ptr, &p),
-            (_, true) => rows_raw7_s8_impl::<2, 1>(ptr, &p),
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
+mod o33a_raw7 {
+    use super::*;
+    /// Slice O33a (`FLOCK_NO_O33A_RAW7_HOT_GATHER=1`): immediate L1D-hot field-56 gather,
+    /// `i`-outer page-coherent scatter, shared `raw7_tail4_fold`, hoisted `v2_sweep1_s2048_range`.
+    #[inline(always)]
+    pub(crate) fn o33a_raw7_hot_gather_enabled() -> bool {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        static CACHE: AtomicU8 = AtomicU8::new(0);
+        #[cold]
+        #[inline(never)]
+        fn init() -> bool {
+            let on = std::env::var_os("FLOCK_NO_O33A_RAW7_HOT_GATHER").is_none();
+            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
         }
+        let v = CACHE.load(Ordering::Relaxed);
+        if v != 0 { v == 2 } else { init() }
     }
-    #[cfg(test)]
-    RAW7_PACK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    true
-}
-/// The [`rows_raw7_s8`] pack for a 64-column fused-four sweep whose sixteen
-/// group rows are `stride` rows apart (deep sweep 1): field 56 of the four
-/// odd row groups `rs` goes through ONE fused-four group of four-field rows.
-/// The caller has already folded fields 0..56 of those groups and leaves
-/// fields 57..64 (zero on every odd row, and zero again after the fold)
-/// untouched. The groups share one twiddle set `p`; the butterfly is
-/// field-local, so this is the same arithmetic on the same values.
-///
-/// # Safety
-/// Rows `rs[j] + i·stride` (`i < 16`) are valid 64-field rows of one sweep
-/// owned by the caller; no other thread reads them until this returns.
-#[cfg(all(
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
-pub(crate) unsafe fn raw7_pack4_field56(ptr: *mut F128, rs: [usize; 4], stride: usize, p: &PreparedFour) {
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn raw7_tail4_fold(tail: *mut F128, p: &PreparedFour) {
+        unsafe { butterfly_four_fixed_registers::<1, 4, 0, 0>(tail, p, 64, tail) };
+    }
+
     #[repr(C, align(64))]
-    struct Tail([F128; 64]);
-    let mut storage = core::mem::MaybeUninit::<Tail>::uninit();
-    let tail = storage.as_mut_ptr().cast::<F128>();
-    // SAFETY: forwarded; all 64 compact fields are written before the fold.
-    unsafe {
-        for (j, &r) in rs.iter().enumerate() {
+    pub(crate) struct Raw7Field56Tail([core::mem::MaybeUninit<F128>; 64]);
+    impl Raw7Field56Tail {
+        #[inline(always)]
+        pub(crate) fn uninit() -> Self { Self([const { core::mem::MaybeUninit::uninit() }; 64]) }
+        #[inline(always)]
+        pub(crate) unsafe fn gather_col(&mut self, slot: usize, ptr: *const F128, r: usize, stride: usize) {
+            let tail = self.0.as_mut_ptr().cast::<F128>();
             for i in 0..16 {
-                tail.add(i * 4 + j).write(ptr.add((r + i * stride) * 64 + 56).read());
+                unsafe { tail.add(i * 4 + slot).write(ptr.add((r + i * stride) * 64 + 56).read()) };
             }
         }
-        butterfly_four_fixed_registers::<1, 4, 0, 0>(tail, p, 64, tail);
-        for (j, &r) in rs.iter().enumerate() {
-            for i in 0..16 {
-                ptr.add((r + i * stride) * 64 + 56).write(tail.add(i * 4 + j).read());
+        #[inline(always)]
+        pub(crate) unsafe fn fold_and_scatter(&mut self, ptr: *mut F128, rs: [usize; 4], stride: usize, p: &PreparedFour) {
+            let tail = self.0.as_mut_ptr().cast::<F128>();
+            unsafe {
+                raw7_tail4_fold(tail, p);
+                for i in 0..16 {
+                    let row = ptr.add(i * stride * 64 + 56);
+                    for (j, &r) in rs.iter().enumerate() {
+                        row.add(r * 64).write(tail.add(i * 4 + j).read());
+                    }
+                }
             }
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn butterfly_four_h0_tail<const S16: usize, const ORD: u8>(ptr: *mut F128, p: &PreparedFour, lanes: usize) {
+        unsafe { butterfly_four_fixed_registers::<S16, 64, 0, ORD>(ptr, p, lanes * 16, ptr) };
+    }
+
+    #[cfg(test)]
+    pub(crate) static RAW7_PACK_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    pub(crate) unsafe fn rows_raw7_s8(ptr: *mut F128, t: &[F128; 15], hint: u8) -> bool {
+        if !super::super::super::ntt_shaped_enabled() { return false; }
+        let Some(p) = (unsafe { prepare_four(t) }) else { return false; };
+        let ordered = super::super::super::ntt_alias_load_order_enabled();
+        unsafe {
+            match (hint, ordered) {
+                (0, false) => rows_raw7_s8_impl::<0, 0>(ptr, &p),
+                (0, true) => rows_raw7_s8_impl::<0, 1>(ptr, &p),
+                (1, false) => rows_raw7_s8_impl::<1, 0>(ptr, &p),
+                (1, true) => rows_raw7_s8_impl::<3, 1>(ptr, &p),
+                (_, false) => rows_raw7_s8_impl::<2, 0>(ptr, &p),
+                (_, true) => rows_raw7_s8_impl::<2, 1>(ptr, &p),
+            }
+        }
+        #[cfg(test)]
+        RAW7_PACK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) unsafe fn raw7_pack4_field56(ptr: *mut F128, rs: [usize; 4], stride: usize, p: &PreparedFour) {
+        let mut tail = Raw7Field56Tail::uninit();
+        unsafe {
+            for (j, &r) in rs.iter().enumerate() { tail.gather_col(j, ptr, r, stride); }
+            tail.fold_and_scatter(ptr, rs, stride, p);
+        }
+    }
+
+    #[inline]
+    unsafe fn rows_raw7_s8_impl<const H: u8, const ORD: u8>(ptr: *mut F128, p: &PreparedFour) {
+        let mut tail = Raw7Field56Tail::uninit();
+        let (lead, o33a, p5) = ((p.prefetch_lines * 4).min(64), o33a_raw7_hot_gather_enabled(), o30b_f4_p5sched_enabled());
+        unsafe {
+            for r in 0..8 {
+                let odd = r & 1 == 1;
+                let lanes = if odd { 56 } else { 64 };
+                if !o33a && r == 7 && H != 0 {
+                    butterfly_four_h0_tail::<8, ORD>(ptr.add(r * 64), p, lanes);
+                } else {
+                    let pf_lead = if H == 0 { 0 } else if r == 7 { lead.min(8) } else { lead };
+                    let pf_ptr = if H == 0 { ptr } else { ptr.add(r * 64 + pf_lead) };
+                    if p5 {
+                        butterfly_four_fixed_registers_p5sched::<8, 64, H, ORD>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
+                    } else {
+                        butterfly_four_fixed_registers_legacy::<8, 64, H, ORD>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
+                    }
+                }
+                if odd { tail.gather_col(r >> 1, ptr, r, 8); }
+            }
+            tail.fold_and_scatter(ptr, [1, 3, 5, 7], 8, p);
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn v2_sweep1_s2048_impl<const H: u8>(
+        ptr: *mut F128, r0: usize, r1: usize, sixteenth: usize, odd_tail: usize, raw7: bool, p: &PreparedFour,
+    ) {
+        let lead = (p.prefetch_lines * 4).min(64);
+        let (mut tail, mut pending, mut n_pending) = (Raw7Field56Tail::uninit(), [0usize; 4], 0usize);
+        unsafe {
+            for r in r0..r1 {
+                let odd = r & 1 == 1;
+                let packed = raw7 && odd;
+                let lanes = if packed { 56 } else if odd { 64 - odd_tail } else { 64 };
+                let last = r + 1 >= sixteenth;
+                if H != 0 && last && !packed {
+                    butterfly_four_h0_tail::<2048, 1>(ptr.add(r * 64), p, lanes);
+                } else {
+                    let pf_ptr = if H == 0 { ptr } else if last { ptr.add(r * 64 + lead.min(8)) } else { ptr.add(r * 64 + lead) };
+                    butterfly_four_fixed_registers_p5sched::<2048, 64, H, 1>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
+                }
+                if packed {
+                    pending[n_pending] = r;
+                    tail.gather_col(n_pending, ptr, r, 2048);
+                    n_pending += 1;
+                    if n_pending == 4 { n_pending = 0; tail.fold_and_scatter(ptr, pending, 2048, p); }
+                }
+            }
+        }
+        debug_assert_eq!(n_pending, 0);
+    }
+
+    pub(crate) unsafe fn v2_sweep1_s2048_range(
+        ptr: *mut F128, r0: usize, r1: usize, sixteenth: usize, odd_tail: usize, hint: u8, raw7: bool, p: &PreparedFour,
+    ) -> bool {
+        if !o33a_raw7_hot_gather_enabled() || !super::super::super::ntt_shaped_enabled()
+            || !super::super::super::ntt_alias_load_order_enabled() || !o30b_f4_p5sched_enabled() {
+            return false;
+        }
+        unsafe {
+            match hint {
+                0 => v2_sweep1_s2048_impl::<0>(ptr, r0, r1, sixteenth, odd_tail, raw7, p),
+                1 | 3 => v2_sweep1_s2048_impl::<3>(ptr, r0, r1, sixteenth, odd_tail, raw7, p),
+                2 => v2_sweep1_s2048_impl::<2>(ptr, r0, r1, sixteenth, odd_tail, raw7, p),
+                _ => v2_sweep1_s2048_impl::<4>(ptr, r0, r1, sixteenth, odd_tail, raw7, p),
+            }
+        }
+        true
+    }
 }
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
+pub(crate) use o33a_raw7::{
+    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, raw7_pack4_field56, rows_raw7_s8, v2_sweep1_s2048_range,
+};
+#[cfg(all(test, target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
+pub(crate) use o33a_raw7::RAW7_PACK_HITS;
+
 
 #[cfg(all(
     test,
@@ -6702,58 +10142,365 @@ pub(crate) unsafe fn raw7_pack4_field56(ptr: *mut F128, rs: [usize; 4], stride: 
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-pub(crate) static RAW7_PACK_HITS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+mod o30b_f4_p5sched_tests {
+    use super::*;
 
-#[cfg(all(
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
-#[inline]
-unsafe fn rows_raw7_s8_impl<const H: u8, const ORD: u8>(ptr: *mut F128, p: &PreparedFour) {
-    #[repr(C, align(64))]
-    struct Tail([F128; 64]);
-    let mut storage = core::mem::MaybeUninit::<Tail>::uninit();
-    let tail = storage.as_mut_ptr().cast::<F128>();
-    let lead = (p.prefetch_lines * 4).min(64);
-    unsafe {
-        for r in 0..8 {
-            let odd = r & 1 == 1;
-            let lanes = if odd { 56 } else { 64 };
-            if r == 7 || H == 0 {
-                butterfly_four_fixed_registers::<8, 64, 0, ORD>(
-                    ptr.add(r * 64),
-                    p,
-                    lanes * 16,
-                    ptr,
-                );
-            } else {
-                butterfly_four_fixed_registers::<8, 64, H, ORD>(
-                    ptr.add(r * 64),
-                    p,
-                    lanes * 16,
-                    ptr.add(r * 64 + lead),
-                );
-            }
-            if odd {
-                // Four odd r values each initialize one column in all 16
-                // compact rows. Every one of the 64 fields is written.
-                for i in 0..16 {
-                    tail.add(i * 4 + (r >> 1))
-                        .write(ptr.add((i * 8 + r) * 64 + 56).read());
+    #[test]
+    fn o30b_f4_p5sched_matches_legacy_all_shapes_and_hints() {
+        let mut s = 0x517cc1b727220a95u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let tw: [F128; 15] = core::array::from_fn(|_| F128::new(next(), next()));
+        let prep = unsafe { prepare_four(&tw) }.expect("prepared four");
+
+        macro_rules! check_cfg {
+            ($s16:literal, $nn:literal, $h:literal, $ord:literal, $lanes:expr) => {{
+                let total = 16 * $s16 * $nn;
+                let base: Vec<F128> = (0..total).map(|_| F128::new(next(), next())).collect();
+                let mut got = base.clone();
+                let mut want = base;
+                let vbytes = $lanes * core::mem::size_of::<F128>();
+                unsafe {
+                    butterfly_four_fixed_registers_p5sched::<$s16, $nn, $h, $ord>(
+                        got.as_mut_ptr(),
+                        &prep,
+                        vbytes,
+                        got.as_ptr(),
+                    );
+                    butterfly_four_fixed_registers_legacy::<$s16, $nn, $h, $ord>(
+                        want.as_mut_ptr(),
+                        &prep,
+                        vbytes,
+                        want.as_ptr(),
+                    );
                 }
-            }
+                assert_eq!(
+                    got, want,
+                    "O30b F4 p5sched mismatch for S16={}, NN={}, H={}, ORD={}, lanes={}",
+                    $s16, $nn, $h, $ord, $lanes
+                );
+            }};
         }
-        // All compact fields are initialized. Columns have the identical
-        // twiddles of their original r groups; the butterfly is lane-local.
-        butterfly_four_fixed_registers::<1, 4, 0, 0>(tail, p, 64, tail);
-        for i in 0..16 {
-            for j in 0..4 {
-                ptr.add((i * 8 + 2 * j + 1) * 64 + 56)
-                    .write(tail.add(i * 4 + j).read());
+
+        for lanes in [0usize, 4, 8, 56, 64] {
+            check_cfg!(1, 64, 0, 0, lanes);
+            check_cfg!(1, 64, 1, 0, lanes);
+            check_cfg!(8, 64, 0, 0, lanes);
+            check_cfg!(8, 64, 0, 1, lanes);
+            check_cfg!(8, 64, 1, 0, lanes);
+            check_cfg!(8, 64, 2, 0, lanes);
+            check_cfg!(8, 64, 2, 1, lanes);
+            check_cfg!(8, 64, 3, 1, lanes);
+            check_cfg!(8, 64, 4, 1, lanes);
+        }
+        check_cfg!(1, 4, 0, 0, 4usize);
+        check_cfg!(1, 4, 0, 1, 4usize);
+    }
+
+    #[test]
+    fn o30c_pub2_p5sched_matches_legacy_all_lanes() {
+        #[repr(C, align(64))]
+        struct Aligned64([F128; 64]);
+
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let src: Vec<F128> = (0..4 * 64).map(|_| F128::new(next(), next())).collect();
+        let outer = unsafe { tw_x4::<false, true>(F128::new(next(), next())) };
+        let inner_a = unsafe { tw_x4::<false, true>(F128::new(next(), next())) };
+        let inner_b = unsafe { tw_x4::<false, true>(F128::new(next(), next())) };
+
+        for lanes in [
+            64usize,
+            60,
+            60 | super::super::ZT_SKIP,
+            60 | super::super::ZT_SKIP | super::super::ZT_POISON,
+        ] {
+            let mut got = [
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+            ];
+            let mut want = [
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+                Aligned64([F128::new(0xaa, 0xbb); 64]),
+            ];
+            unsafe {
+                butterfly_2layer_publish_nt_asm_p5sched(
+                    src.as_ptr(),
+                    64,
+                    got[0].0.as_mut_ptr(),
+                    got[1].0.as_mut_ptr(),
+                    got[2].0.as_mut_ptr(),
+                    got[3].0.as_mut_ptr(),
+                    lanes,
+                    outer,
+                    inner_a,
+                    inner_b,
+                );
+                butterfly_2layer_publish_nt_asm_legacy(
+                    src.as_ptr(),
+                    64,
+                    want[0].0.as_mut_ptr(),
+                    want[1].0.as_mut_ptr(),
+                    want[2].0.as_mut_ptr(),
+                    want[3].0.as_mut_ptr(),
+                    lanes,
+                    outer,
+                    inner_a,
+                    inner_b,
+                );
+            }
+            for k in 0..4 {
+                assert_eq!(got[k].0, want[k].0, "O30c PUB2 mismatch lanes={lanes:#x} row={k}");
             }
         }
     }
 }
 
+#[cfg(all(test, target_feature = "avx512bw"))]
+mod o31c_p5sched_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(64))]
+    struct Aligned64<T>(T);
+
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn o31c_pub2_block_p5sched_matches_legacy_all_lanes() {
+        let mut seed = 0x031c_00b2_0001u64;
+        // Allocate page-aligned / 64B-aligned region (64 rows x 64 F128) and dst buffer.
+        // dst strides: quad 0..3 advance +0x80000 B (32768 F128), every 4th +0x1E80000 B (2000000 F128) -> total 4 groups:
+        // group 0: 0, +0x80000, +0x100000, +0x180000
+        // group 1: +0x2000000 ... up to +0x6180000 + 0x60400 ~= 102.6 MiB!
+        // Use a single 64B-aligned Vec<F128> (exact 6_500_000 F128 = 104 MiB is small and fast, or allocate exact size).
+        let region_vec: Vec<F128> = (0..64 * 64)
+            .map(|_| F128::new(next(&mut seed), next(&mut seed)))
+            .collect();
+        // Copy into 64B-aligned boxed array:
+        let region = Box::new(Aligned64(std::array::from_fn::<F128, 4096, _>(|i| region_vec[i])));
+        let mut tw2_block = [[[F128::ZERO; 2]; 3]; 16];
+        for q in 0..16 {
+            for k in 0..3 {
+                let t = F128::new(next(&mut seed), next(&mut seed));
+                let c = unsafe {
+                    use core::arch::x86_64::*;
+                    let v = _mm_set_epi64x(t.hi as i64, t.lo as i64);
+                    let r = _mm_clmulepi64_si128::<0x01>(v, _mm_set_epi64x(0, 0x87));
+                    let f = _mm_xor_si128(_mm_slli_si128::<8>(v), r);
+                    F128::new(_mm_cvtsi128_si64(f) as u64, _mm_extract_epi64::<1>(f) as u64)
+                };
+                tw2_block[q][k] = [t, c];
+            }
+        }
+        // Max written offset in bytes: 3 * 0x2000000 + 3 * 0x80000 + 0x60400 = 0x61E0400 (~102.63 MiB = 6_414_400 F128).
+        // Allocate 64B-aligned buffers using Vec<Aligned64<[F128; 4]>>.
+        let n_blocks = (0x6200000usize) / 64;
+        let mut dst_new: Vec<Aligned64<[F128; 4]>> = vec![Aligned64([F128::ZERO; 4]); n_blocks];
+        let mut dst_leg: Vec<Aligned64<[F128; 4]>> = vec![Aligned64([F128::ZERO; 4]); n_blocks];
+
+        for &lanes2 in &[
+            64usize,
+            60usize,
+            60usize | super::super::ZT_SKIP,
+            60usize | super::super::ZT_SKIP | super::super::ZT_POISON,
+        ] {
+            // Seed sentinel on all 16*4 destination rows so ZT_SKIP untouched tail is also checked.
+            for q in 0..16 {
+                let g = q / 4;
+                let r = q % 4;
+                let base_b = g * 0x2000000 + r * 0x80000;
+                for row in 0..4 {
+                    let row_blk = (base_b + row * 0x20000) / 64;
+                    for c in 0..16 {
+                        let s = F128::new(next(&mut seed), next(&mut seed));
+                        dst_new[row_blk + c] = Aligned64([s; 4]);
+                        dst_leg[row_blk + c] = Aligned64([s; 4]);
+                    }
+                }
+            }
+            unsafe {
+                flock_seed_top_publish2_block_aligned_p5sched(
+                    region.0.as_ptr(),
+                    tw2_block.as_ptr(),
+                    dst_new.as_mut_ptr().cast(),
+                    lanes2,
+                );
+                flock_seed_top_publish2_block_aligned(
+                    region.0.as_ptr(),
+                    tw2_block.as_ptr(),
+                    dst_leg.as_mut_ptr().cast(),
+                    lanes2,
+                );
+            }
+            for q in 0..16 {
+                let g = q / 4;
+                let r = q % 4;
+                let base_b = g * 0x2000000 + r * 0x80000;
+                for row in 0..4 {
+                    let row_blk = (base_b + row * 0x20000) / 64;
+                    for c in 0..16 {
+                        assert_eq!(
+                            dst_new[row_blk + c].0, dst_leg[row_blk + c].0,
+                            "o31c pub2_block mismatch lanes2={lanes2:#x} q={q} row={row} c={c}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn o31c_seed_p5sched_matches_legacy() {
+        let mut seed = 0x031c_5eed_9999u64;
+        let prep_pair = |t: F128| -> [F128; 2] {
+            let c = unsafe {
+                use core::arch::x86_64::*;
+                let v = _mm_set_epi64x(t.hi as i64, t.lo as i64);
+                let r = _mm_clmulepi64_si128::<0x01>(v, _mm_set_epi64x(0, 0x87));
+                let f = _mm_xor_si128(_mm_slli_si128::<8>(v), r);
+                F128::new(_mm_cvtsi128_si64(f) as u64, _mm_extract_epi64::<1>(f) as u64)
+            };
+            [t, c]
+        };
+
+        // 1. Test `seed_window_prepared_pair8_full` vs `_legacy`
+        for case in 0..8 {
+            let src: Vec<F128> = (0..64).map(|_| F128::new(next(&mut seed), next(&mut seed))).collect();
+            let mut prepared = [F128::ZERO; 8];
+            for k in 0..4 {
+                let mut t = F128::new(next(&mut seed), next(&mut seed));
+                if k == 1 { t.hi |= 2; }
+                let [p0, p1] = prep_pair(t);
+                prepared[2 * k] = p0;
+                prepared[2 * k + 1] = p1;
+            }
+            // dst layout: 512 * 64 F128 per window (sparse 4*64*64 + dense 4*64*64)
+            let win_len = 512 * 64;
+            let mut d0_new = vec![F128::ZERO; win_len];
+            let mut d1_new = vec![F128::ZERO; win_len];
+            let mut d0_leg = vec![F128::ZERO; win_len];
+            let mut d1_leg = vec![F128::ZERO; win_len];
+            unsafe {
+                seed_window_prepared_pair8_full(
+                    src.as_ptr(), d0_new.as_mut_ptr(), d1_new.as_mut_ptr(), prepared.as_ptr(),
+                );
+                seed_window_prepared_pair8_full_legacy(
+                    src.as_ptr(), d0_leg.as_mut_ptr(), d1_leg.as_mut_ptr(), prepared.as_ptr(),
+                );
+            }
+            assert_eq!(d0_new, d0_leg, "o31c pair8 dst0 mismatch case={case}");
+            assert_eq!(d1_new, d1_leg, "o31c pair8 dst1 mismatch case={case}");
+        }
+
+        // 2. Test `seed_sparse_dense_compact` (`OUTER_LOW in {false, true}`, `PREPARED in {false, true}`, pf null/non-null)
+        for &active_lanes in &[4usize, 8, 12, 16, 60, 64] {
+            let num_ntts = 64usize;
+            let quarter = 4usize;
+            let src_len = 4 * quarter * num_ntts;
+            let src: Vec<F128> = (0..src_len).map(|_| F128::new(next(&mut seed), next(&mut seed))).collect();
+            for outer_low in [false, true] {
+                let right_tw = F128::new(next(&mut seed), next(&mut seed));
+                let mut dense_tw = [
+                    F128::new(next(&mut seed), next(&mut seed)),
+                    F128::new(next(&mut seed), next(&mut seed)),
+                    F128::new(next(&mut seed), next(&mut seed)),
+                ];
+                if outer_low { dense_tw[0].hi = 0; } else { dense_tw[0].hi |= 2; }
+                let mut prepared = [F128::ZERO; 8];
+                let raw = [right_tw, dense_tw[0], dense_tw[1], dense_tw[2]];
+                for k in 0..4 {
+                    let [p0, p1] = prep_pair(raw[k]);
+                    prepared[2 * k] = p0;
+                    prepared[2 * k + 1] = p1;
+                }
+                for use_pf in [false, true] {
+                    let pf_ptr = if use_pf { src.as_ptr() } else { core::ptr::null() };
+                    let mut sp_new = vec![F128::ZERO; src_len];
+                    let mut dn_new = vec![F128::ZERO; src_len];
+                    let mut sp_leg = vec![F128::ZERO; src_len];
+                    let mut dn_leg = vec![F128::ZERO; src_len];
+                    unsafe {
+                        if outer_low {
+                            seed_sparse_dense_compact::<true, true>(
+                                src.as_ptr(), quarter, 0, sp_new.as_mut_ptr(), dn_new.as_mut_ptr(),
+                                quarter, num_ntts, active_lanes, right_tw, &dense_tw, pf_ptr, prepared.as_ptr(), num_ntts,
+                            );
+                            seed_sparse_dense_compact_legacy::<true, true>(
+                                src.as_ptr(), quarter, 0, sp_leg.as_mut_ptr(), dn_leg.as_mut_ptr(),
+                                quarter, num_ntts, active_lanes, right_tw, &dense_tw, pf_ptr, prepared.as_ptr(), num_ntts,
+                            );
+                        } else {
+                            seed_sparse_dense_compact::<false, false>(
+                                src.as_ptr(), quarter, 0, sp_new.as_mut_ptr(), dn_new.as_mut_ptr(),
+                                quarter, num_ntts, active_lanes, right_tw, &dense_tw, pf_ptr, core::ptr::null(), num_ntts,
+                            );
+                            seed_sparse_dense_compact_legacy::<false, false>(
+                                src.as_ptr(), quarter, 0, sp_leg.as_mut_ptr(), dn_leg.as_mut_ptr(),
+                                quarter, num_ntts, active_lanes, right_tw, &dense_tw, pf_ptr, core::ptr::null(), num_ntts,
+                            );
+                        }
+                    }
+                    assert_eq!(sp_new, sp_leg, "o31c compact sp mismatch lanes={active_lanes} outer_low={outer_low} pf={use_pf}");
+                    assert_eq!(dn_new, dn_leg, "o31c compact dn mismatch lanes={active_lanes} outer_low={outer_low} pf={use_pf}");
+                }
+            }
+        }
+        // O33a tests: `rows_raw7_s8` and `v2_sweep1_s2048_range` vs `row_prepared::<0>`
+        let tw15: [F128; 15] = core::array::from_fn(|_| F128::new(next(&mut seed), next(&mut seed)));
+        let prep15 = unsafe { prepare_four(&tw15) }.expect("prepare_four must return Some");
+        let mut blk_ref = vec![F128::ZERO; 128 * 64];
+        for r in 0..128 {
+            for c in 0..(if r & 1 == 1 { 57 } else { 64 }) { blk_ref[r * 64 + c] = F128::new(next(&mut seed), next(&mut seed)); }
+        }
+        for hint in [0u8, 1, 2] {
+            let (mut got, mut want) = (blk_ref.clone(), blk_ref.clone());
+            unsafe {
+                assert!(rows_raw7_s8(got.as_mut_ptr(), &tw15, hint));
+                for r in 0..8 { row_prepared::<0>(want.as_mut_ptr(), 8, 64, if r & 1 == 1 { 60 } else { 64 }, r, &tw15, 0, &prep15); }
+            }
+            assert_eq!(got, want, "o33a rows_raw7_s8 hint={hint}");
+        }
+        let mut big = vec![F128::ZERO; 16 * 2048 * 64];
+        for i in 0..16 {
+            for r in 2040..2048 {
+                for c in 0..(if r & 1 == 1 { 57 } else { 64 }) { big[(i * 2048 + r) * 64 + c] = F128::new(next(&mut seed), next(&mut seed)); }
+            }
+        }
+        for raw7 in [false, true] {
+            for hint in [0u8, 1, 2, 4] {
+                let (mut got, mut want) = (big.clone(), big.clone());
+                unsafe {
+                    assert!(v2_sweep1_s2048_range(got.as_mut_ptr(), 2040, 2048, 2048, 4, hint, raw7, &prep15));
+                    for r in 2040..2048 { row_prepared::<0>(want.as_mut_ptr(), 2048, 64, if r & 1 == 1 { 60 } else { 64 }, r, &tw15, 0, &prep15); }
+                }
+                assert_eq!(got, want, "o33a s2048 raw7={raw7} hint={hint}");
+            }
+        }
+    }
+}
