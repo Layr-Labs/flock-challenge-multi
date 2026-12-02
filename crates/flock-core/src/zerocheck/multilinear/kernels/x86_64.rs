@@ -9264,7 +9264,7 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     debug_assert!(bk.b_mats.len() >= lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
     assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     unsafe {
         // [lane half][row-quad h][accumulator]: both windows of a 16-row set
         // land in the same accumulators (the odd one pre-scaled).
@@ -9291,8 +9291,10 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
                 macro_rules! pf_b {
                     ($win:expr) => {{
                         let wf = $win + 4;
-                        let off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
-                        for l in 0..7usize {
+                        let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                        let off = base_off + *B_WIN_PF_START.get_unchecked(wi);
+                        let lines = *B_WIN_PF_LINES.get_unchecked(wi);
+                        for l in 0..lines {
                             _mm_prefetch(bb.wrapping_add(off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
                     }};
@@ -9727,7 +9729,7 @@ unsafe fn r2_kara_v2_pipe_step(
     acc: &mut [[[[core::arch::x86_64::__m512i; 2]; 8]; 2]; 3],
     acc4: &mut [[[core::arch::x86_64::__m512i; 2]; 10]; 3],
 ) {
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     unsafe {
         let ahead = if w_nxt + 4 >= 30 { A_OCTA_BYTES + (w_nxt + 4 - 28) * 512 } else { (w_nxt + 4) * 512 };
@@ -9738,12 +9740,9 @@ unsafe fn r2_kara_v2_pipe_step(
         macro_rules! pf_b {
             ($win:expr) => {{
                 let wf = $win + 4;
-                let off = if wf >= 30 {
-                    B_OCTA_BYTES + *B_WIN_OFF.get_unchecked(wf - 30)
-                } else {
-                    *B_WIN_OFF.get_unchecked(wf - 2)
-                };
-                let lines = if wf == 29 { 4usize } else { 7usize };
+                let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                let off = base_off + *B_WIN_PF_START.get_unchecked(wi);
+                let lines = *B_WIN_PF_LINES.get_unchecked(wi);
                 for l in 0..lines {
                     _mm_prefetch(bb_nxt.wrapping_add(off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
@@ -9812,7 +9811,7 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
     crate::realign_frame64!();
     use crate::field::gf2_128::x86_64::{KaraGhashX4, f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
     debug_assert!(bk.b_mats.len() >= lo_size / 32);
@@ -9859,8 +9858,8 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
                     cur.rb_lo[0].as_mut_ptr(),
                     cur.rb_hi[0].as_mut_ptr(),
                 );
-                for l in 0..7usize {
-                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[4] + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                for l in 0..B_WIN_PF_LINES[4] {
+                    _mm_prefetch(b_blk.wrapping_add(B_WIN_PF_START[4] + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 gfni_fold_octa_b_window_rows_soa_v2(
                     b_blk.add(B_WIN_OFF[1]),
@@ -9871,8 +9870,8 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
                     cur.rb_lo[1].as_mut_ptr(),
                     cur.rb_hi[1].as_mut_ptr(),
                 );
-                for l in 0..7usize {
-                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[5] + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                for l in 0..B_WIN_PF_LINES[5] {
+                    _mm_prefetch(b_blk.wrapping_add(B_WIN_PF_START[5] + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
             }
             let mut t_nxt = 0usize;
@@ -10149,7 +10148,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
 ) -> ([F128; 8], [F128; 18]) {
     crate::realign_frame64!();
     use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF, B_WIN_PF_LINES, B_WIN_PF_START};
     use core::arch::x86_64::*;
     debug_assert!(lo_size.is_multiple_of(16));
     debug_assert!(!A31 || (B7 && lo_size.is_multiple_of(64)));
@@ -10187,8 +10186,10 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 let w = $w;
                 if (2..30).contains(&w) {
                     let wf = w + 4;
-                    let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
-                    for l in 0..7usize {
+                    let (base_off, wi) = if wf >= 30 { (B_OCTA_BYTES, wf - 30) } else { (0, wf - 2) };
+                    let pf_off = base_off + B_WIN_PF_START[wi];
+                    let nlines = B_WIN_PF_LINES[wi];
+                    for l in 0..nlines {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     rb[w] = gfni_fold_octa_b25_c8_registers(
