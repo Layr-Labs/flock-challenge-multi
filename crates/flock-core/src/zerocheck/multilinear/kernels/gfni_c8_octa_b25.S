@@ -275,658 +275,145 @@ flock_gfni_c8_octa_b_pair2_register_result:
     ret
 .size flock_gfni_c8_octa_b_pair2_register_result, .-flock_gfni_c8_octa_b_pair2_register_result
 
-// Direct jump-table variant of flock_gfni_c8_octa_b_pair2_register_result:
-//   - Dispatches pair_idx = (w0 - 2)/2 in 0..13 directly via PC-relative jump table
-//   - Zero OCTA_B_PAIR_PLAN table reads (-896 B L1D), zero movzx/shl plan decode
-//   - Zero cmp-4/cmp-2/test-1 phase-cascade branches (~250 branches/octa eliminated)
-//   - 99.7% vpternlogq pairing (pairs odd both with adjacent odd w0/w1 & q=63)
-//
-// Inputs:
-//   RDI = win0 (packed live qwords of w0)
-//   RSI = CFoldMats8.0 (8192 B: lo at +0..4095, hi at +4096..8191)
-//   EDX = pair_idx ((w0 - 2) / 2 in 0..13)
-//   RCX = &OctaBC8Kappa.0[w0 - 2] (4 x 64 B: w0_lo, w0_hi, w1_lo, w1_hi)
-//   R9  = win1 (packed live qwords of w0+1)
-// Returns:
-//   ZMM8  = w0 lanes 0..3, ZMM9  = w0 lanes 4..7,
-//   ZMM10 = w1 lanes 0..3, ZMM11 = w1 lanes 4..7.
-// Clobbers: flags, RAX, RCX, RDX, R8, R10, R11, ZMM0..11.
-// Preserves: RDI, RSI, R9, RBX, RBP, R12..15, ZMM12..31. No vzeroupper.
+// Flat-plan variant of flock_gfni_c8_octa_b_pair2_register_result:
+//   - Eliminates cmp-4/cmp-2/test-1 cascade inside runs (even pair runs use pure dec/jnz)
+//   - Pairs non-adjacent odd `both` qwords into vpternlogq
+//   - Eliminates all 57 variable-length solo run headers by flattening w0/w1 into pair streams
+//     (and folding any single leftover `both` odd qword into w0+w1 pairs -> 99.6% vpternlogq!).
+// Identical ABI & clobbers to flock_gfni_c8_octa_b_pair2_register_result.
 .p2align 6
-.globl flock_gfni_c8_octa_b_pair2_jt_register_result
-.hidden flock_gfni_c8_octa_b_pair2_jt_register_result
-.type flock_gfni_c8_octa_b_pair2_jt_register_result,@function
-flock_gfni_c8_octa_b_pair2_jt_register_result:
-    xor eax, eax
-    mov r11, rsi
-    jmp flock_gfni_c8_octa_b_pair2_jt_hook
-.size flock_gfni_c8_octa_b_pair2_jt_register_result, .-flock_gfni_c8_octa_b_pair2_jt_register_result
-
-// ---- Shared branchless / pure-dec-jnz micro-helpers ----
-.p2align 4
-.Lbjt_both4:
-    flock_c8_b_both2 0, 0
-    flock_c8_b_both2 16, 128
-    add r10, 32
-    add r8, 32
-    add rdx, 256
-    dec ecx
-    jnz .Lbjt_both4
-    ret
-
-.p2align 4
-.Lbjt_both22:
-    mov ecx, 5
-.Lbjt_both4_rem2:
-    call .Lbjt_both4
-.Lbjt_both2:
-    flock_c8_b_both2 0, 0
-    add r10, 16
-    add r8, 16
-    add rdx, 128
-    ret
-
-// w0 pair at [rdx, rdx+64] / [r10, r10+8] AND w1 pair at [rdx+448, rdx+512] / [r8, r8+8];
-// advances rdx += 576 (9 qwords), r10 += 16, r8 += 16.
-.p2align 4
-.Lbjt_w0_2_w1_2_gap7:
-    vpbroadcastq zmm4, [r10]
-    vpbroadcastq zmm5, [r10 + 8]
-    vgf2p8affineqb zmm0, zmm4, [rdx], 0
-    vgf2p8affineqb zmm1, zmm4, [rdx + 4096], 0
-    vgf2p8affineqb zmm2, zmm5, [rdx + 64], 0
-    vgf2p8affineqb zmm3, zmm5, [rdx + 4160], 0
-    vpternlogq zmm8, zmm0, zmm2, 0x96
-    vpternlogq zmm9, zmm1, zmm3, 0x96
-    vpbroadcastq zmm4, [r8]
-    vpbroadcastq zmm5, [r8 + 8]
-    vgf2p8affineqb zmm0, zmm4, [rdx + 448], 0
-    vgf2p8affineqb zmm1, zmm4, [rdx + 4544], 0
-    vgf2p8affineqb zmm2, zmm5, [rdx + 512], 0
-    vgf2p8affineqb zmm3, zmm5, [rdx + 4608], 0
-    vpternlogq zmm10, zmm0, zmm2, 0x96
-    vpternlogq zmm11, zmm1, zmm3, 0x96
-    add rdx, 576
-    add r10, 16
-    add r8, 16
-    ret
-
-// Paired tail: both at (q, d0, d1), w0 at (q+1, d0+1), w1 at (q+8, d1+1).
-// Advances rdx += 576 (q+9), r10 += 16 (d0+2), r8 += 16 (d1+2).
-.p2align 4
-.Lbjt_tail_b1_w01_w11:
-    vpbroadcastq zmm4, [r10]
-    vpbroadcastq zmm5, [r8]
-    vmovdqu64 zmm6, [rdx]
-    vmovdqu64 zmm7, [rdx + 4096]
-    vgf2p8affineqb zmm0, zmm4, zmm6, 0
-    vgf2p8affineqb zmm1, zmm4, zmm7, 0
-    vgf2p8affineqb zmm2, zmm5, zmm6, 0
-    vgf2p8affineqb zmm3, zmm5, zmm7, 0
-    vpbroadcastq zmm4, [r10 + 8]
-    vpbroadcastq zmm5, [r8 + 8]
-    vgf2p8affineqb zmm6, zmm4, [rdx + 64], 0
-    vpternlogq zmm8, zmm0, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm4, [rdx + 4160], 0
-    vpternlogq zmm9, zmm1, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm5, [rdx + 512], 0
-    vpternlogq zmm10, zmm2, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm5, [rdx + 4608], 0
-    vpternlogq zmm11, zmm3, zmm6, 0x96
-    add rdx, 576
-    add r10, 16
-    add r8, 16
-    ret
-
-// Paired odd both at (rdx, r10, r8) + odd both at (q=63, d0=49, d1=49).
-// Advances rdx += 64, r10 += 8, r8 += 8.
-.p2align 4
-.Lbjt_both1_plus_q63:
-    vpbroadcastq zmm4, [r10]
-    vpbroadcastq zmm5, [r8]
-    vmovdqu64 zmm6, [rdx]
-    vmovdqu64 zmm7, [rdx + 4096]
-    vgf2p8affineqb zmm0, zmm4, zmm6, 0
-    vgf2p8affineqb zmm1, zmm4, zmm7, 0
-    vgf2p8affineqb zmm2, zmm5, zmm6, 0
-    vgf2p8affineqb zmm3, zmm5, zmm7, 0
-    vpbroadcastq zmm4, [rdi + 392]
-    vpbroadcastq zmm5, [r9 + 392]
-    vmovdqu64 zmm6, [rsi + 4032]
-    vgf2p8affineqb zmm7, zmm4, zmm6, 0
-    vpternlogq zmm8, zmm0, zmm7, 0x96
-    vgf2p8affineqb zmm7, zmm5, zmm6, 0
-    vpternlogq zmm10, zmm2, zmm7, 0x96
-    vmovdqu64 zmm6, [rsi + 8128]
-    vgf2p8affineqb zmm7, zmm4, zmm6, 0
-    vpternlogq zmm9, zmm1, zmm7, 0x96
-    vgf2p8affineqb zmm7, zmm5, zmm6, 0
-    vpternlogq zmm11, zmm3, zmm7, 0x96
-    add rdx, 64
-    add r10, 8
-    add r8, 8
-    ret
-
-// Paired odd both at (rdx, r10, r8) + odd w0 at (rdx+64, r10+8).
-.p2align 4
-.Lbjt_b1_w01:
-    vpbroadcastq zmm4, [r10]
-    vpbroadcastq zmm5, [r8]
-    vmovdqu64 zmm6, [rdx]
-    vmovdqu64 zmm7, [rdx + 4096]
-    vgf2p8affineqb zmm0, zmm4, zmm6, 0
-    vgf2p8affineqb zmm1, zmm4, zmm7, 0
-    vgf2p8affineqb zmm2, zmm5, zmm6, 0
-    vgf2p8affineqb zmm3, zmm5, zmm7, 0
-    vpxorq zmm10, zmm10, zmm2
-    vpxorq zmm11, zmm11, zmm3
-    vpbroadcastq zmm4, [r10 + 8]
-    vgf2p8affineqb zmm6, zmm4, [rdx + 64], 0
-    vpternlogq zmm8, zmm0, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm4, [rdx + 4160], 0
-    vpternlogq zmm9, zmm1, zmm6, 0x96
-    ret
-
-// Loop of ecx pairs of w1 at (rdx, r8). Advances rdx += 128*ecx, r8 += 16*ecx.
-.p2align 4
-.Lbjt_w1_loop2:
-    vpbroadcastq zmm4, [r8]
-    vpbroadcastq zmm5, [r8 + 8]
-    vgf2p8affineqb zmm0, zmm4, [rdx], 0
-    vgf2p8affineqb zmm1, zmm4, [rdx + 4096], 0
-    vgf2p8affineqb zmm2, zmm5, [rdx + 64], 0
-    vgf2p8affineqb zmm3, zmm5, [rdx + 4160], 0
-    vpternlogq zmm10, zmm0, zmm2, 0x96
-    vpternlogq zmm11, zmm1, zmm3, 0x96
-    add rdx, 128
-    add r8, 16
-    dec ecx
-    jnz .Lbjt_w1_loop2
-    ret
-
-// Loop of ecx pairs of w0 at (rdx, r10). Advances rdx += 128*ecx, r10 += 16*ecx.
-.p2align 4
-.Lbjt_w0_loop2:
-    vpbroadcastq zmm4, [r10]
-    vpbroadcastq zmm5, [r10 + 8]
-    vgf2p8affineqb zmm0, zmm4, [rdx], 0
-    vgf2p8affineqb zmm1, zmm4, [rdx + 4096], 0
-    vgf2p8affineqb zmm2, zmm5, [rdx + 64], 0
-    vgf2p8affineqb zmm3, zmm5, [rdx + 4160], 0
-    vpternlogq zmm8, zmm0, zmm2, 0x96
-    vpternlogq zmm9, zmm1, zmm3, 0x96
-    add rdx, 128
-    add r10, 16
-    dec ecx
-    jnz .Lbjt_w0_loop2
-    ret
-
-// Smoothed-prefetch (4+4+5) + 1/3-hook variant of b_pair2_jt (`R345_B_INTERLEAVE` / `R345v4`):
-//   Inputs:
-//     RDI = win0, RSI = CFoldMats8.0, EDX = pair_idx (0..13), RCX = kappa, R9 = win1
-//     R11 = pf_ptr (next B prefetch base; emits 4 lines at entry, 4 at mid, 5 at fin)
-//     RAX = mid_hook (called once at the ~50% GFNI midpoint; may clobber RAX, RCX,
-//           RDX, R10, R11, ZMM0..7 and caller-owned ZMM12..31; MUST preserve
-//           RBX, RBP, RDI, RSI, R8, R9, R12..15, ZMM8..11)
-//   Returns: ZMM8..11 (exact same outputs as flock_gfni_c8_octa_b_pair2_jt_register_result).
-//   Preserves: RBX, RBP, R12..15, and any ZMM12..31 untouched by mid_hook.
-.p2align 6
-.globl flock_gfni_c8_octa_b_pair2_jt_hook
-.hidden flock_gfni_c8_octa_b_pair2_jt_hook
-.type flock_gfni_c8_octa_b_pair2_jt_hook,@function
-flock_gfni_c8_octa_b_pair2_jt_hook:
-    prefetcht0 [r11]
-    prefetcht0 [r11 + 64]
-    prefetcht0 [r11 + 128]
-    prefetcht0 [r11 + 192]
-    push rax
+.globl flock_gfni_c8_octa_b_pair2_flat_register_result
+.hidden flock_gfni_c8_octa_b_pair2_flat_register_result
+.type flock_gfni_c8_octa_b_pair2_flat_register_result,@function
+flock_gfni_c8_octa_b_pair2_flat_register_result:
     vmovdqu64 zmm8, [rcx]
     vmovdqu64 zmm9, [rcx + 64]
     vmovdqu64 zmm10, [rcx + 128]
     vmovdqu64 zmm11, [rcx + 192]
-    lea rax, [rip + .Ljtab_c8_b_pair2_h]
-    movsxd rdx, dword ptr [rax + 4*rdx]
-    add rax, rdx
-    jmp rax
+    mov r11, rdx
 
 .p2align 4
-.Lbjt_h0:
-    mov rax, [rsp + 8]
-    test al, 1
-    jz .Lbjt_h0_done
-    movsxd rcx, dword ptr [rax - 1]
+.Lb_flat_both_run:
+    movzx ecx, byte ptr [r11 + 3]
+    add r11, 4
     test ecx, ecx
-    jz .Lbjt_h0_done
-    lea rax, [rax + rcx - 1]
-    push rdx
-    push r10
-    push r11
-    call rax
-    pop r11
-    pop r10
-    pop rdx
-.Lbjt_h0_done:
-    ret
-
+    jz .Lb_flat_both_odd
+    movzx eax, byte ptr [r11 - 4]
+    shl eax, 6
+    lea rdx, [rsi + rax]
+    movzx eax, byte ptr [r11 - 3]
+    lea r10, [rdi + 8*rax]
+    movzx eax, byte ptr [r11 - 2]
+    lea r8, [r9 + 8*rax]
 .p2align 4
-.Lbjt_mid:
-    prefetcht0 [r11 + 256]
-    prefetcht0 [r11 + 320]
-    prefetcht0 [r11 + 384]
-    prefetcht0 [r11 + 448]
-    mov rax, [rsp + 8]
-    test rax, rax
-    jz .Lbjt_mid_done
-    test al, 1
-    jz .Lbjt_mid_call
-    movsxd rcx, dword ptr [rax + 3]
+.Lb_flat_both_loop2:
+    flock_c8_b_both2 0, 0
+    add r10, 16
+    add r8, 16
+    add rdx, 128
+    dec ecx
+    jnz .Lb_flat_both_loop2
+    jmp .Lb_flat_both_run
+
+.Lb_flat_both_odd:
+    movzx ecx, byte ptr [r11 + 3]
+    add r11, 4
     test ecx, ecx
-    jz .Lbjt_mid_done
-    lea rax, [rax + rcx - 1]
-.Lbjt_mid_call:
-    push rdx
-    push r10
-    push r11
-    call rax
-    pop r11
-    pop r10
-    pop rdx
-.Lbjt_mid_done:
-    ret
+    jz .Lb_flat_w0_loop
+    movzx eax, byte ptr [r11 - 4]
+    shl eax, 6
+    lea rdx, [rsi + rax]
+    movzx eax, byte ptr [r11 - 3]
+    vpbroadcastq zmm4, [rdi + 8*rax]
+    movzx eax, byte ptr [r11 - 2]
+    vpbroadcastq zmm5, [r9 + 8*rax]
+    vmovdqu64 zmm6, [rdx]
+    vmovdqu64 zmm7, [rdx + 4096]
+    vgf2p8affineqb zmm0, zmm4, zmm6, 0
+    vgf2p8affineqb zmm1, zmm4, zmm7, 0
+    vgf2p8affineqb zmm2, zmm5, zmm6, 0
+    vgf2p8affineqb zmm3, zmm5, zmm7, 0
+    movzx eax, byte ptr [r11]
+    shl eax, 6
+    lea rdx, [rsi + rax]
+    movzx eax, byte ptr [r11 + 1]
+    vpbroadcastq zmm4, [rdi + 8*rax]
+    movzx eax, byte ptr [r11 + 2]
+    vpbroadcastq zmm5, [r9 + 8*rax]
+    add r11, 4
+    vmovdqu64 zmm6, [rdx]
+    vgf2p8affineqb zmm7, zmm4, zmm6, 0
+    vpternlogq zmm8, zmm0, zmm7, 0x96
+    vgf2p8affineqb zmm7, zmm5, zmm6, 0
+    vpternlogq zmm10, zmm2, zmm7, 0x96
+    vmovdqu64 zmm6, [rdx + 4096]
+    vgf2p8affineqb zmm7, zmm4, zmm6, 0
+    vpternlogq zmm9, zmm1, zmm7, 0x96
+    vgf2p8affineqb zmm7, zmm5, zmm6, 0
+    vpternlogq zmm11, zmm3, zmm7, 0x96
 
 .p2align 4
-.Lbjt_h2:
-    mov rax, [rsp + 8]
-    test al, 1
-    jz .Lbjt_h2_done
-    movsxd rcx, dword ptr [rax + 7]
-    test ecx, ecx
-    jz .Lbjt_h2_done
-    lea rax, [rax + rcx - 1]
-    push rdx
-    push r10
-    push r11
-    call rax
-    pop r11
-    pop r10
-    pop rdx
-.Lbjt_h2_done:
-    ret
+.Lb_flat_w0_loop:
+    movzx eax, byte ptr [r11]
+    add r11, 4
+    cmp eax, 64
+    jae .Lb_flat_w1_loop
+    movzx ecx, byte ptr [r11 - 3]
+    movzx edx, byte ptr [r11 - 2]
+    movzx r8d, byte ptr [r11 - 1]
+    shl eax, 6
+    lea r10, [rsi + rax]
+    vpbroadcastq zmm4, [rdi + 8*rcx]
+    cmp edx, 64
+    jae .Lb_flat_w0_odd
+    shl edx, 6
+    lea rdx, [rsi + rdx]
+    vpbroadcastq zmm5, [rdi + 8*r8]
+    vgf2p8affineqb zmm0, zmm4, [r10], 0
+    vgf2p8affineqb zmm1, zmm4, [r10 + 4096], 0
+    vgf2p8affineqb zmm2, zmm5, [rdx], 0
+    vgf2p8affineqb zmm3, zmm5, [rdx + 4096], 0
+    vpternlogq zmm8, zmm0, zmm2, 0x96
+    vpternlogq zmm9, zmm1, zmm3, 0x96
+    jmp .Lb_flat_w0_loop
+.Lb_flat_w0_odd:
+    vgf2p8affineqb zmm0, zmm4, [r10], 0
+    vgf2p8affineqb zmm1, zmm4, [r10 + 4096], 0
+    vpxorq zmm8, zmm8, zmm0
+    vpxorq zmm9, zmm9, zmm1
 
 .p2align 4
-.Lbjth_fin:
-    prefetcht0 [r11 + 512]
-    prefetcht0 [r11 + 576]
-    prefetcht0 [r11 + 640]
-    prefetcht0 [r11 + 704]
-    prefetcht0 [r11 + 768]
-    add rsp, 8
+.Lb_flat_w1_loop:
+    movzx eax, byte ptr [r11]
+    add r11, 4
+    cmp eax, 64
+    jae .Lb_pair_fin
+    movzx ecx, byte ptr [r11 - 3]
+    movzx edx, byte ptr [r11 - 2]
+    movzx r8d, byte ptr [r11 - 1]
+    shl eax, 6
+    lea r10, [rsi + rax]
+    vpbroadcastq zmm4, [r9 + 8*rcx]
+    cmp edx, 64
+    jae .Lb_flat_w1_odd
+    shl edx, 6
+    lea rdx, [rsi + rdx]
+    vpbroadcastq zmm5, [r9 + 8*r8]
+    vgf2p8affineqb zmm0, zmm4, [r10], 0
+    vgf2p8affineqb zmm1, zmm4, [r10 + 4096], 0
+    vgf2p8affineqb zmm2, zmm5, [rdx], 0
+    vgf2p8affineqb zmm3, zmm5, [rdx + 4096], 0
+    vpternlogq zmm10, zmm0, zmm2, 0x96
+    vpternlogq zmm11, zmm1, zmm3, 0x96
+    jmp .Lb_flat_w1_loop
+.Lb_flat_w1_odd:
+    vgf2p8affineqb zmm0, zmm4, [r10], 0
+    vgf2p8affineqb zmm1, zmm4, [r10 + 4096], 0
+    vpxorq zmm10, zmm10, zmm0
+    vpxorq zmm11, zmm11, zmm1
     jmp .Lb_pair_fin
-
-.p2align 4
-.Lbjth_p0:
-    mov rdx, rsi
-    mov r8, r9
-    mov ecx, 3
-    call .Lbjt_w1_loop2
-    vpbroadcastq zmm4, [rdi + 320]
-    vpbroadcastq zmm5, [r9 + 392]
-    vmovdqu64 zmm6, [rsi + 4032]
-    vmovdqu64 zmm7, [rsi + 8128]
-    vgf2p8affineqb zmm0, zmm4, zmm6, 0
-    vgf2p8affineqb zmm1, zmm4, zmm7, 0
-    vgf2p8affineqb zmm2, zmm5, zmm6, 0
-    vgf2p8affineqb zmm3, zmm5, zmm7, 0
-    vpxorq zmm8, zmm8, zmm0
-    vpxorq zmm9, zmm9, zmm1
-    vpbroadcastq zmm5, [r8]
-    vgf2p8affineqb zmm6, zmm5, [rdx], 0
-    vpternlogq zmm10, zmm2, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm5, [rdx + 4096], 0
-    vpternlogq zmm11, zmm3, zmm6, 0x96
-    add rdx, 512
-    add r8, 8
-    mov ecx, 1
-    call .Lbjt_w1_loop2
-    mov r10, rdi
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 2
-    call .Lbjt_both4
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p1:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p2:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    call .Lbjt_both1_plus_q63
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p3:
-    lea rdx, [rsi + 320]
-    mov r8, r9
-    mov ecx, 1
-    call .Lbjt_w1_loop2
-    mov r10, rdi
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_b1_w01
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p4:
-    lea rdx, [rsi + 128]
-    mov r8, r9
-    mov ecx, 1
-    call .Lbjt_w1_loop2
-    mov r10, rdi
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_b1_w01
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p5:
-    vpbroadcastq zmm4, [rdi + 384]
-    vpbroadcastq zmm5, [r9 + 392]
-    vmovdqu64 zmm6, [rsi + 4032]
-    vmovdqu64 zmm7, [rsi + 8128]
-    vgf2p8affineqb zmm0, zmm4, zmm6, 0
-    vgf2p8affineqb zmm1, zmm4, zmm7, 0
-    vgf2p8affineqb zmm2, zmm5, zmm6, 0
-    vgf2p8affineqb zmm3, zmm5, zmm7, 0
-    vpxorq zmm8, zmm8, zmm0
-    vpxorq zmm9, zmm9, zmm1
-    vpbroadcastq zmm5, [r9]
-    vgf2p8affineqb zmm6, zmm5, [rsi], 0
-    vpternlogq zmm10, zmm2, zmm6, 0x96
-    vgf2p8affineqb zmm6, zmm5, [rsi + 4096], 0
-    vpternlogq zmm11, zmm3, zmm6, 0x96
-    lea rdx, [rsi + 64]
-    mov r10, rdi
-    lea r8, [r9 + 8]
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_tail_b1_w01_w11
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p6:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_w0_2_w1_2_gap7
-    call .Lbjt_mid
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 1
-    call .Lbjt_both4
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p7:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_both1_plus_q63
-    call .Lbjt_w0_2_w1_2_gap7
-    call .Lbjt_mid
-    mov ecx, 4
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 1
-    call .Lbjt_both4_rem2
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 1
-    call .Lbjt_both4_rem2
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p8:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h0
-    call .Lbjt_both2
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_h2
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p9:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_both1_plus_q63
-    call .Lbjt_h0
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_mid
-    mov ecx, 2
-    call .Lbjt_both4_rem2
-    call .Lbjt_tail_b1_w01_w11
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p10:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_w0_2_w1_2_gap7
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p11:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_both1_plus_q63
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4
-    call .Lbjt_mid
-    mov ecx, 1
-    call .Lbjt_both4_rem2
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 1
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p12:
-    mov rdx, rsi
-    mov r10, rdi
-    mov r8, r9
-    call .Lbjt_both2
-    call .Lbjt_w0_2_w1_2_gap7
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_tail_b1_w01_w11
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h2
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    jmp .Lbjth_fin
-
-.p2align 4
-.Lbjth_p13:
-    vpbroadcastq zmm4, [rdi]
-    vgf2p8affineqb zmm0, zmm4, [rsi], 0
-    vgf2p8affineqb zmm1, zmm4, [rsi + 4096], 0
-    vpxorq zmm8, zmm8, zmm0
-    vpxorq zmm9, zmm9, zmm1
-    lea rdx, [rsi + 384]
-    mov r8, r9
-    mov ecx, 1
-    call .Lbjt_w1_loop2
-    lea r10, [rdi + 8]
-    mov ecx, 2
-    call .Lbjt_both4
-    call .Lbjt_h0
-    mov ecx, 3
-    call .Lbjt_both4_rem2
-    call .Lbjt_mid
-    call .Lbjt_b1_w01
-    lea rdx, [rsi + 2496]
-    lea r10, [rdi + 200]
-    mov ecx, 5
-    call .Lbjt_w0_loop2
-    call .Lbjt_h2
-    mov ecx, 7
-    call .Lbjt_w0_loop2
-    jmp .Lbjth_fin
-
-.size flock_gfni_c8_octa_b_pair2_jt_hook, .-flock_gfni_c8_octa_b_pair2_jt_hook
+.size flock_gfni_c8_octa_b_pair2_flat_register_result, .-flock_gfni_c8_octa_b_pair2_flat_register_result
 .purgem flock_c8_b_both2
-
-.p2align 2
-.Ljtab_c8_b_pair2_h:
-    .long .Lbjth_p0  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p1  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p2  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p3  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p4  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p5  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p6  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p7  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p8  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p9  - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p10 - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p11 - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p12 - .Ljtab_c8_b_pair2_h
-    .long .Lbjth_p13 - .Ljtab_c8_b_pair2_h
 
 .section .rodata
 .p2align 6

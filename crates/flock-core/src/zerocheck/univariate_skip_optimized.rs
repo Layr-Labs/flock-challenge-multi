@@ -4324,72 +4324,6 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
             && (b_med_counts == [16, 15] || b_med_counts == [16, 14])
     );
     debug_assert!(!ranked_compact || ranked_one_rows_elided);
-    let n_lo = n_lo_and_inner - N_INNER;
-    let pf_windows = if zc_r1ab_pf_enabled() {
-        ZC_R1AB_PF_WINDOWS
-    } else {
-        0
-    };
-    let pf_spread = zc_r1ab_pf_spread_enabled();
-    let batch4 = ranked_compact && ranked_one_rows_elided
-        && n_lo == 12 && big_lo_size == 4096 && bank_bits == 7
-        && within_outer_mask == 1 && b_med_counts == [16, 14]
-        && eq_bot.len() == 128 && (mats.len() == 32 * 256 || {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni"))]
-            { ab_prepared.is_some() }
-            #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni")))]
-            { false }
-        })
-        && zc_r1_ab_batch4_enabled();
-    let wide = r1_eqfold_x4_enabled();
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni"))]
-    if batch4 && wide {
-        if let Some(prep) = ab_prepared
-            && prep.has_eq_psi()
-        {
-            if state.leaf_scratch.is_empty() {
-                state.leaf_scratch = vec![0u8; ab_leaf_accum::SCRATCH_DATA_BYTES + 63];
-            }
-            let prefetch_mode = if pf_windows == 0 { 0 } else if pf_spread { 1 } else { 2 };
-            let mut reduced = [core::arch::x86_64::_mm512_setzero_si512(); 16];
-            if unsafe {
-                ab_leaf_accum::try_run_prepared_eq_fused(
-                    prep,
-                    &mut state.leaf_scratch,
-                    ab_inner,
-                    x_hi,
-                    prefetch_mode,
-                    state.ab1_layout,
-                    &mut reduced,
-                )
-            } {
-                unsafe {
-                    if let Some((j, eq8)) = state.tc2_band {
-                        kernels::x86_64::finish_ab_reduced_banks_tc2_x86_avx512(
-                            &reduced,
-                            j,
-                            &eq8,
-                            &mut state.local_res_ab,
-                        );
-                    } else if let Some((q, eq4)) = state.tc_band {
-                        kernels::x86_64::finish_ab_reduced_banks_tc_x86_avx512(
-                            &reduced,
-                            q,
-                            &eq4,
-                            &mut state.local_res_ab,
-                        );
-                    } else {
-                        kernels::x86_64::finish_ab_reduced_banks_x86_avx512(
-                            &reduced,
-                            eq_hi_val,
-                            &mut state.local_res_ab,
-                        );
-                    }
-                }
-                return;
-            }
-        }
-    }
     let plane_len = eq_bot.len() * 16 * ELL;
     if state.plane_banks.len() != plane_len {
         if state.cached_plane_banks {
@@ -4407,6 +4341,7 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
     } else if !plane_first_write {
         state.plane_banks.fill(0);
     }
+    let n_lo = n_lo_and_inner - N_INNER;
     #[inline(always)]
     fn live_row_base(x_outer: usize, first_b_med: usize, compact: bool) -> usize {
         if compact {
@@ -4417,7 +4352,24 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
             x_outer * (1 << N_MEDIUM) * ELL + first_b_med * ELL
         }
     }
+    let pf_windows = if zc_r1ab_pf_enabled() {
+        ZC_R1AB_PF_WINDOWS
+    } else {
+        0
+    };
     let ab_inner_ptr = ab_inner.as_ptr();
+    let pf_spread = zc_r1ab_pf_spread_enabled();
+    let batch4 = ranked_compact && ranked_one_rows_elided
+        && n_lo == 12 && big_lo_size == 4096 && bank_bits == 7
+        && within_outer_mask == 1 && b_med_counts == [16, 14]
+        && eq_bot.len() == 128 && (mats.len() == 32 * 256 || {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni"))]
+            { ab_prepared.is_some() }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "vpclmulqdq", target_feature = "gfni")))]
+            { false }
+        })
+        && zc_r1_ab_batch4_enabled();
+    let wide = r1_eqfold_x4_enabled();
     let mut planes_pretransposed = false;
     if batch4 {
         let prefetch_mode = if pf_windows == 0 { 0 } else if pf_spread { 1 } else { 2 };
@@ -4938,7 +4890,7 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     let ab_prepared = if ab_leaf_accum::prepared_enabled() && ab1_gates {
         eq_fold_state.as_ref().and_then(|(eq_bot, mats, bank_bits)| {
             if eq_bot.len() == 128 && *bank_bits == 7 {
-                let mut prep = if direct_ab_setup && fold_scales.len() == 32 {
+                if direct_ab_setup && fold_scales.len() == 32 {
                     // These are the actual scales passed to build_ab_eq_fold_mats.
                     // The validated matrix constructor recovers the same values.
                     Some(ab_leaf_accum::Prepared::from_scales(&fold_scales))
@@ -4946,11 +4898,7 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
                     ab_leaf_accum::Prepared::new(mats)
                 } else {
                     None
-                }?;
-                if r1_eqfold_x4_enabled() && ab_leaf_accum::finalize_eq_fused_enabled() {
-                    prep.set_eq_bot(eq_bot);
                 }
-                Some(prep)
             } else {
                 None
             }
@@ -5072,8 +5020,6 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
         let slots: Vec<std::sync::Mutex<Option<[F128; ELL]>>> =
             (0..n_threads).map(|_| std::sync::Mutex::new(None)).collect();
         let spin = crate::r1_owner_awake::v1_spin_enabled();
-        let help_c = crate::r1_owner_awake::in_r1_both()
-            && crate::r1_owner_awake::ab_help_c_enabled();
         let caller = rayon::current_thread_index();
         let arrived = std::sync::atomic::AtomicUsize::new(0);
         let idle_taken = std::sync::atomic::AtomicBool::new(false);
@@ -5087,7 +5033,7 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
                 }
                 band(state.get_or_insert_with(WorkerStateAbOnly::new), x_hi);
             }
-            if spin && !help_c {
+            if spin {
                 crate::r1_owner_awake::ab_draining();
             }
             if let Some(state) = state {
@@ -5100,23 +5046,14 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
                 f();
                 crate::rstrace::evd("ab:idle", ctx.index() as u32);
             }
-            if help_c {
-                crate::r1_owner_awake::c_assist_poll();
-                if spin {
-                    crate::r1_owner_awake::ab_draining();
-                }
-            }
             arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if spin && Some(ctx.index()) == caller {
-                // Stay on CPU until every AB thread has parked its sum (and
-                // returned from C-assist), so the broadcast returns without a
-                // sleeping wake-up.
+                // Stay on CPU until every AB thread has parked its sum, so
+                // the broadcast returns without a sleeping wake-up.
                 let t0 = std::time::Instant::now();
-                let mut spins = 0u32;
                 while arrived.load(std::sync::atomic::Ordering::Acquire) < ctx.num_threads() {
                     core::hint::spin_loop();
-                    spins = spins.wrapping_add(1);
-                    if spins & 63 == 0 && t0.elapsed() > std::time::Duration::from_millis(20) {
+                    if t0.elapsed() > std::time::Duration::from_millis(20) {
                         break;
                     }
                 }

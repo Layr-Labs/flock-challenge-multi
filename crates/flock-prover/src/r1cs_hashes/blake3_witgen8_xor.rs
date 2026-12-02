@@ -938,30 +938,22 @@ unsafe fn row_product<const MODE: u8, const FIRST: bool, const PRUNE: bool>(
     ap: *const u64, bp: *const u64, ma: *const u64, mb: *const u64,
     acc: &mut [__m512i; 8],
 ) {
-    unsafe { row_product_ex::<MODE, FIRST, PRUNE, false>(ap, bp, ma, mb, acc) }
-}
-
-#[inline(always)]
-unsafe fn row_product_ex<const MODE: u8, const FIRST: bool, const PRUNE: bool, const RS: bool>(
-    ap: *const u64, bp: *const u64, ma: *const u64, mb: *const u64,
-    acc: &mut [__m512i; 8],
-) {
     unsafe {
         #[cfg(target_os = "linux")]
         if const { dense_b_mode(MODE) } {
-            *acc = dense_registers::run::<FIRST, RS>(ap, bp, ma, mb, *acc);
+            *acc = dense_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
             return;
         }
         #[cfg(target_os = "linux")]
         if const { PRUNE && ((MODE >= 2 && MODE <= 7) || (MODE >= 9 && MODE <= 14)) } {
             let pmb = if const { MODE >= 9 } { mb.add(PARTIAL_REV_U64) } else { mb.add(PARTIAL_FWD_U64) };
             *acc = match const { if MODE >= 9 { MODE - 7 } else { MODE } } {
-                2 => dense_registers::run_partial::<2, FIRST, RS>(ap, bp, ma, pmb, *acc),
-                3 => dense_registers::run_partial::<3, FIRST, RS>(ap, bp, ma, pmb, *acc),
-                4 => dense_registers::run_partial::<4, FIRST, RS>(ap, bp, ma, pmb, *acc),
-                5 => dense_registers::run_partial::<5, FIRST, RS>(ap, bp, ma, pmb, *acc),
-                6 => dense_registers::run_partial::<6, FIRST, RS>(ap, bp, ma, pmb, *acc),
-                7 => dense_registers::run_partial::<7, FIRST, RS>(ap, bp, ma, pmb, *acc),
+                2 => partial2_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                3 => partial3_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                4 => partial4_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                5 => partial5_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                6 => partial6_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                7 => partial7_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
                 _ => unreachable!(),
             };
             return;
@@ -1627,10 +1619,6 @@ unsafe fn ring_prepared_pack_partial_row<const TC: bool>(v: __m512i, subsets_u64
 static TERN_ACC_PAIR_ON: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TERN_ACC_PAIR").is_none());
 
-#[cfg(target_os = "linux")]
-static SEED_XOR_RS_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_XOR_RS").is_none());
-
 static B_STAGE_HOIST_ON: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_B_STAGE_HOIST").is_none());
 
@@ -1759,7 +1747,7 @@ struct PairBuf([__m512i; 8]);
 ///   before paced 1-line/step `vmovntdq [b_dst]` -> eliminates ~89 STLF stalls & 6-line NT burst).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool, const TERN_PAIR: bool, const HOIST_B: bool, const RS: bool>(
+unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool, const TERN_PAIR: bool, const HOIST_B: bool>(
     a_dst: *mut u32,
     b_dst: *mut u32,
     ap: &[u64; 64],
@@ -1787,22 +1775,22 @@ unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool
         macro_rules! dispatch_row {
             ($k:expr, $first:expr) => {
                 match mode(BLK, $k) {
-                    0 => row_product_ex::<0, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    1 => row_product_ex::<1, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    2 => row_product_ex::<2, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    3 => row_product_ex::<3, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    4 => row_product_ex::<4, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    5 => row_product_ex::<5, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    6 => row_product_ex::<6, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    7 => row_product_ex::<7, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    8 => row_product_ex::<8, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    9 => row_product_ex::<9, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    10 => row_product_ex::<10, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    11 => row_product_ex::<11, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    12 => row_product_ex::<12, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    13 => row_product_ex::<13, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    14 => row_product_ex::<14, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
-                    15 => row_product_ex::<15, $first, true, RS>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    0 => row_product::<0, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    1 => row_product::<1, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    2 => row_product::<2, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    3 => row_product::<3, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    4 => row_product::<4, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    5 => row_product::<5, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    6 => row_product::<6, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    7 => row_product::<7, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    8 => row_product::<8, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    9 => row_product::<9, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    10 => row_product::<10, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    11 => row_product::<11, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    12 => row_product::<12, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    13 => row_product::<13, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    14 => row_product::<14, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    15 => row_product::<15, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
                     _ => unreachable!(),
                 }
             };
@@ -1855,7 +1843,7 @@ unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool
                         OP_SKIP => {}
                         OP_FIRST => { dispatch_row!(k, true); }
                         OP_STORE => {
-                            dense_registers::run_store::<RS>(
+                            dense_registers::run_store(
                                 ap.as_ptr().add(k * 8),
                                 bp.add(k * 8),
                                 m.add(k * BANK_STRIDE),
@@ -1864,7 +1852,7 @@ unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool
                             );
                         }
                         OP_TERN => {
-                            *acc = dense_registers::run_tern::<RS>(
+                            *acc = dense_registers::run_tern(
                                 ap.as_ptr().add(k * 8),
                                 bp.add(k * 8),
                                 m.add(k * BANK_STRIDE),
@@ -1932,7 +1920,7 @@ unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn project_octa_tc2_uop_row_cold<const TERN_PAIR: bool, const HOIST_B: bool, const RS: bool>(
+unsafe fn project_octa_tc2_uop_row_cold<const TERN_PAIR: bool, const HOIST_B: bool>(
     proj: &StreamProj<'_>,
     blk: usize,
     a_dst: *mut u32,
@@ -1957,9 +1945,9 @@ unsafe fn project_octa_tc2_uop_row_cold<const TERN_PAIR: bool, const HOIST_B: bo
         macro_rules! run_dyn {
             ($b:literal) => {
                 if pend_live {
-                    project_const_octa_tc2_uop_row::<$b, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init)
+                    project_const_octa_tc2_uop_row::<$b, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init)
                 } else {
-                    project_const_octa_tc2_uop_row::<$b, false, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init)
+                    project_const_octa_tc2_uop_row::<$b, false, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init)
                 }
             };
         }
@@ -2001,7 +1989,7 @@ unsafe fn project_octa_tc2_uop_row_cold<const TERN_PAIR: bool, const HOIST_B: bo
 /// Row-interleaved + slimmed octa+TC2 projection fast path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: bool, const RS: bool>(
+unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: bool>(
     proj: &StreamProj<'_>,
     blk: usize,
     a_dst: *mut u32,
@@ -2023,7 +2011,7 @@ unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: b
         let m = t.0.as_ptr();
         let p = proj.ab_pend;
         if (blk >= 3) != (*p).live {
-            project_octa_tc2_uop_row_cold::<TERN_PAIR, HOIST_B, RS>(proj, blk, a_dst, b_dst, ap, ar_row, br_row, m, zero_init);
+            project_octa_tc2_uop_row_cold::<TERN_PAIR, HOIST_B>(proj, blk, a_dst, b_dst, ap, ar_row, br_row, m, zero_init);
             return;
         }
         let mut bp_aligned = core::mem::MaybeUninit::<Slots64>::uninit();
@@ -2035,34 +2023,34 @@ unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: b
         let p_s_lo = (*p).stride << 11;
         let p_s_hi = p_s_lo << 5;
         let out = match blk {
-                2 => project_const_octa_tc2_uop_row::<2, false, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, core::ptr::null_mut(), 0, 0, m, zero_init),
-                3 => project_const_octa_tc2_uop_row::<3, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                4 => project_const_octa_tc2_uop_row::<4, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                5 => project_const_octa_tc2_uop_row::<5, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                6 => project_const_octa_tc2_uop_row::<6, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                7 => project_const_octa_tc2_uop_row::<7, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                8 => project_const_octa_tc2_uop_row::<8, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                9 => project_const_octa_tc2_uop_row::<9, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                10 => project_const_octa_tc2_uop_row::<10, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                11 => project_const_octa_tc2_uop_row::<11, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                12 => project_const_octa_tc2_uop_row::<12, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                13 => project_const_octa_tc2_uop_row::<13, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                14 => project_const_octa_tc2_uop_row::<14, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                15 => project_const_octa_tc2_uop_row::<15, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                16 => project_const_octa_tc2_uop_row::<16, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                17 => project_const_octa_tc2_uop_row::<17, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                18 => project_const_octa_tc2_uop_row::<18, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                19 => project_const_octa_tc2_uop_row::<19, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                20 => project_const_octa_tc2_uop_row::<20, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                21 => project_const_octa_tc2_uop_row::<21, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                22 => project_const_octa_tc2_uop_row::<22, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                23 => project_const_octa_tc2_uop_row::<23, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                24 => project_const_octa_tc2_uop_row::<24, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                25 => project_const_octa_tc2_uop_row::<25, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                26 => project_const_octa_tc2_uop_row::<26, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                27 => project_const_octa_tc2_uop_row::<27, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                28 => project_const_octa_tc2_uop_row::<28, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
-                29 => project_const_octa_tc2_uop_row::<29, true, TERN_PAIR, HOIST_B, RS>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                2 => project_const_octa_tc2_uop_row::<2, false, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, core::ptr::null_mut(), 0, 0, m, zero_init),
+                3 => project_const_octa_tc2_uop_row::<3, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                4 => project_const_octa_tc2_uop_row::<4, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                5 => project_const_octa_tc2_uop_row::<5, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                6 => project_const_octa_tc2_uop_row::<6, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                7 => project_const_octa_tc2_uop_row::<7, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                8 => project_const_octa_tc2_uop_row::<8, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                9 => project_const_octa_tc2_uop_row::<9, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                10 => project_const_octa_tc2_uop_row::<10, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                11 => project_const_octa_tc2_uop_row::<11, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                12 => project_const_octa_tc2_uop_row::<12, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                13 => project_const_octa_tc2_uop_row::<13, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                14 => project_const_octa_tc2_uop_row::<14, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                15 => project_const_octa_tc2_uop_row::<15, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                16 => project_const_octa_tc2_uop_row::<16, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                17 => project_const_octa_tc2_uop_row::<17, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                18 => project_const_octa_tc2_uop_row::<18, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                19 => project_const_octa_tc2_uop_row::<19, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                20 => project_const_octa_tc2_uop_row::<20, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                21 => project_const_octa_tc2_uop_row::<21, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                22 => project_const_octa_tc2_uop_row::<22, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                23 => project_const_octa_tc2_uop_row::<23, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                24 => project_const_octa_tc2_uop_row::<24, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                25 => project_const_octa_tc2_uop_row::<25, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                26 => project_const_octa_tc2_uop_row::<26, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                27 => project_const_octa_tc2_uop_row::<27, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                28 => project_const_octa_tc2_uop_row::<28, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
+                29 => project_const_octa_tc2_uop_row::<29, true, TERN_PAIR, HOIST_B>(a_dst, b_dst, ap, bp, pair_buf, ar_row, br_row, b_stage, p, p_base, p_s_lo, p_s_hi, m, zero_init),
                 _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
         };
         let base = (*p).tc2_base.add(blk * 64 - proj.out_bias);
@@ -2107,17 +2095,12 @@ pub(super) unsafe fn project_octa_tc2_uop_row(
         let tern = *TERN_ACC_PAIR_ON;
         #[cfg(not(target_os = "linux"))]
         let tern = false;
-        #[cfg(target_os = "linux")]
-        let rs = *SEED_XOR_RS_ON;
-        #[cfg(not(target_os = "linux"))]
-        let rs = false;
         let hoist = *B_STAGE_HOIST_ON;
-        match (tern, hoist, rs) {
-            (true, true, true) => project_octa_tc2_uop_row_inner::<true, true, true>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
-            (true, true, false) => project_octa_tc2_uop_row_inner::<true, true, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
-            (true, false, _) => project_octa_tc2_uop_row_inner::<true, false, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
-            (false, true, _) => project_octa_tc2_uop_row_inner::<false, true, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
-            (false, false, _) => project_octa_tc2_uop_row_inner::<false, false, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
+        match (tern, hoist) {
+            (true, true) => project_octa_tc2_uop_row_inner::<true, true>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
+            (true, false) => project_octa_tc2_uop_row_inner::<true, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
+            (false, true) => project_octa_tc2_uop_row_inner::<false, true>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
+            (false, false) => project_octa_tc2_uop_row_inner::<false, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
         }
     }
 }
@@ -2580,10 +2563,10 @@ mod tests {
                     let b_dst = b_buf.as_mut_ptr().add(bo).cast::<u32>();
                     let cz_dst = cz.as_mut_ptr().add(word & (COLS * 4 - 1));
                     match (tern, hoist) {
-                        (true, true) => project_octa_tc2_uop_row_inner::<true, true, true>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
-                        (true, false) => project_octa_tc2_uop_row_inner::<true, false, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
-                        (false, true) => project_octa_tc2_uop_row_inner::<false, true, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
-                        (false, false) => project_octa_tc2_uop_row_inner::<false, false, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
+                        (true, true) => project_octa_tc2_uop_row_inner::<true, true>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
+                        (true, false) => project_octa_tc2_uop_row_inner::<true, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
+                        (false, true) => project_octa_tc2_uop_row_inner::<false, true>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
+                        (false, false) => project_octa_tc2_uop_row_inner::<false, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
                     }
                     _mm_sfence();
                 }
@@ -2625,3 +2608,27 @@ mod defer_tests;
 #[cfg(target_os = "linux")]
 #[path = "blake3_witgen8_xor_registers.rs"]
 mod dense_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial2.rs"]
+mod partial2_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial3.rs"]
+mod partial3_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial4.rs"]
+mod partial4_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial5.rs"]
+mod partial5_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial6.rs"]
+mod partial6_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial7.rs"]
+mod partial7_registers;

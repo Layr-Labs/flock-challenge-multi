@@ -453,19 +453,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         target_feature = "vpclmulqdq"
     ))]
     let fast = {
-        let can_cfold = zc_gfni_enabled() && cfold_bake_enabled();
-        let can_wtab = kernels::x86_64::zc_wtab_enabled() && lo_size.is_multiple_of(8);
-        let ok = kernels::x86_64::fold2_packed_c4_lm_wtab_route_ok(
-            can_cfold,
-            kernels::x86_64::zc_c4_lm_enabled(),
-            lo_size,
-            can_cfold,
-            can_wtab,
-        );
-        let skip_legacy = cfg!(all(target_os = "linux", target_feature = "avx512bw"))
-            && octa.is_some()
-            && std::env::var_os("FLOCK_NO_R345_SKIP_DEAD_PREP").is_none();
-        let cfold = (ok && !skip_legacy).then(|| {
+        let cfold = (zc_gfni_enabled() && cfold_bake_enabled()).then(|| {
             let one = F128::ONE;
             let (r1, r2) = (rho[0], rho[1]);
             kernels::x86_64::build_cfold_mats(
@@ -473,16 +461,25 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                 [(one + r1) * (one + r2), r1 * (one + r2), (one + r1) * r2, r1 * r2],
             )
         });
-        let wtab = (ok && !skip_legacy).then(|| match pre_wtab {
-            // Lane gl1: built from the same eq_lo during round one.
-            Some(w) if w.len() == eq_lo.len() => w.to_vec(),
-            _ => build_w_pair_table(eq_lo),
+        let wtab = (kernels::x86_64::zc_wtab_enabled() && lo_size.is_multiple_of(8)).then(|| {
+            match pre_wtab {
+                // Lane gl1: built from the same eq_lo during round one.
+                Some(w) if w.len() == eq_lo.len() => w.to_vec(),
+                _ => build_w_pair_table(eq_lo),
+            }
         });
+        let ok = kernels::x86_64::fold2_packed_c4_lm_wtab_route_ok(
+            cfold.is_some(),
+            kernels::x86_64::zc_c4_lm_enabled(),
+            lo_size,
+            cfold.is_some(),
+            wtab.is_some(),
+        );
         let nt_out = kernels::x86_64::zc_fold_nt_enabled()
             && eighth >= (1 << 23)
             && (a_out.as_ptr() as usize) % 16 == 0
             && (b_out.as_ptr() as usize) % 16 == 0;
-        if ok { Some((cfold, wtab, nt_out)) } else { None }
+        if ok { Some((cfold.unwrap(), wtab.unwrap(), nt_out)) } else { None }
     };
     crate::rstrace::ev("r345:s2", 0);
     #[cfg(not(all(
@@ -581,7 +578,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                 target_feature = "gfni",
                 target_feature = "vpclmulqdq"
             ))]
-            let out = if let Some((Some(c), Some(wt), nt)) = fast.as_ref() {
+            let out = if let Some((c, wt, nt)) = fast.as_ref() {
                 let (ap, bp) = (a_packed.as_ptr(), b_packed.as_ptr());
                 // SAFETY: the packed inputs expose 8 readable bytes for every
                 // row 8·out_base .. 8·(out_base + chunk_out); the cfg gate

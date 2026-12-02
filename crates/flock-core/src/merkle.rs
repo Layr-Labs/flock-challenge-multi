@@ -334,28 +334,6 @@ fn blake3_hash_many<const N: usize>(
     flags_end: u8,
 ) {
     assert_eq!(data.len(), out.len() * N);
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_os = "linux",
-        target_feature = "avx512f",
-        target_feature = "avx512vl"
-    ))]
-    let (data, out) = if N == 64
-        && flags == BLAKE3_PARENT
-        && flags_start == 0
-        && flags_end == 0
-        && out.len() >= 32
-        && contiguous::v6_parent_contig_enabled()
-    {
-        let full = out.len() & !15;
-        contiguous::hash_many::<N>(&data[..full * N], &mut out[..full], flags, flags_start, flags_end);
-        (&data[full * N..], &mut out[full..])
-    } else {
-        (data, out)
-    };
-    if out.is_empty() {
-        return;
-    }
     let plat = blake3_platform();
     for (outs, msgs) in out
         .chunks_mut(BLAKE3_BATCH)

@@ -1111,258 +1111,12 @@ mod blake3_pow_avx512 {
         std::array::from_fn(|k| xor(vs[k][0], vs[k][8]))
     }
 
-    /// Slice O25b (`FLOCK_NO_POW_ZERO_SPILL=1`): 1-group (16-lane) zero-spill
-    /// BLAKE3 PoW kernel with Port-5 `vpshufb` for `ror16`/`ror8`.
-    /// Eliminates all ~112 ZMM stack spills/iter from `GROUPS = 2` (44 live
-    /// ZMMs -> 30/32 ZMMs), balances rotations 50/50 across P0/P5, shrinks
-    /// hot loop code size ~7×, and halves `stop()` latency (16 vs 32 nonces).
-    fn pow_zero_spill_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_POW_ZERO_SPILL").is_none()
-        });
-        *ON
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn xor_ror_p5(mut x: V, y: V, mask: V) -> V {
-        core::arch::asm!(
-            "vpxord {x:z}, {x:z}, {y:z}",
-            "vpshufb {x:z}, {x:z}, {m:z}",
-            x = inlateout(zmm_reg) x,
-            y = in(zmm_reg) y,
-            m = in(zmm_reg) mask,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        x
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-    unsafe fn g_p5(
-        v: &mut [V; 16],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        mx: V,
-        my: V,
-        rot16: V,
-        rot8: V,
-    ) {
-        v[a] = add(add(v[a], v[b]), mx);
-        v[d] = xor_ror_p5(v[d], v[a], rot16);
-        v[c] = add(v[c], v[d]);
-        v[b] = ror::<12>(xor(v[b], v[c]));
-        v[a] = add(add(v[a], v[b]), my);
-        v[d] = xor_ror_p5(v[d], v[a], rot8);
-        v[c] = add(v[c], v[d]);
-        v[b] = ror::<7>(xor(v[b], v[c]));
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-    unsafe fn g_no_b_p5(
-        v: &mut [V; 16],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        mx: V,
-        my: V,
-        rot16: V,
-        rot8: V,
-    ) {
-        v[a] = add(add(v[a], v[b]), mx);
-        v[d] = xor_ror_p5(v[d], v[a], rot16);
-        v[c] = add(v[c], v[d]);
-        let b1 = ror::<12>(xor(v[b], v[c]));
-        v[a] = add(add(v[a], b1), my);
-        v[d] = xor_ror_p5(v[d], v[a], rot8);
-        v[c] = add(v[c], v[d]);
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-    unsafe fn g_a_only_p5(
-        v: &mut [V; 16],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        mx: V,
-        my: V,
-        rot16: V,
-    ) {
-        v[a] = add(add(v[a], v[b]), mx);
-        let d1 = xor_ror_p5(v[d], v[a], rot16);
-        let c1 = add(v[c], d1);
-        let b1 = ror::<12>(xor(v[b], c1));
-        v[a] = add(add(v[a], b1), my);
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-    unsafe fn g_from_d_p5(
-        v: &mut [V; 16],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        my: V,
-        rot8: V,
-    ) {
-        v[c] = add(v[c], v[d]);
-        v[b] = ror::<12>(xor(v[b], v[c]));
-        v[a] = add(add(v[a], v[b]), my);
-        v[d] = xor_ror_p5(v[d], v[a], rot8);
-        v[c] = add(v[c], v[d]);
-        v[b] = ror::<7>(xor(v[b], v[c]));
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
-    unsafe fn g_from_a_p5(
-        v: &mut [V; 16],
-        a: usize,
-        b: usize,
-        c: usize,
-        d: usize,
-        my: V,
-        rot16: V,
-        rot8: V,
-    ) {
-        v[d] = xor_ror_p5(v[d], v[a], rot16);
-        g_from_d_p5(v, a, b, c, d, my, rot8);
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn round_1g_p5(v: &mut [V; 16], m: &Msg, s: &[usize; 16], rot16: V, rot8: V) {
-        g_p5(v, 0, 4, 8, 12, m.w(s[0]), m.w(s[1]), rot16, rot8);
-        g_p5(v, 1, 5, 9, 13, m.w(s[2]), m.w(s[3]), rot16, rot8);
-        g_p5(v, 2, 6, 10, 14, m.w(s[4]), m.w(s[5]), rot16, rot8);
-        g_p5(v, 3, 7, 11, 15, m.w(s[6]), m.w(s[7]), rot16, rot8);
-        g_p5(v, 0, 5, 10, 15, m.w(s[8]), m.w(s[9]), rot16, rot8);
-        g_p5(v, 1, 6, 11, 12, m.w(s[10]), m.w(s[11]), rot16, rot8);
-        g_p5(v, 2, 7, 8, 13, m.w(s[12]), m.w(s[13]), rot16, rot8);
-        g_p5(v, 3, 4, 9, 14, m.w(s[14]), m.w(s[15]), rot16, rot8);
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn round_final_1g_p5(v: &mut [V; 16], m: &Msg, rot16: V, rot8: V) {
-        let s = &MSG_SCHEDULE[6];
-        g_no_b_p5(v, 0, 4, 8, 12, m.w(s[0]), m.w(s[1]), rot16, rot8);
-        g_p5(v, 1, 5, 9, 13, m.w(s[2]), m.w(s[3]), rot16, rot8);
-        g_no_b_p5(v, 2, 6, 10, 14, m.w(s[4]), m.w(s[5]), rot16, rot8);
-        g_p5(v, 3, 7, 11, 15, m.w(s[6]), m.w(s[7]), rot16, rot8);
-        g_a_only_p5(v, 0, 5, 10, 15, m.w(s[8]), m.w(s[9]), rot16);
-        g_no_b_p5(v, 2, 7, 8, 13, m.w(s[12]), m.w(s[13]), rot16, rot8);
-    }
-
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn compress_word0_1g<const FOLD: bool>(
-        pre: &Prep,
-        m: &Msg,
-        rot16: V,
-        rot8: V,
-    ) -> V {
-        let mut v = pre.p;
-        if FOLD {
-            v[0] = add(pre.k05, m.n_lo);
-            g_from_a_p5(&mut v, 0, 5, 10, 15, m.n_hi, rot16, rot8);
-            let s = &MSG_SCHEDULE[1];
-            v[0] = add(v[0], pre.k1);
-            g_from_a_p5(&mut v, 0, 4, 8, 12, m.w(s[1]), rot16, rot8);
-            v[1] = add(v[5], pre.k2);
-            g_from_a_p5(&mut v, 1, 5, 9, 13, m.w(s[3]), rot16, rot8);
-            v[2] = pre.k3;
-            v[14] = pre.k4;
-            g_from_d_p5(&mut v, 2, 6, 10, 14, m.w(s[5]), rot8);
-            v[3] = pre.k5;
-            g_from_a_p5(&mut v, 3, 7, 11, 15, m.w(s[7]), rot16, rot8);
-            g_p5(&mut v, 0, 5, 10, 15, m.w(s[8]), m.w(s[9]), rot16, rot8);
-            g_p5(&mut v, 1, 6, 11, 12, m.w(s[10]), m.w(s[11]), rot16, rot8);
-            g_p5(&mut v, 2, 7, 8, 13, m.w(s[12]), m.w(s[13]), rot16, rot8);
-            g_p5(&mut v, 3, 4, 9, 14, m.w(s[14]), m.w(s[15]), rot16, rot8);
-        } else {
-            g_p5(&mut v, 0, 5, 10, 15, m.n_lo, m.n_hi, rot16, rot8);
-            round_1g_p5(&mut v, m, &MSG_SCHEDULE[1], rot16, rot8);
-        }
-        round_1g_p5(&mut v, m, &MSG_SCHEDULE[2], rot16, rot8);
-        round_1g_p5(&mut v, m, &MSG_SCHEDULE[3], rot16, rot8);
-        round_1g_p5(&mut v, m, &MSG_SCHEDULE[4], rot16, rot8);
-        round_1g_p5(&mut v, m, &MSG_SCHEDULE[5], rot16, rot8);
-        round_final_1g_p5(&mut v, m, rot16, rot8);
-        xor(v[0], v[8])
-    }
-
-    #[inline(never)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    unsafe fn scan_prepared_1g_impl<const FOLD: bool, const HI0: bool, F: Fn() -> bool>(
-        pre: &Prep,
-        start: u64,
-        end: u64,
-        stop: F,
-    ) -> Option<u64> {
-        let zero = _mm512_setzero_si512();
-        let bswap = _mm512_set4_epi32(0x0C0D_0E0F, 0x0809_0A0B, 0x0405_0607, 0x0001_0203);
-        let rot16 = _mm512_set4_epi32(0x0D0C_0F0E, 0x0908_0B0A, 0x0504_0706, 0x0100_0302);
-        let rot8 = _mm512_set4_epi32(0x0C0F_0E0D, 0x080B_0A09, 0x0407_0605, 0x0003_0201);
-        let lane_idx: [u32; 16] = std::array::from_fn(|i| i as u32);
-        let lane_idx_v = _mm512_loadu_si512(lane_idx.as_ptr().cast());
-        let step16 = _mm512_set1_epi32(16);
-        let mut lo_cur = _mm512_add_epi32(_mm512_set1_epi32(start as u32 as i32), lane_idx_v);
-        let mut base = start;
-        while base < end {
-            if stop() {
-                return None;
-            }
-            let n = (end - base).min(16) as u32;
-            let (lo, hi) = if HI0 {
-                (lo_cur, zero)
-            } else {
-                let lo_base = _mm512_set1_epi32(base as u32 as i32);
-                let lo = _mm512_add_epi32(lo_base, lane_idx_v);
-                let carry: __mmask16 = _mm512_cmplt_epu32_mask(lo, lo_base);
-                let hi_base = _mm512_set1_epi32((base >> 32) as u32 as i32);
-                let hi = _mm512_mask_add_epi32(hi_base, carry, hi_base, _mm512_set1_epi32(1));
-                (lo, hi)
-            };
-            let m = Msg {
-                dig: pre.dig,
-                n_lo: lo,
-                n_hi: hi,
-                zero,
-            };
-            #[cfg(feature = "hash-count")]
-            super::fs_count::POW_SHA256.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-            let h0 = compress_word0_1g::<FOLD>(pre, &m, rot16, rot8);
-            let rev = _mm512_shuffle_epi8(h0, bswap);
-            let mut mask: u32 = _mm512_cmplt_epu32_mask(rev, pre.thresh) as u32;
-            if n < 16 {
-                mask &= (1u32 << n) - 1;
-            }
-            if mask != 0 {
-                return Some(base + u64::from(mask.trailing_zeros()));
-            }
-            if HI0 {
-                lo_cur = _mm512_add_epi32(lo_cur, step16);
-            }
-            base += u64::from(n);
-        }
-        let _ = pre.bits;
-        None
-    }
-
     /// Smallest nonce in `start .. start + len` (saturating) passing the
     /// PoW, or `None` — or `None` early once `stop()` returns true (checked
-    /// once per 16-nonce step in the zero-spill path; the caller only stops
-    /// chunks whose answer no longer matters). `fold` selects
-    /// [`compress_word0_folded`] (with the zero high nonce word constant-folded
-    /// when the whole range is below 2^32) over [`compress_word0`].
+    /// once per 32-nonce step; the caller only stops chunks whose answer no
+    /// longer matters). `fold` selects [`compress_word0_folded`] (with the
+    /// zero high nonce word constant-folded when the whole range is below
+    /// 2^32) over [`compress_word0`].
     pub(super) fn scan_prepared<F: Fn() -> bool>(
         pre: &Prep,
         start: u64,
@@ -1372,34 +1126,6 @@ mod blake3_pow_avx512 {
     ) -> Option<u64> {
         let end = start.saturating_add(len);
         // SAFETY: module is cfg-gated on compile-time AVX-512F + BW.
-        unsafe {
-            if pow_zero_spill_enabled() {
-                if fold && end <= 1u64 << 32 {
-                    scan_prepared_1g_impl::<true, true, F>(pre, start, end, stop)
-                } else if fold {
-                    scan_prepared_1g_impl::<true, false, F>(pre, start, end, stop)
-                } else {
-                    scan_prepared_1g_impl::<false, false, F>(pre, start, end, stop)
-                }
-            } else if fold && end <= 1u64 << 32 {
-                scan_prepared_impl::<true, true, F>(pre, start, end, stop)
-            } else if fold {
-                scan_prepared_impl::<true, false, F>(pre, start, end, stop)
-            } else {
-                scan_prepared_impl::<false, false, F>(pre, start, end, stop)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn scan_prepared_legacy<F: Fn() -> bool>(
-        pre: &Prep,
-        start: u64,
-        len: u64,
-        fold: bool,
-        stop: F,
-    ) -> Option<u64> {
-        let end = start.saturating_add(len);
         unsafe {
             if fold && end <= 1u64 << 32 {
                 scan_prepared_impl::<true, true, F>(pre, start, end, stop)
@@ -1411,8 +1137,6 @@ mod blake3_pow_avx512 {
         }
     }
 
-    #[cold]
-    #[inline(never)]
     #[allow(unsafe_op_in_unsafe_fn)]
     unsafe fn scan_prepared_impl<const FOLD: bool, const HI0: bool, F: Fn() -> bool>(
         pre: &Prep,
@@ -2005,7 +1729,7 @@ static TEAM: std::sync::LazyLock<TeamKnobs> = std::sync::LazyLock::new(|| TeamKn
     small_bits: env_knob("FLOCK_GRIND_SMALL_BITS", 0) as u32,
     small_team: env_knob("FLOCK_GRIND_SMALL_TEAM", 4) as usize,
     detach: env_knob("FLOCK_GRIND_DETACH", 1) != 0,
-    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 60),
+    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 1),
 });
 
 /// Low-latency PoW grind (x86 AVX-512, BLAKE3, `1 ≤ bits ≤ 32`), or `None`
@@ -2791,18 +2515,7 @@ mod tests {
                             assert_eq!(
                                 blake3_pow_avx512::scan_prepared(&pre, start, len, fold, || false),
                                 want,
-                                "prepared 1g fold={fold}: start={start} len={len} bits={bits}"
-                            );
-                            assert_eq!(
-                                blake3_pow_avx512::scan_prepared_legacy(
-                                    &pre,
-                                    start,
-                                    len,
-                                    fold,
-                                    || false
-                                ),
-                                want,
-                                "prepared legacy fold={fold}: start={start} len={len} bits={bits}"
+                                "prepared fold={fold}: start={start} len={len} bits={bits}"
                             );
                         }
                     }

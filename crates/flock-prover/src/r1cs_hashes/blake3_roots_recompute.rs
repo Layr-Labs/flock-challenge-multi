@@ -1454,74 +1454,8 @@ const _: () = {
     }
 };
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni"
-))]
-#[repr(C, align(64))]
-struct SfRotMasks {
-    rotr16: [u8; 64],
-    rotr8: [u8; 64],
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni"
-))]
-static SF_ROT_MASKS: SfRotMasks = SfRotMasks {
-    rotr16: [
-        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
-        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
-        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
-        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
-    ],
-    rotr8: [
-        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
-        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
-        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
-        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
-    ],
-};
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni"
-))]
 #[inline(always)]
-unsafe fn xor_rotr_p5<const OFF: usize>(x: V16, y: V16, masks: *const u8) -> V16 {
-    let out: V16;
-    unsafe {
-        core::arch::asm!(
-            "vpxord {out:z}, {x:z}, {y:z}",
-            "vpshufb {out:z}, {out:z}, [{m} + {off}]",
-            x = in(zmm_reg) x,
-            y = in(zmm_reg) y,
-            m = in(reg) masks,
-            off = const OFF,
-            out = lateout(zmm_reg) out,
-            options(pure, readonly, nostack, preserves_flags),
-        );
-    }
-    out
-}
-
-/// Slice O24a (`FLOCK_NO_LC_GEN16_OPT=1`): when `P5_ROT` is true, offload
-/// `rotr16`/`rotr8` (112 `vprold`) from Port 0 to memory-operand `vpshufb` on
-/// Port 5 (zero extra ZMMs) and fold `pw(1..=17)` with `vpshldd` (Port 5).
-#[inline(always)]
-unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool, const P5_ROT: bool>(
-    prepared: &Prepared16,
-    out: *mut u8,
-) {
+unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool>(prepared: &Prepared16, out: *mut u8) {
     unsafe {
         let cv_v = &prepared.cv;
         let m = &prepared.message;
@@ -1568,12 +1502,7 @@ unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool, const P5_ROT: bool>(
             target_feature = "avx512vbmi",
             target_feature = "gfni"
         ))]
-        let (out_b0, out_b1, out_b2, rot_masks) = (
-            out,
-            out.add(64 * 128),
-            out.add(128 * 128),
-            core::ptr::addr_of!(SF_ROT_MASKS).cast::<u8>(),
-        );
+        let (out_b0, out_b1, out_b2) = (out, out.add(64 * 128), out.add(128 * 128));
 
         #[cfg(all(
             target_arch = "x86_64",
@@ -1670,14 +1599,6 @@ unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool, const P5_ROT: bool>(
             if k == 0 {
                 or16(one, shl16::<1>(chain[0]))
             } else {
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "avx512vbmi2"
-                ))]
-                if P5_ROT {
-                    return _mm512_shldi_epi32::<1>(chain[k], chain[k - 1]);
-                }
                 or16(shr16::<31>(chain[k - 1]), shl16::<1>(chain[k]))
             }
         };
@@ -1692,15 +1613,6 @@ unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool, const P5_ROT: bool>(
         pub_sf!(12, pw(16), pw(17));
         core::arch::asm!("", options(nostack, preserves_flags));
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vbmi",
-            target_feature = "gfni"
-        ))]
-        let _ = rot_masks;
-
         macro_rules! g {
             ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
              $mx:literal, $my:literal) => {{
@@ -1709,63 +1621,13 @@ unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool, const P5_ROT: bool>(
                 let (a1, p1) = add_root16(t0, m[$mx]);
                 let p0 = if ($g) == 0 { RootW16::select(0x8000_0000, thi, p0) } else { p0 };
                 pub_sf!(GRP, p0, p1);
-                let d1 = {
-                    #[cfg(all(
-                        target_arch = "x86_64",
-                        target_feature = "avx512f",
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vbmi",
-                        target_feature = "gfni"
-                    ))]
-                    {
-                        if P5_ROT {
-                            xor_rotr_p5::<0>(state[$ld], a1, rot_masks)
-                        } else {
-                            xor_rotr16::<16, 16>(state[$ld], a1)
-                        }
-                    }
-                    #[cfg(not(all(
-                        target_arch = "x86_64",
-                        target_feature = "avx512f",
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vbmi",
-                        target_feature = "gfni"
-                    )))]
-                    {
-                        xor_rotr16::<16, 16>(state[$ld], a1)
-                    }
-                };
+                let d1 = xor_rotr16::<16, 16>(state[$ld], a1);
                 let (c1s, p2) = add_root16(state[$lc], d1);
                 let b1 = xor_rotr16::<12, 20>(state[$lb], c1s);
                 let (t1, p3) = add_root16(a1, b1);
                 pub_sf!(GRP + 1, p2, p3);
                 let (a2, p4) = add_root16(t1, m[$my]);
-                let d2 = {
-                    #[cfg(all(
-                        target_arch = "x86_64",
-                        target_feature = "avx512f",
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vbmi",
-                        target_feature = "gfni"
-                    ))]
-                    {
-                        if P5_ROT {
-                            xor_rotr_p5::<64>(d1, a2, rot_masks)
-                        } else {
-                            xor_rotr16::<8, 24>(d1, a2)
-                        }
-                    }
-                    #[cfg(not(all(
-                        target_arch = "x86_64",
-                        target_feature = "avx512f",
-                        target_feature = "avx512bw",
-                        target_feature = "avx512vbmi",
-                        target_feature = "gfni"
-                    )))]
-                    {
-                        xor_rotr16::<8, 24>(d1, a2)
-                    }
-                };
+                let d2 = xor_rotr16::<8, 24>(d1, a2);
                 let (c2s, p5) = add_root16(c1s, d2);
                 pub_sf!(GRP + 2, p4, p5);
                 core::arch::asm!("", options(nostack, preserves_flags));
@@ -1822,7 +1684,7 @@ unsafe fn generate_tile16_sf_cached_cold(
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             ))]
-            recompute_pair_tile_sf::<true, false>(&input, out.add(pair * SF_BLOCKS * 128));
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * SF_BLOCKS * 128));
             #[cfg(not(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1830,7 +1692,7 @@ unsafe fn generate_tile16_sf_cached_cold(
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             )))]
-            recompute_pair_tile_sf::<true, false>(&input, out.add(pair * 128));
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * 128));
         }
     }
 }
@@ -1854,7 +1716,7 @@ unsafe fn generate_tile16_sf_legacy_cold(init: u64, tile: usize, out: *mut u8) {
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             ))]
-            recompute_pair_tile_sf::<false, false>(&input, out.add(pair * SF_BLOCKS * 128));
+            recompute_pair_tile_sf::<false>(&input, out.add(pair * SF_BLOCKS * 128));
             #[cfg(not(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1862,140 +1724,48 @@ unsafe fn generate_tile16_sf_legacy_cold(init: u64, tile: usize, out: *mut u8) {
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             )))]
-            recompute_pair_tile_sf::<false, false>(&input, out.add(pair * 128));
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn generate_tile16_sf_clean_base_cold(init: u64, tile: usize, out: *mut u8) {
-    unsafe {
-        for pair in 0..4 {
-            let physical = tile * 64 + pair * 16;
-            let base = physical / 256 + ((physical % 256) / 8) * 2048;
-            let input = prepare16_raw(init, base);
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vbmi",
-                target_feature = "gfni"
-            ))]
-            recompute_pair_tile_sf::<true, false>(&input, out.add(pair * SF_BLOCKS * 128));
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vbmi",
-                target_feature = "gfni"
-            )))]
-            recompute_pair_tile_sf::<true, false>(&input, out.add(pair * 128));
-        }
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512dq",
-    target_feature = "avx512vbmi",
-    target_feature = "avx512vbmi2",
-    target_feature = "gfni"
-))]
-core::arch::global_asm!(include_str!("blake3_roots_recompute_sf.S"), options(raw));
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512dq",
-    target_feature = "avx512vbmi",
-    target_feature = "avx512vbmi2",
-    target_feature = "gfni"
-))]
-unsafe extern "C" {
-    fn flock_generate_pair_tile_sf_asm(init: u64, base: usize, out: *mut u8);
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn generate_tile16_sf_rust_cold(init: u64, tile: usize, out: *mut u8) {
-    #[repr(C, align(64))]
-    struct StackAnchor([u8; 64]);
-    let mut aligned = core::mem::MaybeUninit::<StackAnchor>::uninit();
-    core::hint::black_box(aligned.as_mut_ptr());
-    unsafe {
-        for pair in 0..4 {
-            let physical = tile * 64 + pair * 16;
-            let base = physical / 256 + ((physical % 256) / 8) * 2048;
-            let input = prepare16_raw(init, base);
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vbmi",
-                target_feature = "gfni"
-            ))]
-            recompute_pair_tile_sf::<true, true>(&input, out.add(pair * SF_BLOCKS * 128));
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "avx512vbmi",
-                target_feature = "gfni"
-            )))]
-            recompute_pair_tile_sf::<true, true>(&input, out.add(pair * 128));
+            recompute_pair_tile_sf::<false>(&input, out.add(pair * 128));
         }
     }
 }
 
 /// # Safety
 pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
-    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
-        if std::env::var_os("FLOCK_NO_GEN_TILE_SF_CLEAN").is_some() {
-            return 4;
-        }
-        if prep16_cache::get().is_some() {
-            return 3;
-        }
-        if std::env::var_os("FLOCK_NO_LC_GEN16_OPT").is_some() {
-            return 2;
-        }
-        if std::env::var_os("FLOCK_NO_GEN16_ASM").is_some() {
-            return 1;
-        }
-        0
-    });
+    static USE_CLEAN: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GEN_TILE_SF_CLEAN").is_none());
+    #[repr(C,align(64))] struct StackAnchor([u8;64]);
+    let mut aligned=core::mem::MaybeUninit::<StackAnchor>::uninit();
+    core::hint::black_box(aligned.as_mut_ptr());
     assert!(tile < 4096);
     unsafe {
-        let mode = *MODE;
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512dq",
-            target_feature = "avx512vbmi",
-            target_feature = "avx512vbmi2",
-            target_feature = "gfni"
-        ))]
-        if mode == 0 {
-            for pair in 0..4 {
-                let physical = tile * 64 + pair * 16;
-                let base = physical / 256 + ((physical % 256) / 8) * 2048;
-                flock_generate_pair_tile_sf_asm(init, base, out.add(pair * SF_BLOCKS * 128));
-            }
+        if !*USE_CLEAN {
+            generate_tile16_sf_legacy_cold(init, tile, out);
             return;
         }
-        match mode {
-            4 => generate_tile16_sf_legacy_cold(init, tile, out),
-            3 => generate_tile16_sf_cached_cold(prep16_cache::get().unwrap(), init, tile, out),
-            2 => generate_tile16_sf_clean_base_cold(init, tile, out),
-            _ => generate_tile16_sf_rust_cold(init, tile, out),
+        if let Some(c) = prep16_cache::get() {
+            generate_tile16_sf_cached_cold(c, init, tile, out);
+            return;
+        }
+        for pair in 0..4 {
+            let physical = tile * 64 + pair * 16;
+            let base = physical / 256 + ((physical % 256) / 8) * 2048;
+            let input = prepare16_raw(init, base);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))]
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * SF_BLOCKS * 128));
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            )))]
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * 128));
         }
     }
 }
@@ -2054,15 +1824,12 @@ mod shift_free_validation {
         assert_eq!(SF_BLOCKS, 181);
         let mut dense = Box::new(Tile([0xa5; 176 * 512]));
         let mut sf = Box::new(SfTile([0x5a; SF_BLOCKS * 512]));
-        let mut sf_base = Box::new(SfTile([0x3c; SF_BLOCKS * 512]));
         for seed in [0u64, 0x1234_5678_9abc_def0, u64::MAX] {
             for tile in [0usize, 1, 3, 4, 31, 127, 1024, 2047, 4095] {
                 unsafe {
                     generate_tile16_inline(seed, tile, dense.0.as_mut_ptr());
                     generate_tile16_sf(seed, tile, sf.0.as_mut_ptr());
-                    generate_tile16_sf_clean_base_cold(seed, tile, sf_base.0.as_mut_ptr());
                 }
-                assert_eq!(sf.0, sf_base.0, "opt vs base seed {seed:x} tile {tile}");
                 for c in 0..64 {
                     for r in 0..DIRECT_BITS {
                         let d = (bits(&dense.0, r / 64, c) >> (r % 64)) & 1;
