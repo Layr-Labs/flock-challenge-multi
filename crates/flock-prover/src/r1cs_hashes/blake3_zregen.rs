@@ -1105,6 +1105,25 @@ pub(crate) mod imp {
     }
 
     impl flock_core::pcs::elided_z::ZRegen for TileRegen {
+        #[cfg(all(target_feature = "avx512vl", target_feature = "avx512dq"))]
+        fn fold64_rows(&self, w: &[F128; 64]) -> Option<flock_core::pcs::elided_z::Fold64Rows> {
+            use super::super::blake3_witgen8::root_recompute::{fused_fold, stage_recompute};
+            let view = self.view();
+            let generate = view.stage_generator?;
+            let closed = stage_recompute::generate_pair_provider
+                as unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8);
+            if !super::fused_fold_enabled()
+                || !view.cross_quarter
+                || view.tiles != 4096
+                || !std::ptr::fn_addr_eq(generate, closed)
+            {
+                return None;
+            }
+            let rows = fused_fold::row_folder(view.generator?.0, w);
+            super::REGEN_FOLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(rows)
+        }
+
         fn fold64(&self, out: &mut [F128], w: &[F128; 64]) {
             fold64(&self.view(), out, w);
             super::REGEN_FOLDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

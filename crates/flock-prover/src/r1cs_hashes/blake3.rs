@@ -1412,6 +1412,69 @@ unsafe fn inject_alpha_e_x4(
     }
 }
 
+fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
+    type Word = [F128; WORD_BITS];
+    const CARRIES: usize = ADDS_PER_G * CARRY_BITS_PER_ADD;
+    const HEAD: usize = GS_BASE - SLOT_BITS;
+    let mut z = vec![F128::ZERO; K];
+    z[..OUT_LO_BASE].copy_from_slice(&roots[..OUT_LO_BASE]);
+    z[Z_CONST_POS..GS_BASE].copy_from_slice(&roots[OUT_LO_BASE..HEAD]);
+    let word = |col: usize| -> Word { z[col..col + WORD_BITS].try_into().unwrap() };
+    let cv: [Word; 8] = std::array::from_fn(|w| word(cv_bit(w, 0)));
+    let msg: [Word; 16] = std::array::from_fn(|w| word(m_bit(w, 0)));
+    let mut state = [[F128::ZERO; WORD_BITS]; 16];
+    state[..8].copy_from_slice(&cv);
+    for i in 0..4 {
+        state[8 + i] = std::array::from_fn(|j| {
+            if BLAKE3_IV[i] >> j & 1 == 1 { z[Z_CONST_POS] } else { F128::ZERO }
+        });
+        state[12 + i] = word(T_LO_BASE + i * WORD_BITS);
+    }
+
+    static MSG: std::sync::LazyLock<[[[usize; 2]; N_G_PER_ROUND]; N_ROUNDS]> =
+        std::sync::LazyLock::new(per_round_msg_idx);
+    for g in 0..N_G {
+        let [la, lb, lc, ld] = G_LANES[g % N_G_PER_ROUND];
+        let [mx, my] = MSG[g / N_G_PER_ROUND][g % N_G_PER_ROUND];
+        let base = g_add_carry_bit(g, 0, 0);
+        let carry = &roots[HEAD + g * CARRIES..HEAD + (g + 1) * CARRIES];
+        z[base..base + CARRIES].copy_from_slice(carry);
+        let mut prefix = [[F128::ZERO; WORD_BITS]; 4];
+        for i in 0..CARRY_BITS_PER_ADD {
+            let at = |add: usize| carry[add * CARRY_BITS_PER_ADD + i];
+            prefix[0][i + 1] = prefix[0][i] + at(ADD_TMP0) + at(ADD_A1);
+            prefix[1][i + 1] = prefix[1][i] + at(ADD_C1);
+            prefix[2][i + 1] = prefix[2][i] + at(ADD_TMP1) + at(ADD_A2);
+            prefix[3][i + 1] = prefix[3][i] + at(ADD_C2);
+        }
+        let [pa, pc, qa, qc] = prefix;
+        let a1: Word = std::array::from_fn(|i| state[la][i] + state[lb][i] + msg[mx][i] + pa[i]);
+        let rotated = |x: &Word, y: &Word, by: usize| -> Word {
+            std::array::from_fn(|i| { let j = (i + by) % WORD_BITS; x[j] + y[j] })
+        };
+        let d1 = rotated(&state[ld], &a1, 16);
+        let c1: Word = std::array::from_fn(|i| state[lc][i] + d1[i] + pc[i]);
+        let b1 = rotated(&state[lb], &c1, 12);
+        let a2: Word = std::array::from_fn(|i| a1[i] + b1[i] + msg[my][i] + qa[i]);
+        let d2 = rotated(&d1, &a2, 8);
+        let c2: Word = std::array::from_fn(|i| c1[i] + d2[i] + qc[i]);
+        let b2 = rotated(&b1, &c2, 7);
+        z[base + CARRIES..base + CARRIES + WORD_BITS].copy_from_slice(&b2);
+        z[base + CARRIES + WORD_BITS..base + G_STRIDE].copy_from_slice(&d2);
+        state[la] = a2;
+        state[lb] = b2;
+        state[lc] = c2;
+        state[ld] = d2;
+    }
+    for w in 0..8 {
+        for i in 0..WORD_BITS {
+            z[out_lo_bit(w, i)] = state[w][i] + state[w + 8][i];
+            z[out_hi_bit(w, i)] = state[w + 8][i] + cv[w][i];
+        }
+    }
+    z
+}
+
 impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
     fn n_cols(&self) -> usize {
         K
@@ -1427,6 +1490,13 @@ impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
                 .linear_fold
                 .get_or_init(|| BLAKE3_ADJOINT_PLAN.linear_fold_plan())
         })
+    }
+
+    fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            cfg!(target_arch = "x86_64") && std::env::var_os("FLOCK_NO_OVL_WORDS").is_none()
+        );
+        (*ENABLED).then_some(reconstruct_folded_blake3)
     }
 
     fn fold_alpha_batched(&self, alpha: F128, eq_inner: &[F128]) -> Vec<F128> {

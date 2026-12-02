@@ -781,21 +781,33 @@ pub mod r1_owner_awake {
         PREWAKE_ARRIVED.store(0, Ordering::Relaxed);
     }
 
-    /// One deep-pass worker has finished; the `at`-th arrival fires the pre-wake.
-    pub fn prewake_arrive(at: usize) {
-        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == at {
-            prewake();
-        }
+    pub fn async_prewake() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("FLOCK_NO_OVL_HANDOFF").is_none());
+        *ON
     }
 
-    fn prewake() {
+    pub fn prewake_arrive(at: usize) {
+        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 != at {
+            return;
+        }
         let Some((ab_pool, c_pool)) = crate::smt_split::zc_r1_pools() else {
             return;
         };
         let epoch = HOLD_EPOCH.load(Ordering::Acquire);
         PREWAKE_LIVE.store(true, Ordering::Release);
-        for pool in [ab_pool, c_pool] {
-            pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+        let wake = move || {
+            for pool in [ab_pool, c_pool] {
+                if HOLD_EPOCH.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+                pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+            }
+        };
+        if async_prewake() && crate::ranked_pool_built() {
+            rayon::spawn(wake);
+        } else {
+            wake();
         }
     }
 

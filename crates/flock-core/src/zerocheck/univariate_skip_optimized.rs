@@ -4654,6 +4654,22 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     padding: &PaddingSpec,
     idle: Option<&(dyn Fn() + Sync)>,
 ) -> Vec<F128> {
+    round1_ab_with_helpers(ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn round1_ab_with_helpers(
+    ab_inner: &mut Round1AbInner,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    r: &[F128],
+    inv_table: &InvNttTableByteSingleGf8,
+    padding: &PaddingSpec,
+    idle: Option<&(dyn Fn() + Sync)>,
+    help: Option<&(dyn Fn() + Sync)>,
+) -> Vec<F128> {
     use rayon::prelude::*;
     assert_eq!(k_skip, K_SKIP, "optimized variant is k_skip=6 only");
     assert!(m >= k_skip + N_INNER);
@@ -4738,6 +4754,13 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     ))]
+    let mut fold_scales = Vec::new();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
     let eq_fold_state = eq_fold_enabled.then(|| {
         let bank_bits = if n_lo == 12 {
             7
@@ -4747,6 +4770,7 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
         let r_lo = &r_outer[..n_lo];
         let (eq_bot, eq_top_scaled) = ab_eq_fold_factors(r_lo, bank_bits);
         let mats = build_ab_eq_fold_mats(&eq_top_scaled, convert);
+        fold_scales = eq_top_scaled;
         (eq_bot, mats, bank_bits)
     });
     let eq_lo_scaled: Vec<F128> = if eq_fold_enabled {
@@ -4835,7 +4859,14 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     let ab_prepared = if ab_leaf_accum::prepared_enabled() && ab1_gates {
         eq_fold_state.as_ref().and_then(|(eq_bot, mats, bank_bits)| {
             if eq_bot.len() == 128 && *bank_bits == 7 && mats.len() == 32 * 256 {
-                ab_leaf_accum::Prepared::new(mats)
+                static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+                    std::env::var_os("FLOCK_NO_OVL_AB_SETUP").is_none()
+                );
+                if *DIRECT {
+                    Some(ab_leaf_accum::Prepared::from_scales(&fold_scales))
+                } else {
+                    ab_leaf_accum::Prepared::new(mats)
+                }
             } else {
                 None
             }
@@ -4861,8 +4892,8 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     if ab_inner.tc_layout && !tc_bands {
         ab_inner.restore_tc_layout();
         if tc2 {
-            return round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
-                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle,
+            return round1_ab_with_helpers(
+                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, help,
             );
         }
     }
@@ -4982,6 +5013,9 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
             {
                 f();
                 crate::rstrace::evd("ab:idle", ctx.index() as u32);
+            }
+            if let Some(help) = help {
+                help();
             }
             arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if spin && Some(ctx.index()) == caller {

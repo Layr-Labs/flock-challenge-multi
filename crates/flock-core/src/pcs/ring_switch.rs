@@ -3945,6 +3945,14 @@ fn rs_claims_par_enabled() -> bool {
     *ON
 }
 
+///
+fn rs_defer_claim_math_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_RS_DEFER_CLAIM_MATH").is_none()
+    });
+    *ON
+}
+
 pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
     packed_witness: &[F128],
     x_outers: &[&[F128]],
@@ -4321,11 +4329,12 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
         s_hat_v_quad: Option<Vec<F128>>,
         s_hat_v_fold4: Option<Vec<F128>>,
         s_hat_v_fold8: Option<Vec<F128>>,
-        sumcheck_claim: F128,
-        eq_r_dprime: Vec<F128>,
+        r_dprime: Option<Vec<F128>>,
+        eager: Option<(Vec<F128>, F128)>,
     }
     let mut work: Vec<ClaimWork> = Vec::with_capacity(n);
     let f8late = sl2_f8late_enabled();
+    let defer_claim_math = rs_defer_claim_math_enabled();
     for i in 0..n {
         challenger.observe_label(b"flock-ring-switch-v0");
         let s_hat_v: Vec<F128> = match kinds[i] {
@@ -4360,21 +4369,25 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
         challenger.observe_f128_slice(&s_hat_v);
         let r_dprime = challenger.sample_f128_vec(LOG_PACKING);
         crate::rstrace::ev("rs:smp", i as u32);
-        let eq_r_dprime = crate::lincheck::build_eq_table(&r_dprime);
-        crate::rstrace::ev("rs:eqt", i as u32);
-
-        let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
-        tensor_algebra_transpose_into(&s_hat_v, &mut s_hat_u);
-        let sumcheck_claim = inner_product(&s_hat_u, &eq_r_dprime);
-        crate::rstrace::ev("rs:ip", i as u32);
+        let (r_dprime, eager) = if defer_claim_math {
+            (Some(r_dprime), None)
+        } else {
+            let eq_r_dprime = crate::lincheck::build_eq_table(&r_dprime);
+            crate::rstrace::ev("rs:eqt", i as u32);
+            let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
+            tensor_algebra_transpose_into(&s_hat_v, &mut s_hat_u);
+            let sumcheck_claim = inner_product(&s_hat_u, &eq_r_dprime);
+            crate::rstrace::ev("rs:ip", i as u32);
+            (None, Some((eq_r_dprime, sumcheck_claim)))
+        };
 
         work.push(ClaimWork {
             s_hat_v,
             s_hat_v_quad,
             s_hat_v_fold4,
             s_hat_v_fold8,
-            sumcheck_claim,
-            eq_r_dprime,
+            r_dprime,
+            eager,
         });
     }
 
@@ -4406,8 +4419,24 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
     let claim_output =
         |i: usize, mut w: ClaimWork, g: F128| -> (RingSwitchProof, RingSwitchBatchOutput) {
             crate::rstrace::ev("rs:c0", i as u32);
-            let mut scaled_eq_r_dprime = crate::alloc_uninit_vec::<F128>(w.eq_r_dprime.len());
-            crate::field::f128_slice::scale_slice(&mut scaled_eq_r_dprime, &w.eq_r_dprime, g);
+            let (eq_r_dprime, sumcheck_claim) = match w.eager.take() {
+                Some(eager) => eager,
+                None => {
+                    let r_dprime = w
+                        .r_dprime
+                        .take()
+                        .expect("deferred claim math keeps r_dprime");
+                    let eq_r_dprime = crate::lincheck::build_eq_table(&r_dprime);
+                    crate::rstrace::ev("rs:eqt", i as u32);
+                    let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
+                    tensor_algebra_transpose_into(&w.s_hat_v, &mut s_hat_u);
+                    let sumcheck_claim = inner_product(&s_hat_u, &eq_r_dprime);
+                    crate::rstrace::ev("rs:ip", i as u32);
+                    (eq_r_dprime, sumcheck_claim)
+                }
+            };
+            let mut scaled_eq_r_dprime = crate::alloc_uninit_vec::<F128>(eq_r_dprime.len());
+            crate::field::f128_slice::scale_slice(&mut scaled_eq_r_dprime, &eq_r_dprime, g);
             let wants_direct = !elide_basis
                 && (w.s_hat_v_quad.is_some() || (retain_direct_c && i == 1));
             #[cfg(all(
@@ -4614,7 +4643,7 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
                 RingSwitchProof { s_hat_v: w.s_hat_v },
                 RingSwitchBatchOutput {
                     rs_eq_ind,
-                    sumcheck_claim: w.sumcheck_claim,
+                    sumcheck_claim,
                     direct_fold2,
                     direct_fold4,
                     direct_fold8,

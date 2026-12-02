@@ -687,10 +687,8 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
         && params.n_leaves() == (1 << 20)
         && params.leaf_size_bytes() == 1024
     {
-        // Retain level 3 and above (8 MiB instead of the 32 MiB level-1
-        // layer): the two lowest parent layers stay in each worker's scratch
         // and are rebuilt from the codeword only for queried openings.
-        3
+        4
     } else {
         0
     }
@@ -753,7 +751,27 @@ pub fn set_gpu_merkle_split(chunks: usize) {
 /// re-allocating it would churn a fresh wire+wrap every prove (season-1 rule).
 static TREE_POOL: Mutex<Vec<Vec<Hash>>> = Mutex::new(Vec::new());
 
+const SMALL_TREE_NODES: [usize; 3] = [(2 << 14) - 1, (2 << 12) - 1, (2 << 10) - 1];
+static SMALL_TREES: [Mutex<Option<Vec<Hash>>>; 3] = [const { Mutex::new(None) }; 3];
+
+fn small_tree_slot(nodes: usize) -> Option<&'static Mutex<Option<Vec<Hash>>>> {
+    let slot = SMALL_TREE_NODES.iter().position(|&n| n == nodes)?;
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && std::env::var_os("FLOCK_NO_SMALL_TREE_POOL").is_none()
+    });
+    ON.then_some(&SMALL_TREES[slot])
+}
+
 pub(crate) fn take_tree(total_nodes: usize) -> Vec<Hash> {
+    if let Some(slot) = small_tree_slot(total_nodes) {
+        if let Ok(mut slot) = slot.lock()
+            && let Some(tree) = slot.take()
+        {
+            return tree;
+        }
+        return crate::alloc_uninit_vec(total_nodes);
+    }
     if let Ok(mut pool) = TREE_POOL.lock() {
         // Smallest-fit: an L1 (16 MiB) take must not steal the parked L0
         // (64 MiB) tree. First-fit would force a fresh mmap of the 64 MiB
@@ -853,6 +871,16 @@ fn tree_collapse_done(base: usize) {
 }
 
 pub(crate) fn give_tree(mut tree: Vec<Hash>) {
+    if tree.len() == tree.capacity()
+        && let Some(slot) = small_tree_slot(tree.len())
+    {
+        if let Ok(mut slot) = slot.lock()
+            && slot.is_none()
+        {
+            *slot = Some(tree);
+        }
+        return;
+    }
     // Only park allocations big enough to matter for wrap-cache stability.
     // Floor at 2^16 nodes (~4 MiB) so the ranked L2 Ligerito tree (2^16
     // leaves, 131071 nodes) is recycled alongside L0 (64 MiB) and L1 (16 MiB).

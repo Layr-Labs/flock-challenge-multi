@@ -17,6 +17,36 @@
 //!   ([`B_KNOWN_ONES`]); such a qword is all ones in every octa and is not
 //!   stored.
 
+#[derive(Clone, Copy)]
+pub(crate) struct OctaTail {
+    full: usize,
+    octas: usize,
+    pub tasks: usize,
+}
+
+impl OctaTail {
+    pub fn new(groups: usize, octas: usize) -> Self {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var_os("FLOCK_NO_OVL_OCTA_TAIL").is_none()
+        );
+        let tail = if *ENABLED && octas.is_multiple_of(16) {
+            groups.min(2 * rayon::current_num_threads())
+        } else {
+            0
+        };
+        Self { full: groups - tail, octas, tasks: groups + 3 * tail }
+    }
+
+    pub fn range(self, task: usize) -> (usize, usize, usize) {
+        if task < self.full {
+            return (task, 0, self.octas);
+        }
+        let part = task - self.full;
+        let size = self.octas / 4;
+        (self.full + part / 4, (part % 4) * size, size)
+    }
+}
+
 /// Bytes of one octa in the A stream (30 full blocks + 64-byte row-group 0 of block 30).
 pub const A_OCTA_BYTES: usize = 30 * 512 + 64;
 /// Number of live qword slots stored for each B window `w` (`[w - 2]`, `w` in 2..=29).
