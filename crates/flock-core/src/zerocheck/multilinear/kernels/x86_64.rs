@@ -1619,7 +1619,7 @@ pub(crate) unsafe fn fold2_and_message_lookahead_defer_wtab_casc_x86<
             let (c0w, c1w, c2w, c3w, d0, d1, d2, d3, c_t, wc) = step8_fast!(x_lo + 8);
             if CASC {
                 let _ = (wa, wc);
-                let _ = casc_block::<NT_OUT, false, false>(
+                let _ = casc_block::<NT_OUT, false, false, false>(
                     a_t, c_t, [a0w, a1w, a2w, a3w], [c0w, c1w, c2w, c3w],
                     [b0, b1, b2, b3], [d0, d1, d2, d3],
                     a_out.add(2 * x_lo), b_out.add(2 * x_lo), &mut acc7,
@@ -8351,6 +8351,78 @@ unsafe fn stream_tile3_as_xmm12(
     }
 }
 
+/// Memory-resident accumulator update (spill-fix): load-modify-store through
+/// volatile accesses so the accumulator never occupies a register across the
+/// loop body. XOR accumulation is associative, so results are identical.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn wide_ld(p: &WideGhashX4) -> WideGhashX4 {
+    unsafe {
+        WideGhashX4 {
+            lo: core::ptr::read_volatile(&p.lo),
+            hi: core::ptr::read_volatile(&p.hi),
+            mid: core::ptr::read_volatile(&p.mid),
+        }
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn wide_st(p: &mut WideGhashX4, v: WideGhashX4) {
+    unsafe {
+        core::ptr::write_volatile(&mut p.lo, v.lo);
+        core::ptr::write_volatile(&mut p.hi, v.hi);
+        core::ptr::write_volatile(&mut p.mid, v.mid);
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn acc_mul<const MEM: bool>(p: &mut WideGhashX4, x: core::arch::x86_64::__m512i, y: core::arch::x86_64::__m512i) {
+    unsafe {
+        if MEM {
+            let mut a = wide_ld(p);
+            a.mul_acc(x, y);
+            wide_st(p, a);
+        } else {
+            p.mul_acc(x, y);
+        }
+    }
+}
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn acc_mul2<const MEM: bool>(
+    p: &mut WideGhashX4,
+    x0: core::arch::x86_64::__m512i,
+    y0: core::arch::x86_64::__m512i,
+    x1: core::arch::x86_64::__m512i,
+    y1: core::arch::x86_64::__m512i,
+) {
+    unsafe {
+        if MEM {
+            let mut a = wide_ld(p);
+            a.mul_acc2(x0, y0, x1, y1);
+            wide_st(p, a);
+        } else {
+            p.mul_acc2(x0, y0, x1, y1);
+        }
+    }
+}
+
 /// One 32-output block of the deeper-cascade (`CASC`) message pass, shared by
 /// the rounds 3+4+5 pass and the plain two-variable level. Inputs are the
 /// block's two lane-major tiles (`t0` = outputs 0..16, `t1` = 16..32; ZMM `k`
@@ -8367,7 +8439,7 @@ unsafe fn stream_tile3_as_xmm12(
 ))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn casc_block<const NT_OUT: bool, const B7: bool, const A31: bool>(
+unsafe fn casc_block<const NT_OUT: bool, const B7: bool, const A31: bool, const MEM: bool>(
     a_t0: [core::arch::x86_64::__m512i; 4],
     a_t1: [core::arch::x86_64::__m512i; 4],
     aw_t0: [core::arch::x86_64::__m512i; 4],
@@ -8462,7 +8534,7 @@ unsafe fn casc_block<const NT_OUT: bool, const B7: bool, const A31: bool>(
         // t = ∞ operand without another multiplication.
         let aw_o0 = od(aw_t0[0], aw_t1[0]);
         // t = 1 corner (0, 0) on the packed odd lanes.
-        acc7[0].mul_acc(aw_o0, ob[0]);
+        acc_mul::<MEM>(&mut acc7[0], aw_o0, ob[0]);
         let z0 = _mm512_xor_si512(ev(aw_t0[0], aw_t1[0]), aw_o0);
         let z1 = _mm512_xor_si512(ev(aw_t0[1], aw_t1[1]), od(aw_t0[1], aw_t1[1]));
         let z2 = _mm512_xor_si512(ev(aw_t0[2], aw_t1[2]), od(aw_t0[2], aw_t1[2]));
@@ -8477,15 +8549,15 @@ unsafe fn casc_block<const NT_OUT: bool, const B7: bool, const A31: bool>(
         let y23 = _mm512_xor_si512(y2, y3);
         // acc7[1 + k] = corner k in [i + 3j] order: (0,0) (1,0) (∞,0)
         // (0,1) (1,1) (∞,1) (0,∞) (1,∞) (∞,∞).
-        acc7[1].mul_acc(z0, y0);
-        acc7[2].mul_acc(z1, y1);
-        acc7[3].mul_acc(z01, y01);
-        acc7[4].mul_acc(z2, y2);
-        acc7[5].mul_acc(z3, y3);
-        acc7[6].mul_acc(z23, y23);
-        acc7[7].mul_acc(_mm512_xor_si512(z0, z2), _mm512_xor_si512(y0, y2));
-        acc7[8].mul_acc(_mm512_xor_si512(z1, z3), _mm512_xor_si512(y1, y3));
-        acc7[9].mul_acc(_mm512_xor_si512(z01, z23), _mm512_xor_si512(y01, y23));
+        acc_mul::<MEM>(&mut acc7[1], z0, y0);
+        acc_mul::<MEM>(&mut acc7[2], z1, y1);
+        acc_mul::<MEM>(&mut acc7[3], z01, y01);
+        acc_mul::<MEM>(&mut acc7[4], z2, y2);
+        acc_mul::<MEM>(&mut acc7[5], z3, y3);
+        acc_mul::<MEM>(&mut acc7[6], z23, y23);
+        acc_mul::<MEM>(&mut acc7[7], _mm512_xor_si512(z0, z2), _mm512_xor_si512(y0, y2));
+        acc_mul::<MEM>(&mut acc7[8], _mm512_xor_si512(z1, z3), _mm512_xor_si512(y1, y3));
+        acc_mul::<MEM>(&mut acc7[9], _mm512_xor_si512(z01, z23), _mm512_xor_si512(y01, y23));
         a_z7
     }
 }
@@ -8847,7 +8919,7 @@ pub(crate) unsafe fn fold3_from_packed_lookahead_c4_lm_wtab_b_canon_casc_x86<
                 let _ = (wa, wa64, wc, wc64);
                 let j = (x_lo / 16) % 4;
                 let group = a_out_ptr.add(124 * (x_lo / 64));
-                let z7 = casc_block::<NT_OUT, B7, A31>(
+                let z7 = casc_block::<NT_OUT, B7, A31, false>(
                     a_tile, c_tile, [a0w, a1w, a2w, a3w], [c0w, c1w, c2w, c3w],
                     [b0, b1, b2, b3], [d0, d1, d2, d3],
                     if A31 { group.add(28 * j) } else { a_out_ptr.add(2 * x_lo) },
@@ -10135,7 +10207,7 @@ mod octa_round2_tests {
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bool, const A31: bool>(
+pub(crate) unsafe fn fold3_octa_blocks_casc_x86_body<const NT_OUT: bool, const B7: bool, const A31: bool, const SF: bool>(
     a_blk: *const u8,
     b_blk: *const u8,
     outs: &[(*mut F128, *mut F128); 8],
@@ -10289,7 +10361,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
 
                 let j = (x_lo / 16) % 4;
                 let group = a_out_ptr.add(124 * (x_lo / 64));
-                let z7 = casc_block::<NT_OUT, B7, A31>(
+                let z7 = casc_block::<NT_OUT, B7, A31, SF>(
                     a_tile, c_tile, [a0w, a1w, a2w, a3w], [c0w, c1w, c2w, c3w],
                     [b0, b1, b2, b3], [d0, d1, d2, d3],
                     if A31 { group.add(28 * j) } else { a_out_ptr.add(2 * x_lo) },
@@ -10310,21 +10382,21 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                     }
                 }
 
-                acc[0].mul_acc2(a1w, b1, c1w, d1);
-                acc[1].mul_acc2(
+                acc_mul2::<SF>(&mut acc[0], a1w, b1, c1w, d1);
+                acc_mul2::<SF>(&mut acc[1], 
                     _mm512_xor_si512(a0w, a1w),
                     _mm512_xor_si512(b0, b1),
                     _mm512_xor_si512(c0w, c1w),
                     _mm512_xor_si512(d0, d1),
                 );
-                acc[2].mul_acc2(a3w, b3, c3w, d3);
-                acc[3].mul_acc2(
+                acc_mul2::<SF>(&mut acc[2], a3w, b3, c3w, d3);
+                acc_mul2::<SF>(&mut acc[3], 
                     _mm512_xor_si512(a2w, a3w),
                     _mm512_xor_si512(b2, b3),
                     _mm512_xor_si512(c2w, c3w),
                     _mm512_xor_si512(d2, d3),
                 );
-                acc[4].mul_acc2(a2w, b2, c2w, d2);
+                acc_mul2::<SF>(&mut acc[4], a2w, b2, c2w, d2);
                 let e_aw = _mm512_xor_si512(a0w, a2w);
                 let e_b = _mm512_xor_si512(b0, b2);
                 let o_aw = _mm512_xor_si512(a1w, a3w);
@@ -10333,9 +10405,9 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 let e_d = _mm512_xor_si512(d0, d2);
                 let o_cw = _mm512_xor_si512(c1w, c3w);
                 let o_d = _mm512_xor_si512(d1, d3);
-                acc[5].mul_acc2(e_aw, e_b, e_cw, e_d);
-                acc[6].mul_acc2(o_aw, o_b, o_cw, o_d);
-                acc[7].mul_acc2(
+                acc_mul2::<SF>(&mut acc[5], e_aw, e_b, e_cw, e_d);
+                acc_mul2::<SF>(&mut acc[6], o_aw, o_b, o_cw, o_d);
+                acc_mul2::<SF>(&mut acc[7], 
                     _mm512_xor_si512(e_aw, o_aw),
                     _mm512_xor_si512(e_b, o_b),
                     _mm512_xor_si512(e_cw, o_cw),
@@ -10352,6 +10424,45 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             _mm_sfence();
         }
         casc_finish(&acc, &acc7, kappa6)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bool, const A31: bool>(
+    a_blk: *const u8,
+    b_blk: *const u8,
+    outs: &[(*mut F128, *mut F128); 8],
+    eq_hi: &[F128; 8],
+    lo_size: usize,
+    cfold8: &CFoldMats8,
+    b_kappa8: &OctaBC8Kappa,
+    wt: &[F128],
+    b_canon: &[F128; 4],
+    kappa6: F128,
+) -> ([F128; 8], [F128; 18]) {
+    static SPILLFIX: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F3_SPILLFIX").is_none());
+    unsafe {
+        if *SPILLFIX {
+            fold3_octa_blocks_casc_x86_body::<NT_OUT, B7, A31, true>(
+                a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
+            )
+        } else {
+            fold3_octa_blocks_casc_x86_body::<NT_OUT, B7, A31, false>(
+                a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
+            )
+        }
     }
 }
 
