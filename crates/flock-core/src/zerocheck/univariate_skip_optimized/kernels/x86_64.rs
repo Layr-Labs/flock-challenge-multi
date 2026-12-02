@@ -2877,6 +2877,133 @@ pub(crate) unsafe fn fold_ab_plane_banks_pretransposed_x86_avx512(
     }
 }
 
+#[inline]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn hfold4_avx512(
+    v0: core::arch::x86_64::__m512i,
+    v1: core::arch::x86_64::__m512i,
+    v2: core::arch::x86_64::__m512i,
+    v3: core::arch::x86_64::__m512i,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    let t0 = _mm512_xor_si512(
+        _mm512_shuffle_i64x2::<0x88>(v0, v1),
+        _mm512_shuffle_i64x2::<0xDD>(v0, v1),
+    );
+    let t1 = _mm512_xor_si512(
+        _mm512_shuffle_i64x2::<0x88>(v2, v3),
+        _mm512_shuffle_i64x2::<0xDD>(v2, v3),
+    );
+    _mm512_xor_si512(
+        _mm512_shuffle_i64x2::<0x88>(t0, t1),
+        _mm512_shuffle_i64x2::<0xDD>(t0, t1),
+    )
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(crate) unsafe fn finish_ab_reduced_banks_x86_avx512(
+    reduced: &[core::arch::x86_64::__m512i; 16],
+    eq_hi_val: F128,
+    local_res_ab: &mut [F128; ELL],
+) {
+    use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split};
+    use core::arch::x86_64::*;
+    unsafe {
+        let (eq_hi_v, eq_hi_x64) = ghash_broadcast_split(eq_hi_val);
+        let dst = local_res_ab.as_mut_ptr() as *mut __m512i;
+        for m in 0..16 {
+            let scaled = ghash_mul_x4_split(reduced[m], eq_hi_v, eq_hi_x64);
+            let cur = _mm512_loadu_si512(dst.add(m) as *const __m512i);
+            _mm512_storeu_si512(dst.add(m), _mm512_xor_si512(cur, scaled));
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(crate) unsafe fn finish_ab_reduced_banks_tc_x86_avx512(
+    reduced: &[core::arch::x86_64::__m512i; 16],
+    q: usize,
+    eq4: &[F128; 4],
+    local_res_ab: &mut [F128; ELL],
+) {
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use core::arch::x86_64::*;
+    debug_assert!(q < 4);
+    unsafe {
+        let tv = _mm512_set_epi64(
+            eq4[3].hi as i64, eq4[3].lo as i64, eq4[2].hi as i64, eq4[2].lo as i64,
+            eq4[1].hi as i64, eq4[1].lo as i64, eq4[0].hi as i64, eq4[0].lo as i64,
+        );
+        let tv_x64 = ghash_shift64_x4(tv);
+        let dst = (local_res_ab.as_mut_ptr() as *mut __m512i).add(4 * q);
+        for r in 0..4usize {
+            let s0 = ghash_mul_x4_split(reduced[4 * r], tv, tv_x64);
+            let s1 = ghash_mul_x4_split(reduced[4 * r + 1], tv, tv_x64);
+            let s2 = ghash_mul_x4_split(reduced[4 * r + 2], tv, tv_x64);
+            let s3 = ghash_mul_x4_split(reduced[4 * r + 3], tv, tv_x64);
+            let folded = hfold4_avx512(s0, s1, s2, s3);
+            let cur = _mm512_loadu_si512(dst.add(r) as *const __m512i);
+            _mm512_storeu_si512(dst.add(r), _mm512_xor_si512(cur, folded));
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(crate) unsafe fn finish_ab_reduced_banks_tc2_x86_avx512(
+    reduced: &[core::arch::x86_64::__m512i; 16],
+    j: usize,
+    eq8: &[F128; 8],
+    local_res_ab: &mut [F128; ELL],
+) {
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
+    use core::arch::x86_64::*;
+    debug_assert!(j < 8);
+    unsafe {
+        let tv_of = |h: usize| {
+            let e = &eq8[4 * h..4 * h + 4];
+            _mm512_set_epi64(
+                e[3].hi as i64, e[3].lo as i64, e[2].hi as i64, e[2].lo as i64,
+                e[1].hi as i64, e[1].lo as i64, e[0].hi as i64, e[0].lo as i64,
+            )
+        };
+        let tv = [tv_of(0), tv_of(1)];
+        let tv_x64 = [ghash_shift64_x4(tv[0]), ghash_shift64_x4(tv[1])];
+        let base_dst = (local_res_ab.as_mut_ptr() as *mut __m512i).add(2 * j);
+        for half in 0..2usize {
+            let off = 8 * half;
+            let s: [__m512i; 4] = core::array::from_fn(|y| {
+                let a = ghash_mul_x4_split(reduced[off + 2 * y], tv[0], tv_x64[0]);
+                let b = ghash_mul_x4_split(reduced[off + 2 * y + 1], tv[1], tv_x64[1]);
+                _mm512_xor_si512(a, b)
+            });
+            let folded = hfold4_avx512(s[0], s[1], s[2], s[3]);
+            let dst = base_dst.add(half);
+            let cur = _mm512_loadu_si512(dst as *const __m512i);
+            _mm512_storeu_si512(dst, _mm512_xor_si512(cur, folded));
+        }
+    }
+}
+
 
 #[cfg(all(test, target_arch = "x86_64", target_feature = "avx512f",
           target_feature = "vpclmulqdq", target_feature = "gfni"))]

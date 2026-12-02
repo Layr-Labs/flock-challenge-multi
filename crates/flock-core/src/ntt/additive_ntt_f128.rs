@@ -2636,6 +2636,10 @@ unsafe fn st_fmp_fold4_range(
             let region = bufp.add(block * 64 * row_len);
             let tw = &tw4[block];
             let packed = if pack { tw.prepared() } else { None };
+            #[cfg(target_feature = "avx512bw")]
+            let hot_gather = packed.is_some() && kernels::o33a_raw7_hot_gather_enabled();
+            #[cfg(target_feature = "avx512bw")]
+            let mut tail = kernels::Raw7Field56Tail::uninit();
             for j in 0..4 {
                 let lanes4 = if packed.is_some() {
                     56
@@ -2652,15 +2656,19 @@ unsafe fn st_fmp_fold4_range(
                     0,
                     tw,
                 );
+                #[cfg(target_feature = "avx512bw")]
+                if hot_gather {
+                    tail.gather_col(j, region, j * g4_base, g4_stride);
+                }
             }
             #[cfg(target_feature = "avx512bw")]
             if let Some(p) = packed {
-                kernels::raw7_pack4_field56(
-                    region,
-                    [0, g4_base, 2 * g4_base, 3 * g4_base],
-                    g4_stride,
-                    p,
-                );
+                let rs = [0, g4_base, 2 * g4_base, 3 * g4_base];
+                if hot_gather {
+                    tail.fold_and_scatter(region, rs, g4_stride, p);
+                } else {
+                    kernels::raw7_pack4_field56(region, rs, g4_stride, p);
+                }
             }
         }
     }
@@ -5789,7 +5797,7 @@ impl AdditiveNttF128 {
                         let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
                         // SAFETY: sub-group `i` is this worker's alone until
                         // the claim word below opens its rows / blocks.
-                        if unsafe { self.v2_sweep1_prepared(i, n_top) } {
+                        if let Some((tw1, prep1)) = unsafe { self.v2_sweep1_prepare(i, n_top) } {
                             let per = (sub_size_positions >> 4) / DSTEAL_NCH as usize;
                             dsteal_done[slot].store(0, Ordering::Relaxed);
                             w.store((i as u64) << 16, Ordering::Release);
@@ -5797,7 +5805,10 @@ impl AdditiveNttF128 {
                             while let Some((si, blk, c)) = dsteal_claim(w) {
                                 debug_assert!(si == i && !blk);
                                 unsafe {
-                                    self.v2_sweep1_rows_x86(i, sp, c * per, (c + 1) * per, n_top, log_d, num_ntts, odd_tail, hint, group_stride, raw7_pack);
+                                    self.v2_sweep1_rows_x86_with(
+                                        sp, c * per, (c + 1) * per, n_top, log_d, num_ntts, odd_tail,
+                                        hint, group_stride, raw7_pack, &tw1, &prep1,
+                                    );
                                 }
                                 mine += 1;
                             }
@@ -6572,10 +6583,10 @@ impl AdditiveNttF128 {
             // Same row groups, twiddles and per-row order as below.
             // SAFETY: forwarded; the prepared path is the production one.
             unsafe {
-                if self.v2_sweep1_prepared(sub_idx, n_top) {
-                    self.v2_sweep1_rows_x86(
-                        sub_idx, sub_ptr, 0, sixteenth, n_top, log_d, num_ntts, odd_tail, hint, group_stride,
-                        raw7_pack,
+                if let Some((tw, prepared)) = self.v2_sweep1_prepare(sub_idx, n_top) {
+                    self.v2_sweep1_rows_x86_with(
+                        sub_ptr, 0, sixteenth, n_top, log_d, num_ntts, odd_tail, hint, group_stride,
+                        raw7_pack, &tw, &prepared,
                     );
                 } else {
                     self.blocked_sweep1_generic_x86(sub_idx, sub_ptr, n_top, log_d, num_ntts, odd_tail, group_stride);
@@ -6606,15 +6617,14 @@ impl AdditiveNttF128 {
         );
     }
 
-    /// Lane v2: does sweep 1 of sub-group `sub_idx` take the prepared
-    /// fused-four path (the one [`Self::v2_sweep1_rows_x86`] splits)?
+    /// Lane v2: prepare sweep 1 twiddles once for sub-group `sub_idx`.
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "vpclmulqdq"
     ))]
     #[target_feature(enable = "avx512f,vpclmulqdq")]
-    unsafe fn v2_sweep1_prepared(&self, sub_idx: usize, n_top: usize) -> bool {
+    unsafe fn v2_sweep1_prepare(&self, sub_idx: usize, n_top: usize) -> Option<([F128; 15], kernels::PreparedFour)> {
         let layer = n_top;
         let global_block = sub_idx;
         let mut tw = [F128 { lo: 0, hi: 0 }; 15];
@@ -6628,16 +6638,10 @@ impl AdditiveNttF128 {
         for s in 0..8 {
             tw[7 + s] = self.twiddle(layer + 3, 8 * global_block + s);
         }
-        unsafe { kernels::prepare_four(&tw).is_some() }
+        unsafe { kernels::prepare_four(&tw) }.map(|p| (tw, p))
     }
 
-    /// Lane v2: rows `r0..r1` (of `sixteenth`) of sweep 1 on the prepared
-    /// path: the same `row_prepared` calls, hints and order per row as
-    /// `butterfly_interleaved_fused_4layer_rows_x86`.
-    ///
-    /// # Safety
-    /// As [`Self::v2_deep_sweep1_x86`], for the sixteen-row groups `r0..r1`;
-    /// [`Self::v2_sweep1_prepared`] returned true for this sub-group.
+    /// Lane v2: rows `r0..r1` (of `sixteenth`) of sweep 1 on the prepared path.
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -6660,28 +6664,43 @@ impl AdditiveNttF128 {
         group_stride: usize,
         raw7_pack: bool,
     ) {
-        let layer = n_top;
-        let block_size = 1usize << (log_d - layer);
+        let (t, prepared) = unsafe { self.v2_sweep1_prepare(sub_idx, n_top) }
+            .expect("v2_sweep1_prepare checked");
+        unsafe {
+            self.v2_sweep1_rows_x86_with(
+                sub_ptr, r0, r1, n_top, log_d, num_ntts, odd_tail, hint, group_stride,
+                raw7_pack, &t, &prepared,
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[target_feature(enable = "avx512f,vpclmulqdq")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn v2_sweep1_rows_x86_with(
+        &self,
+        sub_ptr: *mut F128,
+        r0: usize,
+        r1: usize,
+        n_top: usize,
+        log_d: usize,
+        num_ntts: usize,
+        odd_tail: usize,
+        hint: u8,
+        group_stride: usize,
+        raw7_pack: bool,
+        t: &[F128; 15],
+        prepared: &kernels::PreparedFour,
+    ) {
+        let block_size = 1usize << (log_d - n_top);
         let sixteenth = block_size >> 4;
-        let global_block = sub_idx;
-        let mut t = [F128 { lo: 0, hi: 0 }; 15];
-        t[0] = self.twiddle(layer, global_block);
-        for s in 0..2 {
-            t[1 + s] = self.twiddle(layer + 1, 2 * global_block + s);
-        }
-        for s in 0..4 {
-            t[3 + s] = self.twiddle(layer + 2, 4 * global_block + s);
-        }
-        for s in 0..8 {
-            t[7 + s] = self.twiddle(layer + 3, 8 * global_block + s);
-        }
         let odd_tail = if sixteenth.is_multiple_of(2) { odd_tail } else { 0 };
-        let prepared = unsafe { kernels::prepare_four(&t) }.expect("v2_sweep1_prepared checked");
         let base = sub_ptr;
-        // Raw-seven pack (as the per-block pass's `rows_raw7_s8`): odd rows
-        // carry seven zero trailing fields, so odd groups fold fields 0..56
-        // in the row kernel and field 56 of every four odd groups (one shared
-        // twiddle set) through one packed group; fields 57..64 stay zero.
         #[cfg(target_feature = "avx512bw")]
         let raw7 = raw7_pack
             && !raw7_sweep_disabled()
@@ -6694,36 +6713,54 @@ impl AdditiveNttF128 {
             let _ = raw7_pack;
             false
         };
+        #[cfg(target_feature = "avx512bw")]
+        if num_ntts == 64
+            && group_stride == 2048
+            && (odd_tail == 0 || odd_tail == 4)
+            && unsafe {
+                kernels::v2_sweep1_s2048_range(base, r0, r1, sixteenth, odd_tail, hint, raw7, prepared)
+            }
+        {
+            return;
+        }
+        #[cfg(target_feature = "avx512bw")]
+        let hot_gather = raw7 && kernels::o33a_raw7_hot_gather_enabled();
+        #[cfg(target_feature = "avx512bw")]
+        let mut tail = kernels::Raw7Field56Tail::uninit();
         let mut pending = [0usize; 4];
         let mut n_pending = 0usize;
         for r in r0..r1 {
             let packed = raw7 && r & 1 == 1;
             let lanes = if packed { 56 } else { row_lanes(r, num_ntts, odd_tail) };
             unsafe {
-                // `group_stride` is the kernel's row-group stride: `sixteenth`
-                // in natural order, one page in the page-blocked layout.
                 if hint == 0 || r + 1 >= sixteenth {
-                    kernels::row_prepared::<0>(base, group_stride, num_ntts, lanes, r, &t, 0, &prepared);
+                    kernels::row_prepared::<0>(base, group_stride, num_ntts, lanes, r, t, 0, prepared);
                 } else if hint == 1 {
-                    kernels::row_prepared::<1>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                    kernels::row_prepared::<1>(base, group_stride, num_ntts, lanes, r, t, r + 1, prepared);
                 } else if hint == 2 {
-                    kernels::row_prepared::<2>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                    kernels::row_prepared::<2>(base, group_stride, num_ntts, lanes, r, t, r + 1, prepared);
                 } else if hint == 3 {
-                    kernels::row_prepared::<3>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                    kernels::row_prepared::<3>(base, group_stride, num_ntts, lanes, r, t, r + 1, prepared);
                 } else {
-                    kernels::row_prepared::<4>(base, group_stride, num_ntts, lanes, r, &t, r + 1, &prepared);
+                    kernels::row_prepared::<4>(base, group_stride, num_ntts, lanes, r, t, r + 1, prepared);
                 }
             }
             if packed {
                 pending[n_pending] = r;
+                #[cfg(target_feature = "avx512bw")]
+                if hot_gather {
+                    unsafe { tail.gather_col(n_pending, base, r, group_stride) };
+                }
                 n_pending += 1;
                 if n_pending == 4 {
                     n_pending = 0;
                     #[cfg(target_feature = "avx512bw")]
-                    // SAFETY: four odd groups of this call's own rows, folded
-                    // through field 56 above; same twiddles.
                     unsafe {
-                        kernels::raw7_pack4_field56(base, pending, group_stride, &prepared);
+                        if hot_gather {
+                            tail.fold_and_scatter(base, pending, group_stride, prepared);
+                        } else {
+                            kernels::raw7_pack4_field56(base, pending, group_stride, prepared);
+                        }
                     }
                 }
             }

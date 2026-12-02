@@ -74,5 +74,3 @@ impl core::ops::Deref for KFlag {
         &self.0
     }
 }
-
-// wave4-reroll-nonce: 1
