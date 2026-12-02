@@ -2863,8 +2863,9 @@ impl Gl2DualStream {
         let base = query & !(cache_len - 1);
         let qoff = query - base;
         // Physical rows of the aligned run (page-blocked ranked codeword).
-        let pb = crate::ntt::additive_ntt_f128::L0Rows::of(cw).aligned_run(base, cache_len);
-        let block = &cw[pb * ni..(pb + cache_len) * ni];
+        let lay = crate::ntt::additive_ntt_f128::L0Rows::of(cw);
+        let pb = lay.aligned_run(base, cache_len);
+        let block = &lay.data(cw)[pb * ni..(pb + cache_len) * ni];
         let mut cached = [F128::ZERO; 32];
         sparse_dual_lane_fold_block(block, &self.lane_weights, &mut cached[..cache_len], self.lane_x4);
         let c = cached[qoff];
@@ -3194,7 +3195,7 @@ impl SparseDualL0 {
                         let base = query & !(cache_len - 1);
                         let qoff = query - base;
                         let pb = l0_layout.aligned_run(base, cache_len);
-                        let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                        let block = &l0_layout.data(l0_codeword)[pb * num_interleaved..(pb + cache_len) * num_interleaved];
                         let mut cached = [F128::ZERO; 32];
                         sparse_dual_lane_fold_block(
                             block,
@@ -3244,7 +3245,7 @@ impl SparseDualL0 {
                     let base = query & !(cache_len - 1);
                     let qoff = query - base;
                     let pb = l0_layout.aligned_run(base, cache_len);
-                    let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                    let block = &l0_layout.data(l0_codeword)[pb * num_interleaved..(pb + cache_len) * num_interleaved];
                     let mut cached = [F128::ZERO; 32];
                     sparse_dual_lane_fold_block(
                         block,
@@ -3289,7 +3290,7 @@ impl SparseDualL0 {
                 .map(|((&query, &alpha), cached)| {
                     let base = query & !(cache_len - 1);
                     let pb = l0_layout.aligned_run(base, cache_len);
-                    let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                    let block = &l0_layout.data(l0_codeword)[pb * num_interleaved..(pb + cache_len) * num_interleaved];
                     sparse_dual_lane_fold_block(
                         block,
                         &lane_weights,
@@ -9853,10 +9854,12 @@ fn merkle_multi_proof_for_l0_with_par(
     let leaf_size = num_interleaved * core::mem::size_of::<F128>();
     // Leaf `i` is codeword row `l0_layout.row(i)` (page-blocked ranked codeword).
     let l0_layout = crate::ntt::additive_ntt_f128::L0Rows::of(codeword);
+    // Final rows live in `codeword`, or in the out-of-place side arena.
+    let leaf_rows = l0_layout.data(codeword);
     let bytes = unsafe {
         core::slice::from_raw_parts(
-            codeword.as_ptr().cast::<u8>(),
-            codeword.len() * core::mem::size_of::<F128>(),
+            leaf_rows.as_ptr().cast::<u8>(),
+            leaf_rows.len() * core::mem::size_of::<F128>(),
         )
     };
 
@@ -10395,7 +10398,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     let l0_layout = crate::ntt::additive_ntt_f128::L0Rows::of(l0_codeword);
     let l0_row = |q: usize| -> &[F128] {
         let start = l0_layout.row(q) * l0_num_interleaved;
-        &l0_codeword[start..start + l0_num_interleaved]
+        &l0_layout.data(l0_codeword)[start..start + l0_num_interleaved]
     };
     challenger.observe_bytes(&initial_root);
 
@@ -10804,7 +10807,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 // open; `gl2_jobs` waits for this job before it returns.
                 let (tree, cw) = unsafe { (tree_p.get(), cw_p.get()) };
                 let lay = crate::ntt::additive_ntt_f128::L0Rows::of(cw);
-                let rows = gather_opened_rows(&qs, |q| { let q = lay.row(q); &cw[q * ni..(q + 1) * ni] }, false);
+                let rows = gather_opened_rows(&qs, |q| { let q = lay.row(q); &lay.data(cw)[q * ni..(q + 1) * ni] }, false);
                 let mp = merkle_multi_proof_for_l0_with_par(tree, cw, bl, ni, &qs, kind, false);
                 crate::rstrace::evd("L1:deferred", 0);
                 (rows, mp)
