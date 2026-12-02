@@ -197,6 +197,12 @@ pub trait LincheckCircuit: Sync {
     fn root_fold_plan(&self) -> Option<&'static LinearFoldPlan> {
         None
     }
+
+    /// Optional circuit-specific evaluator of the same plan. Input is in
+    /// sorted root order, with possible trailing padding from the fold.
+    fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
+        None
+    }
 }
 
 /// XOR circuit over original witness columns: leaves 0..k, zero k, then
@@ -767,6 +773,7 @@ pub use root_tile_cache::RootTileCache as WitnessRootTiles;
 pub use root_tile_cache::{WitnessTileView, RootPairGenerator, SHIFT_FREE_BLOCKS};
 
 pub struct RootFoldSource {
+    reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
     plan: &'static LinearFoldPlan,
     source: RootFoldStorage,
     k_log: usize,
@@ -794,6 +801,14 @@ enum RootFoldStorage {
 }
 
 impl RootFoldSource {
+    pub(crate) fn help_round_one(&self) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw",
+            target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
+        if let Some(tiles) = self.witness_root_tiles() {
+            tiles.help_round_one();
+        }
+    }
+
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -880,6 +895,13 @@ impl RootFoldSource {
     }
 
     pub fn new(z: &[F128], k_log: usize, plan: &'static LinearFoldPlan) -> Self {
+        Self::with_reconstruct(z, k_log, plan, None)
+    }
+
+    pub fn with_reconstruct(
+        z: &[F128], k_log: usize, plan: &'static LinearFoldPlan,
+        reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
+    ) -> Self {
         use rayon::prelude::*;
         let k = 1usize << k_log;
         let stride = k / 128;
@@ -903,6 +925,7 @@ impl RootFoldSource {
             if let Some(splice) = splice {
                 return Self {
                     plan,
+                    reconstruct,
                     source: RootFoldStorage::Splice(splice),
                     k_log,
                     #[cfg(all(
@@ -968,6 +991,7 @@ impl RootFoldSource {
         });
         Self {
             plan,
+            reconstruct,
             source: RootFoldStorage::Packed(packed),
             k_log,
             #[cfg(all(
@@ -1108,7 +1132,10 @@ impl RootFoldSource {
         // the table slot is filled on the reconstructing thread either way.
         sl1_rc_warm_run();
         crate::rstrace::ev("rf:recon0", self.plan.children.len() as u32);
-        let r = self.plan.reconstruct(&folded, k);
+        let r = match self.reconstruct {
+            Some(reconstruct) => reconstruct(&folded),
+            None => self.plan.reconstruct(&folded, k),
+        };
         crate::rstrace::ev("rf:end", 0);
         if hot1_rc_rerun() {
             // Lane hot1 timing experiment (proof unchanged): the same reconstruct twice more, caches now warm.
