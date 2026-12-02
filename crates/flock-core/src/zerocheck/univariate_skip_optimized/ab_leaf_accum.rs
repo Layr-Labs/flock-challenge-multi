@@ -12,6 +12,7 @@ global_asm!(include_str!("ab_leaf_accum.S"), options(raw));
 // Lane ab1: pair-major copies of the merged banks (window stride one row).
 global_asm!(include_str!("ab_leaf_accum_pmaj.S"), options(raw));
 global_asm!(include_str!("ab_leaf_accum_ns.S"), options(raw));
+global_asm!(include_str!("ab_poly_finalize_f128.S"), options(raw));
 // FLOCK_AB_NOVZU=1 alternates: interpolate kernels without the trailing vzeroupper.
 global_asm!(include_str!("ab_leaf_accum_nv.S"), options(raw));
 
@@ -71,6 +72,44 @@ pub(super) fn prepared_enabled() -> bool {
     *ON
 }
 
+/// Bit-sliced VPCLMULQDQ polynomial finalizer writing transposed `[F128; 64]`
+/// banks directly (moves 432/464 Port-0 `vgf2p8affineqb` per bank off Port 0
+/// onto Port 5, drops all 16,384 `vzeroupper`s, and skips
+/// `transpose_plane_banks_in_place_x86_avx512`).
+/// `FLOCK_NO_R1_C_OPT=1` or `FLOCK_NO_AB_FINALIZE_CLMUL=1` restores incumbent.
+pub(super) fn finalize_f128_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("FLOCK_NO_R1_C_OPT").is_none()
+            && std::env::var_os("FLOCK_NO_AB_FINALIZE_CLMUL").is_none()
+            && novzu_enabled()
+    });
+    *ON
+}
+
+#[repr(C, align(16))]
+struct Phi8Basis([u64; 16]);
+
+static PHI8_BASIS_0: Phi8Basis = Phi8Basis([
+    0x0000000000000001, 0x0000000000000000,
+    0x6b8330483c2e9849, 0x0dcb364640a222fe,
+    0x7573da4a5f7710ed, 0x3d5bd35c94646a24,
+    0x41a12db1f974f3ac, 0x6d58c4e181f9199f,
+    0x5e2f716f4ede412f, 0xa72ec17764d7ced5,
+    0x5cb10fbabcf00118, 0x4d52354a3a3d8c86,
+    0x95ed1f57f3632d4d, 0x553e92e8bc0ae9a7,
+    0x512625b1f09fa87e, 0x93252331bf042b11,
+]);
+
+static PHI8_BASIS_2: Phi8Basis = Phi8Basis([
+    0x0000000000000004, 0x0000000000000000,
+    0xae0cc120f0ba6124, 0x372cd91902888bf9,
+    0xd5cf69297ddc43b4, 0xf56f4d725191a891,
+    0x0684b6c7e5d3ce37, 0xb563138607e4667d,
+    0x78bdc5bd3b7905b2, 0x9cbb05dd935f3b55,
+    0x72c43eeaf3c004e7, 0x3548d528e8f63219,
+    0x57b47d5fcd8cb5b3, 0x54fa4ba2f02ba69e,
+    0x449896c7c27ea0f6, 0x4c948cc6fc10ac45,
+]);
 #[derive(Clone)]
 pub(super) struct Prepared {
     pub(super) m0: Vec<u64>,
@@ -216,6 +255,19 @@ pub(super) fn try_run_prepared(
     planes: &mut [u8],
     layout: usize,
 ) -> bool {
+    try_run_prepared_mode(prepared, scratch, source, x_hi, mode, planes, layout, false)
+}
+
+pub(super) fn try_run_prepared_mode(
+    prepared: &Prepared,
+    scratch: &mut [u8],
+    source: &[u8],
+    x_hi: usize,
+    mode: usize,
+    planes: &mut [u8],
+    layout: usize,
+    direct_f128: bool,
+) -> bool {
     const BAND_BYTES: usize = 2048 * 29 * 64;
     if planes.len() != 128 * 1024 || mode > 2 {
         return false;
@@ -249,6 +301,7 @@ pub(super) fn try_run_prepared(
             mode,
             prepared.merged,
             if prepared.merged { layout } else { 0 },
+            direct_f128,
         );
     }
     true
@@ -306,6 +359,7 @@ pub(super) fn try_run(
             mode,
             merged,
             if merged { layout } else { 0 },
+            false,
         );
     }
     true
@@ -329,6 +383,13 @@ unsafe extern "C" {
     fn flock_ab_leaf_interpolate0_nv(leaves: *const u8, polynomial: *mut u8);
     fn flock_ab_leaf_interpolate2_nv(leaves: *const u8, polynomial: *mut u8);
     fn flock_ab_poly_finalize(polynomial: *const u8, basis: *const u64, planes: *mut u8);
+    fn flock_ab_poly_finalize_f128(
+        polynomial: *const u8,
+        phi8_basis: *const u64,
+        out_f128: *mut u8,
+        tmp_2k: *mut u8,
+        shift: usize,
+    );
     fn flock_ab_merged_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
@@ -391,6 +452,7 @@ unsafe extern "C" fn flock_ab_poly_band(
     mode: usize,
     merged: bool,
     layout: usize,
+    direct_f128: bool,
 ) {
     // The public caller checked the complete source, tables and output.
     // All leaf accumulators start from zero in registers. The scratch bank
@@ -452,6 +514,32 @@ unsafe extern "C" fn flock_ab_poly_band(
         };
         let leaves = scratch;
         let polynomial = scratch.add(78 * 64);
+        if direct_f128 {
+            let phi0 = PHI8_BASIS_0.0.as_ptr();
+            let phi2 = PHI8_BASIS_2.0.as_ptr();
+            for pair in 0..64 {
+                let source = rows.add(pair * pair_bytes);
+                bank2(source, mats2, leaves);
+                flock_ab_leaf_interpolate2_nv(leaves, polynomial);
+                flock_ab_poly_finalize_f128(
+                    polynomial.add(128),
+                    phi2,
+                    out.add(2 * pair * 1024),
+                    leaves,
+                    2,
+                );
+                bank0(source.add(half), mats0, leaves);
+                flock_ab_leaf_interpolate0_nv(leaves, polynomial);
+                flock_ab_poly_finalize_f128(
+                    polynomial,
+                    phi0,
+                    out.add((2 * pair + 1) * 1024),
+                    leaves,
+                    0,
+                );
+            }
+            return;
+        }
         if novzu_enabled() {
             // Same loop with the vzeroupper-free interpolate copies.
             for pair in 0..64 {
@@ -1485,5 +1573,45 @@ mod tests {
             "AB_LEAF_ACCUM_PRODUCTION_VALIDATED banks=896 comparisons={comparisons} basis_bits=128 rekey=true invalid_map_fallback=true"
         );
         assert_eq!(comparisons, 917504);
+    }
+    #[test]
+    fn finalize_f128_matches_incumbent_and_transpose() {
+        let mut seed = 0x73c1_9e4b_a208_55d1u64;
+        let mut rng = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut source = vec![0u8; 2048 * 29 * 64];
+        for b in &mut source {
+            *b = rng() as u8;
+        }
+        let scales: Vec<F128> = (0..32).map(|_| F128 { lo: rng(), hi: rng() }).collect();
+        let mats = super::super::build_ab_eq_fold_mats_gated(
+            &scales,
+            super::super::convert_table(),
+            false,
+        );
+        let prep = Prepared::new(&mats).expect("valid mats");
+        let mut scratch = vec![0u8; SCRATCH_DATA_BYTES + 63];
+        let mut out_plane = vec![0xa5u8; 128 * 1024];
+        let mut out_f128 = vec![0x5au8; 128 * 1024];
+        assert!(try_run_prepared_mode(&prep, &mut scratch, &source, 0, 1, &mut out_plane, 33, false));
+        assert!(try_run_prepared_mode(&prep, &mut scratch, &source, 0, 1, &mut out_f128, 33, true));
+        let eq_bot: Vec<F128> = (0..128).map(|_| F128 { lo: rng(), hi: rng() }).collect();
+        let eq_hi = F128 { lo: rng(), hi: rng() };
+        let mut res_old = [F128::ZERO; 64];
+        let mut res_new = [F128::ZERO; 64];
+        unsafe {
+            super::super::kernels::x86_64::fold_ab_plane_banks_x86_avx512(
+                &mut out_plane, &eq_bot, eq_hi, &mut res_old,
+            );
+            super::super::kernels::x86_64::fold_ab_plane_banks_pretransposed_x86_avx512(
+                &out_f128, &eq_bot, eq_hi, &mut res_new,
+            );
+        }
+        assert_eq!(out_f128, out_plane, "transposed F128 banks must be bit-identical");
+        assert_eq!(res_new, res_old, "folded AB result must be bit-identical");
     }
 }

@@ -1775,6 +1775,7 @@ pub(crate) static MAH_ASM: std::sync::LazyLock<bool> =
 /// (`FLOCK_MAH_ASM=1`); they read +0.05 ms, inside noise.
 /// Merkle leaf copies of Mahmoud514's assembly: opt-in (`FLOCK_MAH_MK=1` or
 /// `FLOCK_MAH_ASM=1`).
+#[allow(dead_code)]
 pub(crate) static MAH_ASM_MK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     *MAH_ASM || std::env::var_os("FLOCK_MAH_MK").is_some_and(|v| v == "1")
 });

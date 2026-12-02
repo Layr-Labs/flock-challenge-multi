@@ -4124,6 +4124,7 @@ impl AdditiveNttF128 {
         // SAFETY: forwarded exact-ranked-shape contract. Each m quad is the
         // final consumer of its four staging rows, and the 16 quads partition
         // this block's 64 logical rows.
+        let use_prep = kernels::pubnt_prep_enabled();
         unsafe {
             for (m, tw_pairs) in tw2_block.iter().enumerate() {
                 let k = 4 * m;
@@ -4135,16 +4136,31 @@ impl AdditiveNttF128 {
                             * row_len,
                     )
                 };
-                kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<ALIGNED_ZMM>(
-                    p,
-                    step,
-                    dst(k),
-                    dst(k + 1),
-                    dst(k + 2),
-                    dst(k + 3),
-                    lanes2,
-                    tw_pairs,
-                );
+                if use_prep {
+                    kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<ALIGNED_ZMM>(
+                        p,
+                        step,
+                        dst(k),
+                        dst(k + 1),
+                        dst(k + 2),
+                        dst(k + 3),
+                        lanes2,
+                        tw_pairs,
+                    );
+                } else {
+                    kernels::butterfly_fused_2layer_publish_nt_hot::<ALIGNED_ZMM>(
+                        p,
+                        step,
+                        dst(k),
+                        dst(k + 1),
+                        dst(k + 2),
+                        dst(k + 3),
+                        lanes2,
+                        tw_pairs[0][0],
+                        tw_pairs[1][0],
+                        tw_pairs[2][0],
+                    );
+                }
             }
         }
     }

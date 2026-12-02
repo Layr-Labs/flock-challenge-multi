@@ -4378,6 +4378,8 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
         && within_outer_mask == 1 && b_med_counts == [16, 14]
         && eq_bot.len() == 128 && mats.len() == 32 * 256
         && zc_r1_ab_batch4_enabled();
+    let wide = r1_eqfold_x4_enabled();
+    let mut planes_pretransposed = false;
     if batch4 {
         let prefetch_mode = if pf_windows == 0 { 0 } else if pf_spread { 1 } else { 2 };
         let used_leaf_accum = {
@@ -4389,7 +4391,8 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
                     if state.leaf_scratch.is_empty() {
                         state.leaf_scratch = vec![0u8; ab_leaf_accum::SCRATCH_DATA_BYTES + 63];
                     }
-                    ab_leaf_accum::try_run_prepared(
+                    let direct_f128 = wide && ab_leaf_accum::finalize_f128_enabled();
+                    let ok = ab_leaf_accum::try_run_prepared_mode(
                         prep,
                         &mut state.leaf_scratch,
                         ab_inner,
@@ -4397,7 +4400,12 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
                         prefetch_mode,
                         &mut state.plane_banks,
                         state.ab1_layout,
-                    )
+                        direct_f128,
+                    );
+                    if ok && direct_f128 {
+                        planes_pretransposed = true;
+                    }
+                    ok
                 } else {
                     ab_leaf_accum::enabled() && ab_leaf_accum::try_run(
                         &mut state.leaf_cache, ab_inner, mats, x_hi,
@@ -4481,10 +4489,34 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
         }
     }
     }
-    let wide = r1_eqfold_x4_enabled();
     if wide {
         unsafe {
-            if let Some((j, eq8)) = state.tc2_band {
+            if planes_pretransposed {
+                if let Some((j, eq8)) = state.tc2_band {
+                    kernels::x86_64::fold_ab_plane_banks_tc2_pretransposed_x86_avx512(
+                        &state.plane_banks,
+                        eq_bot,
+                        j,
+                        &eq8,
+                        &mut state.local_res_ab,
+                    );
+                } else if let Some((q, eq4)) = state.tc_band {
+                    kernels::x86_64::fold_ab_plane_banks_tc_pretransposed_x86_avx512(
+                        &state.plane_banks,
+                        eq_bot,
+                        q,
+                        &eq4,
+                        &mut state.local_res_ab,
+                    );
+                } else {
+                    kernels::x86_64::fold_ab_plane_banks_pretransposed_x86_avx512(
+                        &state.plane_banks,
+                        eq_bot,
+                        eq_hi_val,
+                        &mut state.local_res_ab,
+                    );
+                }
+            } else if let Some((j, eq8)) = state.tc2_band {
                 kernels::x86_64::fold_ab_plane_banks_tc2_x86_avx512(
                     &mut state.plane_banks,
                     eq_bot,

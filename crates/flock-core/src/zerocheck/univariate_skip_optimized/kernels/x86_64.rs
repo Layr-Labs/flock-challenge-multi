@@ -2497,6 +2497,28 @@ pub(crate) unsafe fn fold_ab_plane_banks_tc_x86_avx512(
     }
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,vpclmulqdq")]
+pub(crate) unsafe fn fold_ab_plane_banks_tc_pretransposed_x86_avx512(
+    plane_banks: &[u8],
+    eq_bot: &[F128],
+    q: usize,
+    eq4: &[F128; 4],
+    local_res_ab: &mut [F128; ELL],
+) {
+    debug_assert!(q < 4);
+    unsafe {
+        accumulate_transposed_banks_half_tc_x86_avx512(plane_banks, eq_bot, q, eq4, 0, local_res_ab);
+        accumulate_transposed_banks_half_tc_x86_avx512(plane_banks, eq_bot, q, eq4, 8, local_res_ab);
+    }
+}
+
 /// tc twin of [`accumulate_transposed_banks_half_x86_avx512`]: same eq_bot
 /// accumulation; only the band-end eq_hi fold differs (see
 /// [`fold_ab_plane_banks_tc_x86_avx512`]).
@@ -2616,6 +2638,28 @@ pub(crate) unsafe fn fold_ab_plane_banks_tc2_x86_avx512(
     debug_assert!(j < 8);
     unsafe {
         transpose_plane_banks_in_place_x86_avx512(plane_banks, eq_bot.len());
+        accumulate_transposed_banks_half_tc2_x86_avx512(plane_banks, eq_bot, j, eq8, 0, local_res_ab);
+        accumulate_transposed_banks_half_tc2_x86_avx512(plane_banks, eq_bot, j, eq8, 8, local_res_ab);
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,vpclmulqdq")]
+pub(crate) unsafe fn fold_ab_plane_banks_tc2_pretransposed_x86_avx512(
+    plane_banks: &[u8],
+    eq_bot: &[F128],
+    j: usize,
+    eq8: &[F128; 8],
+    local_res_ab: &mut [F128; ELL],
+) {
+    debug_assert!(j < 8);
+    unsafe {
         accumulate_transposed_banks_half_tc2_x86_avx512(plane_banks, eq_bot, j, eq8, 0, local_res_ab);
         accumulate_transposed_banks_half_tc2_x86_avx512(plane_banks, eq_bot, j, eq8, 8, local_res_ab);
     }
@@ -2815,6 +2859,27 @@ pub(crate) unsafe fn fold_ab_plane_banks_x86_avx512(
 ) {
     unsafe {
         transpose_plane_banks_in_place_x86_avx512(plane_banks, eq_bot.len());
+        accumulate_transposed_banks_half_x86_avx512(plane_banks, eq_bot, eq_hi_val, 0, local_res_ab);
+        accumulate_transposed_banks_half_x86_avx512(plane_banks, eq_bot, eq_hi_val, 8, local_res_ab);
+    }
+}
+
+#[inline(never)]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,vpclmulqdq")]
+pub(crate) unsafe fn fold_ab_plane_banks_pretransposed_x86_avx512(
+    plane_banks: &[u8],
+    eq_bot: &[F128],
+    eq_hi_val: F128,
+    local_res_ab: &mut [F128; ELL],
+) {
+    unsafe {
         accumulate_transposed_banks_half_x86_avx512(plane_banks, eq_bot, eq_hi_val, 0, local_res_ab);
         accumulate_transposed_banks_half_x86_avx512(plane_banks, eq_bot, eq_hi_val, 8, local_res_ab);
     }

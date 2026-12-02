@@ -623,6 +623,186 @@ unsafe fn butterfly_fused_2layer_publish_nt_cold<
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_2layer_publish_nt_prepared_hot_fast<
+    const ALIGNED_ZMM: bool,
+>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    tw: &[[F128; 2]; 3],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let load_pair = |p: &[F128; 2]| -> TwX4 {
+            (
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().cast())),
+                _mm512_broadcast_i32x4(_mm_loadu_si128(p.as_ptr().add(1).cast())),
+            )
+        };
+        let outer = load_pair(&tw[0]);
+        let inner_a = load_pair(&tw[1]);
+        let inner_b = load_pair(&tw[2]);
+        butterfly_fused_2layer_publish_nt_core_fast::<false, false, true, ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot_fast<
+    const ALIGNED_ZMM: bool,
+>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    t_outer: F128,
+    t_inner_a: F128,
+    t_inner_b: F128,
+) {
+    unsafe {
+        let outer = tw_x4::<false, true>(t_outer);
+        let inner_a = tw_x4::<false, true>(t_inner_a);
+        let inner_b = tw_x4::<false, true>(t_inner_b);
+        butterfly_fused_2layer_publish_nt_core_fast::<false, false, true, ALIGNED_ZMM>(
+            src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, outer, inner_a, inner_b,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn butterfly_fused_2layer_publish_nt_core_fast<
+    const OUTER_LOW: bool,
+    const INNER_LOW: bool,
+    const DIET: bool,
+    const ALIGNED_ZMM: bool,
+>(
+    src: *const F128,
+    src_step: usize,
+    dst_a: *mut F128,
+    dst_b: *mut F128,
+    dst_c: *mut F128,
+    dst_d: *mut F128,
+    lanes: usize,
+    outer: TwX4,
+    inner_a: TwX4,
+    inner_b: TwX4,
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let zt = lanes & !0xff;
+        let lanes = lanes & 0xff;
+        debug_assert!(lanes == 60 || lanes == 64);
+        let mut a = src;
+        let mut b = src.add(src_step);
+        let mut c = src.add(2 * src_step);
+        let mut d = src.add(3 * src_step);
+
+        _mm_prefetch(a as *const i8, _MM_HINT_T0);
+        _mm_prefetch(b as *const i8, _MM_HINT_T0);
+        _mm_prefetch(c as *const i8, _MM_HINT_T0);
+        _mm_prefetch(d as *const i8, _MM_HINT_T0);
+        if lanes >= 8 {
+            _mm_prefetch(a.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(b.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(c.add(4) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(d.add(4) as *const i8, _MM_HINT_T0);
+        }
+
+        let mut i = 0usize;
+        while i + 8 <= lanes {
+            if i + 16 <= lanes {
+                _mm_prefetch(a.add(8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(8) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(a.add(12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(b.add(12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(c.add(12) as *const i8, _MM_HINT_T0);
+                _mm_prefetch(d.add(12) as *const i8, _MM_HINT_T0);
+            }
+            let va0 = _mm512_loadu_si512(a as *const __m512i);
+            let vb0 = _mm512_loadu_si512(b as *const __m512i);
+            let vc0 = _mm512_loadu_si512(c as *const __m512i);
+            let vd0 = _mm512_loadu_si512(d as *const __m512i);
+
+            let va1 = _mm512_loadu_si512(a.add(4) as *const __m512i);
+            let vb1 = _mm512_loadu_si512(b.add(4) as *const __m512i);
+            let vc1 = _mm512_loadu_si512(c.add(4) as *const __m512i);
+            let vd1 = _mm512_loadu_si512(d.add(4) as *const __m512i);
+
+            let (va0, vb0, vc0, vd0) = butterfly_2layer_diet_x4::<OUTER_LOW, INNER_LOW>(
+                outer, inner_a, inner_b, va0, vb0, vc0, vd0,
+            );
+            let (va1, vb1, vc1, vd1) = butterfly_2layer_diet_x4::<OUTER_LOW, INNER_LOW>(
+                outer, inner_a, inner_b, va1, vb1, vc1, vd1,
+            );
+
+            stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va0);
+            stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i + 4), va1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb0);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i + 4), vb1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc0);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i + 4), vc1);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd0);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i + 4), vd1);
+            a = a.add(8);
+            b = b.add(8);
+            c = c.add(8);
+            d = d.add(8);
+            i += 8;
+        }
+        while i < lanes {
+            let va = _mm512_loadu_si512(a as *const __m512i);
+            let vb = _mm512_loadu_si512(b as *const __m512i);
+            let vc = _mm512_loadu_si512(c as *const __m512i);
+            let vd = _mm512_loadu_si512(d as *const __m512i);
+            let (va, vb, vc, vd) = butterfly_2layer_diet_x4::<OUTER_LOW, INNER_LOW>(
+                outer, inner_a, inner_b, va, vb, vc, vd,
+            );
+            stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), va);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), vb);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), vc);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), vd);
+            a = a.add(4);
+            b = b.add(4);
+            c = c.add(4);
+            d = d.add(4);
+            i += 4;
+        }
+        if i < 64 && zt & super::ZT_SKIP != 0 {
+            debug_assert_eq!(i, 60);
+            if zt & super::ZT_POISON != 0 {
+                let ones = _mm512_set1_epi64(-1);
+                stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), ones);
+                stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), ones);
+                stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), ones);
+                stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), ones);
+            }
+        } else if i < 64 {
+            debug_assert_eq!(i, 60);
+            let zero = _mm512_setzero_si512();
+            stream_f128x4::<ALIGNED_ZMM>(dst_a.add(i), zero);
+            stream_f128x4::<ALIGNED_ZMM>(dst_b.add(i), zero);
+            stream_f128x4::<ALIGNED_ZMM>(dst_c.add(i), zero);
+            stream_f128x4::<ALIGNED_ZMM>(dst_d.add(i), zero);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 #[inline]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(super) unsafe fn butterfly_fused_2layer_publish_nt_prepared_impl<
@@ -2224,16 +2404,16 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             ".endif",
             "vpclmulqdq zmm22, zmm12, zmm16, 0",
             "vpclmulqdq zmm23, zmm12, zmm17, 1",
+            "vpclmulqdq zmm24, zmm13, zmm16, 0",
+            "vpclmulqdq zmm25, zmm13, zmm17, 1",
+            "vpclmulqdq zmm26, zmm14, zmm16, 0",
+            "vpclmulqdq zmm27, zmm14, zmm17, 1",
+            "vpclmulqdq zmm28, zmm15, zmm16, 0",
+            "vpclmulqdq zmm29, zmm15, zmm17, 1",
             "vpternlogd zmm4, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm13, zmm16, 0",
-            "vpclmulqdq zmm23, zmm13, zmm17, 1",
-            "vpternlogd zmm5, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm14, zmm16, 0",
-            "vpclmulqdq zmm23, zmm14, zmm17, 1",
-            "vpternlogd zmm6, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm15, zmm16, 0",
-            "vpclmulqdq zmm23, zmm15, zmm17, 1",
-            "vpternlogd zmm7, zmm22, zmm23, 0x96",
+            "vpternlogd zmm5, zmm24, zmm25, 0x96",
+            "vpternlogd zmm6, zmm26, zmm27, 0x96",
+            "vpternlogd zmm7, zmm28, zmm29, 0x96",
             "vpclmulqdq zmm22, zmm12, zmm16, 16",
             "vpclmulqdq zmm23, zmm12, zmm17, 17",
             "vpclmulqdq zmm24, zmm13, zmm16, 16",
@@ -2247,20 +2427,20 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpxorq zmm24, zmm26, zmm27",
             "vpxorq zmm25, zmm28, zmm29",
             "vpslldq zmm26, zmm22, 8",
+            "vpslldq zmm27, zmm23, 8",
+            "vpslldq zmm28, zmm24, 8",
+            "vpslldq zmm29, zmm25, 8",
             "vpclmulqdq zmm22, zmm22, zmm30, 1",
-            "vpternlogd zmm4, zmm22, zmm26, 0x96",
-            "vpxorq zmm12, zmm12, zmm4",
-            "vpslldq zmm22, zmm23, 8",
             "vpclmulqdq zmm23, zmm23, zmm30, 1",
-            "vpternlogd zmm5, zmm23, zmm22, 0x96",
+            "vpclmulqdq zmm24, zmm24, zmm30, 1",
+            "vpclmulqdq zmm25, zmm25, zmm30, 1",
+            "vpternlogd zmm4, zmm22, zmm26, 0x96",
+            "vpternlogd zmm5, zmm23, zmm27, 0x96",
+            "vpternlogd zmm6, zmm24, zmm28, 0x96",
+            "vpternlogd zmm7, zmm25, zmm29, 0x96",
+            "vpxorq zmm12, zmm12, zmm4",
             "vpxorq zmm13, zmm13, zmm5",
-            "vpslldq zmm22, zmm24, 8",
-            "vpclmulqdq zmm23, zmm24, zmm30, 1",
-            "vpternlogd zmm6, zmm23, zmm22, 0x96",
             "vpxorq zmm14, zmm14, zmm6",
-            "vpslldq zmm22, zmm25, 8",
-            "vpclmulqdq zmm23, zmm25, zmm30, 1",
-            "vpternlogd zmm7, zmm23, zmm22, 0x96",
             "vpxorq zmm15, zmm15, zmm7",
             ".if {hint} == 3",
             "prefetcht1 [rcx+rax+{stride}*0]",
@@ -2275,16 +2455,16 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             ".endif",
             "vpclmulqdq zmm22, zmm8, zmm16, 0",
             "vpclmulqdq zmm23, zmm8, zmm17, 1",
+            "vpclmulqdq zmm24, zmm9, zmm16, 0",
+            "vpclmulqdq zmm25, zmm9, zmm17, 1",
+            "vpclmulqdq zmm26, zmm10, zmm16, 0",
+            "vpclmulqdq zmm27, zmm10, zmm17, 1",
+            "vpclmulqdq zmm28, zmm11, zmm16, 0",
+            "vpclmulqdq zmm29, zmm11, zmm17, 1",
             "vpternlogd zmm0, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm9, zmm16, 0",
-            "vpclmulqdq zmm23, zmm9, zmm17, 1",
-            "vpternlogd zmm1, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm10, zmm16, 0",
-            "vpclmulqdq zmm23, zmm10, zmm17, 1",
-            "vpternlogd zmm2, zmm22, zmm23, 0x96",
-            "vpclmulqdq zmm22, zmm11, zmm16, 0",
-            "vpclmulqdq zmm23, zmm11, zmm17, 1",
-            "vpternlogd zmm3, zmm22, zmm23, 0x96",
+            "vpternlogd zmm1, zmm24, zmm25, 0x96",
+            "vpternlogd zmm2, zmm26, zmm27, 0x96",
+            "vpternlogd zmm3, zmm28, zmm29, 0x96",
             "vpclmulqdq zmm22, zmm8, zmm16, 16",
             "vpclmulqdq zmm23, zmm8, zmm17, 17",
             "vpclmulqdq zmm24, zmm9, zmm16, 16",
@@ -2323,10 +2503,10 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             ".endif",
             "vpclmulqdq zmm26, zmm14, zmm20, 0",
             "vpclmulqdq zmm27, zmm14, zmm21, 1",
+            "vpclmulqdq zmm28, zmm15, zmm20, 0",
+            "vpclmulqdq zmm29, zmm15, zmm21, 1",
             "vpternlogd zmm10, zmm26, zmm27, 0x96",
-            "vpclmulqdq zmm26, zmm15, zmm20, 0",
-            "vpclmulqdq zmm27, zmm15, zmm21, 1",
-            "vpternlogd zmm11, zmm26, zmm27, 0x96",
+            "vpternlogd zmm11, zmm28, zmm29, 0x96",
             "vpclmulqdq zmm26, zmm14, zmm20, 16",
             "vpclmulqdq zmm27, zmm14, zmm21, 17",
             "vpclmulqdq zmm28, zmm15, zmm20, 16",
@@ -2334,19 +2514,19 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm26, zmm27, zmm24, 0x96",
             "vpternlogd zmm28, zmm29, zmm25, 0x96",
             "vpslldq zmm27, zmm26, 8",
+            "vpslldq zmm29, zmm28, 8",
             "vpclmulqdq zmm26, zmm26, zmm30, 1",
+            "vpclmulqdq zmm28, zmm28, zmm30, 1",
             "vpternlogd zmm10, zmm26, zmm27, 0x96",
+            "vpternlogd zmm11, zmm28, zmm29, 0x96",
             "vpxorq zmm14, zmm14, zmm10",
-            "vpslldq zmm26, zmm28, 8",
-            "vpclmulqdq zmm27, zmm28, zmm30, 1",
-            "vpternlogd zmm11, zmm27, zmm26, 0x96",
             "vpxorq zmm15, zmm15, zmm11",
             "vpclmulqdq zmm26, zmm6, zmm18, 0",
             "vpclmulqdq zmm27, zmm6, zmm19, 1",
+            "vpclmulqdq zmm28, zmm7, zmm18, 0",
+            "vpclmulqdq zmm29, zmm7, zmm19, 1",
             "vpternlogd zmm2, zmm26, zmm27, 0x96",
-            "vpclmulqdq zmm26, zmm7, zmm18, 0",
-            "vpclmulqdq zmm27, zmm7, zmm19, 1",
-            "vpternlogd zmm3, zmm26, zmm27, 0x96",
+            "vpternlogd zmm3, zmm28, zmm29, 0x96",
             "vpclmulqdq zmm26, zmm6, zmm18, 16",
             "vpclmulqdq zmm27, zmm6, zmm19, 17",
             "vpclmulqdq zmm28, zmm7, zmm18, 16",
@@ -2354,12 +2534,12 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpternlogd zmm24, zmm26, zmm27, 0x96",
             "vpternlogd zmm25, zmm28, zmm29, 0x96",
             "vpslldq zmm26, zmm24, 8",
+            "vpslldq zmm27, zmm25, 8",
             "vpclmulqdq zmm24, zmm24, zmm30, 1",
-            "vpternlogd zmm2, zmm24, zmm26, 0x96",
-            "vpxorq zmm6, zmm6, zmm2",
-            "vpslldq zmm24, zmm25, 8",
             "vpclmulqdq zmm25, zmm25, zmm30, 1",
-            "vpternlogd zmm3, zmm25, zmm24, 0x96",
+            "vpternlogd zmm2, zmm24, zmm26, 0x96",
+            "vpternlogd zmm3, zmm25, zmm27, 0x96",
+            "vpxorq zmm6, zmm6, zmm2",
             "vpxorq zmm7, zmm7, zmm3",
             "vpclmulqdq zmm24, zmm12, zmm20, 0",
             "vpclmulqdq zmm25, zmm12, zmm21, 1",
@@ -2377,10 +2557,10 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
             "vpxorq zmm13, zmm13, zmm9",
             "vpclmulqdq zmm25, zmm4, zmm18, 0",
             "vpclmulqdq zmm27, zmm4, zmm19, 1",
+            "vpclmulqdq zmm28, zmm5, zmm18, 0",
+            "vpclmulqdq zmm29, zmm5, zmm19, 1",
             "vpternlogd zmm0, zmm25, zmm27, 0x96",
-            "vpclmulqdq zmm25, zmm5, zmm18, 0",
-            "vpclmulqdq zmm27, zmm5, zmm19, 1",
-            "vpternlogd zmm1, zmm25, zmm27, 0x96",
+            "vpternlogd zmm1, zmm28, zmm29, 0x96",
             "vpclmulqdq zmm25, zmm4, zmm18, 16",
             "vpclmulqdq zmm27, zmm4, zmm19, 17",
             "vpclmulqdq zmm28, zmm5, zmm18, 16",
@@ -3260,6 +3440,111 @@ fn low_twiddle_fused3_disabled() -> bool {
 // into one dispatcher gives all calls its union-sized stack frame and makes
 // the hot kernel share an instruction footprint with unused alternatives.
 // This preserves every arithmetic operation and all dispatch preconditions.
+#[inline]
+fn fused3_spill_fix_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED3_SPILL_FIX").is_none());
+    *ON
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn butterfly_fused_3layer_rows_pair8_legacy<
+    const DIET: bool,
+    const LOW_INNER: bool,
+    const NNC: usize,
+    const LOW_OUTER: bool,
+    const HIGH_ONE_OUTER: bool,
+>(
+    ptr: *mut F128,
+    num_ntts: usize,
+    dense_lanes: usize,
+    twiddles: &[F128; 7],
+) -> usize {
+    crate::realign_frame64!();
+    use core::arch::x86_64::*;
+    let num_ntts = if NNC != 0 { NNC } else { num_ntts };
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let mut tw = [(zero, zero); 7];
+        tw[0] = if HIGH_ONE_OUTER {
+            tw_x4::<false, false>(twiddles[0])
+        } else {
+            tw_x4::<LOW_OUTER, DIET>(twiddles[0])
+        };
+        for (slot, value) in tw[1..].iter_mut().zip(twiddles[1..].iter()) {
+            *slot = tw_x4::<LOW_INNER, DIET>(*value);
+        }
+        let row = |i: usize| ptr.add(i * num_ntts);
+        let mut lane = 0;
+        macro_rules! lazy_bf_leg {
+            ($p:expr, $m:expr, $u:expr, $v:expr, $twiddle:expr, $low:expr, $high_one:expr, $fold:expr) => {{
+                if DIET {
+                    let (lo, hi) = if $high_one {
+                        mul_x4_high_one_parts($twiddle, $p[$v])
+                    } else {
+                        mul_x4_parts::<$low>($twiddle, $p[$v])
+                    };
+                    $m[$u] = _mm512_xor_si512($m[$u], hi);
+                    let mut new_u = _mm512_xor_si512($p[$u], lo);
+                    if $fold {
+                        new_u = _mm512_xor_si512(new_u, fold_x64($m[$u]));
+                        $m[$u] = zero;
+                    }
+                    $p[$v] = _mm512_xor_si512($p[$v], new_u);
+                    $m[$v] = _mm512_xor_si512($m[$v], $m[$u]);
+                    $p[$u] = new_u;
+                } else {
+                    let product = if $high_one {
+                        mul_x4_high_one($twiddle, $p[$v])
+                    } else {
+                        mul_x4::<$low, DIET>($twiddle, $p[$v])
+                    };
+                    let new_u = _mm512_xor_si512($p[$u], product);
+                    $p[$v] = _mm512_xor_si512($p[$v], new_u);
+                    $p[$u] = new_u;
+                }
+            }};
+        }
+        while lane + 8 <= dense_lanes {
+            let mut values = [[zero; 8]; 2];
+            for (c, chunk) in values.iter_mut().enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = _mm512_loadu_si512(row(i).add(lane + 4 * c) as *const __m512i);
+                }
+            }
+            let outer = tw[0];
+            let mut pending = [[zero; 8]; 2];
+            for i in 0..4 {
+                for c in 0..2 {
+                    lazy_bf_leg!(values[c], pending[c], i, i + 4, outer, LOW_OUTER, HIGH_ONE_OUTER, i & 2 != 0);
+                }
+            }
+            for s in 0..2 {
+                let twiddle = tw[1 + s];
+                for i in 0..2 {
+                    for c in 0..2 {
+                        lazy_bf_leg!(values[c], pending[c], 4 * s + i, 4 * s + i + 2, twiddle, LOW_INNER, false, i & 1 != 0);
+                    }
+                }
+            }
+            for s in 0..4 {
+                for c in 0..2 {
+                    lazy_bf_leg!(values[c], pending[c], 2 * s, 2 * s + 1, tw[3 + s], LOW_INNER, false, true);
+                }
+            }
+            for (c, chunk) in values.iter().enumerate() {
+                for (i, value) in chunk.iter().enumerate() {
+                    _mm512_storeu_si512(row(i).add(lane + 4 * c) as *mut __m512i, *value);
+                }
+            }
+            lane += 8;
+        }
+        lane
+    }
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 unsafe fn butterfly_fused_3layer_rows_impl<
@@ -3281,13 +3566,25 @@ unsafe fn butterfly_fused_3layer_rows_impl<
     let num_ntts = if NNC != 0 { NNC } else { num_ntts };
     debug_assert!(!HIGH_ONE_OUTER || twiddles[0].hi == 1);
 
+    // Resolve both OnceLock checks BEFORE any ZMM twiddle broadcasts so LLVM
+    // never spills live ZMM registers or emits a mid-function `vzeroupper`.
+    let use_masked_tail = NNC != 0 && !masked_tail_disabled();
+    let mut lane = if DIET && !LOW_INNER && !fused3_spill_fix_enabled() && dense_lanes >= 8 {
+        unsafe {
+            butterfly_fused_3layer_rows_pair8_legacy::<DIET, LOW_INNER, NNC, LOW_OUTER, HIGH_ONE_OUTER>(
+                ptr, num_ntts, dense_lanes, twiddles,
+            )
+        }
+    } else {
+        0
+    };
+
     // SAFETY: caller provides target features and pointer geometry.
     unsafe {
         // Seven broadcasts (plus their x^64 companions under DIET) hoisted
-        // out of the lane loop: 8 rows stay live in registers across all
-        // three layers, so a row is loaded once and stored once for 12
-        // butterflies instead of the fused-two + single-layer pair's two
-        // loads and two stores for the same 12.
+        // out of the lane loop: in the 4-lane loop (8 rows + <=4 pending + 14
+        // twiddles + 1 poly + 4 scratch <= 31 ZMMs) all 14 twiddles remain
+        // register-resident with zero stack spills.
         let zero = _mm512_setzero_si512();
         let mut tw = [(zero, zero); 7];
         // The high-one product needs only the original twiddle broadcast.
@@ -3300,7 +3597,6 @@ unsafe fn butterfly_fused_3layer_rows_impl<
             *slot = tw_x4::<LOW_INNER, DIET>(*value);
         }
         let row = |i: usize| ptr.add(i * num_ntts);
-        let mut lane = 0;
 
         macro_rules! butterfly {
             ($values:ident, $u:expr, $v:expr, $twiddle:expr, $low:expr) => {{
@@ -3317,10 +3613,6 @@ unsafe fn butterfly_fused_3layer_rows_impl<
                 $values[$u] = new_u;
             }};
         }
-        // Two lane chunks per iteration: 16 live row registers + 14 twiddle
-        // registers still fit the 32 zmm file, and doubling the independent
-        // butterflies per layer (4 -> 8) covers the CLMUL latency and doubles
-        // the outstanding row misses.
         // Dense-loop butterfly with lazy x^64 folds (diet forms only): the
         // product's x^64-position half accumulates in `$m[$u]`, `v ^= u`
         // shares it, and it is folded when `$fold` (the row is a multiplicand
@@ -3356,68 +3648,74 @@ unsafe fn butterfly_fused_3layer_rows_impl<
             }};
         }
 
-        while lane + 8 <= dense_lanes {
-            let mut values = [[zero; 8]; 2];
-            for (c, chunk) in values.iter_mut().enumerate() {
-                for (i, value) in chunk.iter_mut().enumerate() {
-                    *value = _mm512_loadu_si512(row(i).add(lane + 4 * c) as *const __m512i);
+        // For non-DIET or LOW_INNER where 2-chunk-per-iter fits in 32 ZMMs without
+        // spilling twiddles (<= 30 ZMMs), keep the 8-lane loop; for full DIET
+        // (`DIET && !LOW_INNER`), 2 chunks require 43 ZMMs and spill 13 twiddles +
+        // 2 live values every iteration, so run the zero-spill 4-lane loop directly.
+        if !DIET || LOW_INNER {
+            while lane + 8 <= dense_lanes {
+                let mut values = [[zero; 8]; 2];
+                for (c, chunk) in values.iter_mut().enumerate() {
+                    for (i, value) in chunk.iter_mut().enumerate() {
+                        *value = _mm512_loadu_si512(row(i).add(lane + 4 * c) as *const __m512i);
+                    }
                 }
-            }
 
-            let outer = tw[0];
-            let mut pending = [[zero; 8]; 2];
-            for i in 0..4 {
-                for c in 0..2 {
-                    lazy_butterfly!(
-                        values[c],
-                        pending[c],
-                        i,
-                        i + 4,
-                        outer,
-                        LOW_OUTER,
-                        HIGH_ONE_OUTER,
-                        i & 2 != 0
-                    );
-                }
-            }
-            for s in 0..2 {
-                let twiddle = tw[1 + s];
-                for i in 0..2 {
+                let outer = tw[0];
+                let mut pending = [[zero; 8]; 2];
+                for i in 0..4 {
                     for c in 0..2 {
                         lazy_butterfly!(
                             values[c],
                             pending[c],
-                            4 * s + i,
-                            4 * s + i + 2,
-                            twiddle,
-                            LOW_INNER,
-                            false,
-                            i & 1 != 0
+                            i,
+                            i + 4,
+                            outer,
+                            LOW_OUTER,
+                            HIGH_ONE_OUTER,
+                            i & 2 != 0
                         );
                     }
                 }
-            }
-            for s in 0..4 {
-                for c in 0..2 {
-                    lazy_butterfly!(
-                        values[c],
-                        pending[c],
-                        2 * s,
-                        2 * s + 1,
-                        tw[3 + s],
-                        LOW_INNER,
-                        false,
-                        true
-                    );
+                for s in 0..2 {
+                    let twiddle = tw[1 + s];
+                    for i in 0..2 {
+                        for c in 0..2 {
+                            lazy_butterfly!(
+                                values[c],
+                                pending[c],
+                                4 * s + i,
+                                4 * s + i + 2,
+                                twiddle,
+                                LOW_INNER,
+                                false,
+                                i & 1 != 0
+                            );
+                        }
+                    }
                 }
-            }
+                for s in 0..4 {
+                    for c in 0..2 {
+                        lazy_butterfly!(
+                            values[c],
+                            pending[c],
+                            2 * s,
+                            2 * s + 1,
+                            tw[3 + s],
+                            LOW_INNER,
+                            false,
+                            true
+                        );
+                    }
+                }
 
-            for (c, chunk) in values.iter().enumerate() {
-                for (i, value) in chunk.iter().enumerate() {
-                    _mm512_storeu_si512(row(i).add(lane + 4 * c) as *mut __m512i, *value);
+                for (c, chunk) in values.iter().enumerate() {
+                    for (i, value) in chunk.iter().enumerate() {
+                        _mm512_storeu_si512(row(i).add(lane + 4 * c) as *mut __m512i, *value);
+                    }
                 }
+                lane += 8;
             }
-            lane += 8;
         }
         while lane + 4 <= dense_lanes {
             let mut values = [zero; 8];
@@ -3475,7 +3773,7 @@ unsafe fn butterfly_fused_3layer_rows_impl<
         // Mixed group straddling `dense_lanes` (ranked: lanes 56..59 with
         // dense_lanes = 57): one vector group instead of eight portable
         // scalar lanes. Same butterflies, same twiddles, same values.
-        if NNC != 0 && lane < dense_lanes && lane + 4 <= num_ntts && !masked_tail_disabled() {
+        if use_masked_tail && lane < dense_lanes && lane + 4 <= num_ntts {
             // Rows 1, 3, 5, 7 are zero on lanes `dense_lanes..`: load them
             // masked, so the dense network sees exactly the true inputs.
             let odd_mask: __mmask8 = ((1u32 << (2 * (dense_lanes - lane))) - 1) as __mmask8;

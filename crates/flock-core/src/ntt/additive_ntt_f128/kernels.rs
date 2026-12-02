@@ -309,6 +309,30 @@ unsafe fn butterfly_fused_2layer_publish_nt_hot_cold<const ALIGNED_ZMM: bool>(
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
 ))]
+#[inline]
+pub(super) fn pubnt_prep_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUBNT_PREP").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline]
+fn pubnt_core_fix_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUBNT_CORE_FIX").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot<const ALIGNED_ZMM: bool>(
@@ -332,9 +356,15 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot<const ALIGNED_ZMM: bo
     // so outlining the 3 cold arms cuts seed_top_publish2_block L1I ~3x.
     unsafe {
         if !outer_low && !inner_low {
-            x86_64::butterfly_fused_2layer_publish_nt_impl::<false, false, true, ALIGNED_ZMM>(
-                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
-            );
+            if pubnt_core_fix_enabled() {
+                x86_64::butterfly_fused_2layer_publish_nt_hot_fast::<ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                );
+            } else {
+                x86_64::butterfly_fused_2layer_publish_nt_impl::<false, false, true, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
+                );
+            }
         } else {
             butterfly_fused_2layer_publish_nt_hot_cold::<ALIGNED_ZMM>(
                 src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, t_outer, t_inner_a, t_inner_b,
@@ -410,9 +440,15 @@ pub(super) unsafe fn butterfly_fused_2layer_publish_nt_hot_prepared<const ALIGNE
     let inner_low = tw[1][0].hi == 0 && tw[2][0].hi == 0;
     unsafe {
         if !outer_low && !inner_low {
-            x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<false, false, ALIGNED_ZMM>(
-                src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
-            );
+            if pubnt_core_fix_enabled() {
+                x86_64::butterfly_fused_2layer_publish_nt_prepared_hot_fast::<ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
+                );
+            } else {
+                x86_64::butterfly_fused_2layer_publish_nt_prepared_impl::<false, false, ALIGNED_ZMM>(
+                    src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw,
+                );
+            }
         } else {
             butterfly_fused_2layer_publish_nt_hot_prepared_cold::<ALIGNED_ZMM>(
                 src, src_step, dst_a, dst_b, dst_c, dst_d, lanes, tw, outer_low, inner_low,
