@@ -655,6 +655,40 @@ unsafe fn octa_block_vec(ring: *const V8, w: usize, g: usize) -> __m512i {
     }
 }
 
+/// Regenerate the A bytes the octa-major stream omits for the octa whose first
+/// compression is `base` (see `octa_layout::OctaW01RegenFn`): window 0
+/// row-groups 0..=3 (the chaining value, ring words 0..8) into `out0` and
+/// window 1 (ring words 16..32: `1 | m0 << 1`, then `m[k-1] >> 31 | m[k] << 1`)
+/// into `out1`. The inputs are the same closed-form draws, in the same
+/// cross-quarter lane order, that the witness kernel consumed, and the words
+/// are built with the kernel's own prologue expressions and packed with
+/// [`octa_block_vec`], so the bytes equal the dense writer's.
+///
+/// # Safety
+/// `out0` / `out1` are writable for 256 / 512 bytes. AVX-512VBMI is enabled.
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+#[inline(never)]
+pub(crate) unsafe fn regen_octa_a_win01(init: u64, base: usize, out0: *mut u8, out1: *mut u8) {
+    unsafe {
+        let p = prepare_closed_inputs_ordered(init, base, true);
+        for g in 0..4 {
+            _mm512_storeu_si512(out0.add(64 * g).cast::<__m512i>(), octa_block_vec(p.cv.as_ptr(), 0, g));
+        }
+        let one = dup_u32(1);
+        let m = &p.message;
+        let w1: [V8; 16] = core::array::from_fn(|k| {
+            if k == 0 {
+                or_v8(one, shl_v8::<1>(m[0]))
+            } else {
+                or_v8(shr_v8::<31>(m[k - 1]), shl_v8::<1>(m[k]))
+            }
+        });
+        for g in 0..8 {
+            _mm512_storeu_si512(out1.add(64 * g).cast::<__m512i>(), octa_block_vec(w1.as_ptr(), 0, g));
+        }
+    }
+}
+
 /// [`OCTA_PACK_INDEX`] with the output qwords rotated down by `r`: output
 /// qword `i` = byte `(i + r) % 8` of the row-group, so a group whose live
 /// bytes start at `r` puts them in its low qwords.
@@ -2558,7 +2592,15 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
             debug_assert!(self.octa);
             let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
             self.publish_z(j, self.z.add(o), zv);
-            stream_ranked_line(self.a.add(16 * j), av);
+            // Window 2 row-group 1 is the constant line `A_W2G1_LINE`: not stored,
+            // so window 2's later groups sit one line earlier.
+            if BLK == 2 {
+                if j != 1 {
+                    stream_ranked_line(self.a.add(16 * (j - (j > 1) as usize)), av);
+                }
+            } else {
+                stream_ranked_line(self.a.add(16 * j), av);
+            }
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];
             let win_off = B_WIN_OFF[win];
@@ -2595,12 +2637,23 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
     /// canonical z line of lane `j` plus block vector `j` of a; b has no block there.
     #[cfg(target_feature = "avx512f")]
     #[inline(always)]
-    unsafe fn publish_octa_static(&self, j: usize, zv: __m512i, av: __m512i) {
+    unsafe fn publish_octa_static<const AMODE: u8>(&self, j: usize, zv: __m512i, av: __m512i) {
         unsafe {
             debug_assert!(self.octa);
             let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
             self.publish_z(j, self.z.add(o), zv);
-            stream_ranked_line(self.a.add(16 * j), av);
+            // AMODE 0: store the line. 1: window 0, only row-groups 4..=7 are
+            // stored (0..=3 are regenerated from the PRG). 2: window 1, nothing
+            // is stored (`octa_layout::A_W01_REGEN_BYTES`).
+            match AMODE {
+                0 => stream_ranked_line(self.a.add(16 * j), av),
+                1 => {
+                    if j >= 4 {
+                        stream_ranked_line(self.a.add(16 * (j - 4)), av);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -5254,7 +5307,7 @@ impl Drain8<'_>{
 {
   debug_assert!(self.proj.elide_z);debug_assert_eq!(self.proj.compact_z_tile_words,COLS*4);
   // Octa-major: window `word / 16` owns the 512-byte block at 8x the canonical line offset.
-  let octa=self.proj.octa_ab;let ab_word=|word:usize|if octa{8*word}else{word};
+  let octa=self.proj.octa_ab;let ab_word=|word:usize|if octa{8*word-(if word>=32{192}else{0})-(if word>=48{16}else{0})}else{word};
   // Octa-major b: `self.b` is the octa's region of the b stream (see `publish_octa_dense`).
   let rows_for=|word|RankedRows::<COLS>::new(self.z.add(word),self.a.add(ab_word(word)),if octa{self.b}else{self.b.add(word)}).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,word,COLS*4).with_elide_z(true).with_octa(octa);
   if (32..=448).contains(&base_word){
@@ -5270,7 +5323,7 @@ impl Drain8<'_>{
    if octa{
     // Only row-group 0 of window 30 is live and stored in octa-major A (64 bytes).
     let zv0=_mm512_maskz_loadu_epi64(1,q.as_ptr().cast::<i64>());
-    rows.publish_octa_static(0,zv0,octa_block_vec(self.ast,0,0));
+    rows.publish_octa_static::<0>(0,zv0,octa_block_vec(self.ast,0,0));
     for j in 1..8{
      let zv=_mm512_maskz_loadu_epi64(1,q.as_ptr().add(j).cast::<i64>());
      rows.publish_octa_z_only(j,zv);
@@ -5279,7 +5332,7 @@ impl Drain8<'_>{
   }else{
    debug_assert!(base_word==0||base_word==16);
    let a_rows=tr8x16_zmm(self.ast,base_word);let rows=rows_for(base_word);
-   if octa{for j in 0..8{rows.publish_octa_static(j,a_rows[j],octa_block_vec(self.ast,base_word,j));}}
+   if octa{if base_word==0{for j in 0..8{rows.publish_octa_static::<1>(j,a_rows[j],octa_block_vec(self.ast,0,j));}}else{for j in 0..8{rows.publish_octa_static::<2>(j,a_rows[j],a_rows[j]);}}}
    else{for j in 0..8{rows.publish_static_values(j,a_rows[j]);}}
   }
  }
