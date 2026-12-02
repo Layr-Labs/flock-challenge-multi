@@ -5170,6 +5170,14 @@ flock_blake3_contiguous_1024:
 .hidden flock_blake3_planes_parent
 .type flock_blake3_planes_parent, @function
 flock_blake3_planes_parent:
+        xor r10d, r10d
+        jmp .Lmk2_parent
+.global flock_blake3_parent_keep_planes
+.hidden flock_blake3_parent_keep_planes
+.type flock_blake3_parent_keep_planes, @function
+flock_blake3_parent_keep_planes:
+        mov r10d, 1
+.Lmk2_parent:
         push    r15
         push    r14
         push    r13
@@ -6035,6 +6043,8 @@ flock_blake3_planes_parent:
         movzx   eax, byte ptr [rbp+0x38]
         jne     9b
         mov     rbx, qword ptr [rbp+0x50]
+        test r10d, r10d
+        jnz .Lmk2_parent_store
         vpunpckldq zmm16, zmm0, zmm1
         vpunpckhdq zmm17, zmm0, zmm1
         vpunpckldq zmm18, zmm2, zmm3
@@ -6067,6 +6077,7 @@ flock_blake3_planes_parent:
         vshufi32x4 zmm5, zmm18, zmm19, 0xDD
         vshufi32x4 zmm6, zmm20, zmm21, 0xDD
         vshufi32x4 zmm7, zmm22, zmm23, 0xDD
+.Lmk2_parent_store:
         vmovdqu32 zmmword ptr [rbx], zmm0
         vmovdqu32 zmmword ptr [rbx+0x1*0x40], zmm1
         vmovdqu32 zmmword ptr [rbx+0x2*0x40], zmm2
@@ -6091,6 +6102,7 @@ flock_blake3_planes_parent:
         pop     r14
         pop     r15
         ret
+.size flock_blake3_parent_keep_planes, .-flock_blake3_parent_keep_planes
 .size flock_blake3_planes_parent, .-flock_blake3_planes_parent
 
 .section .rodata
