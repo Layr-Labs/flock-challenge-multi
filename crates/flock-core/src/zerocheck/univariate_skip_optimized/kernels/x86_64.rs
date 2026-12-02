@@ -2519,6 +2519,125 @@ pub(crate) unsafe fn fold_ab_plane_banks_tc_pretransposed_x86_avx512(
     }
 }
 
+
+/// `FLOCK_NO_R1_KARA=1` restores the schoolbook (4 clmul/product) eq_bot loop.
+fn r1_kara_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_KARA").is_none());
+    *ON
+}
+
+/// Shared eq_bot x plane-bank accumulation for the three band folds. Returns
+/// eight wide accumulators (`mid` already the true cross term).
+///
+/// Karatsuba form: the same eq_bot scalar multiplies every plane ZMM, so its
+/// `lo ^ hi` is computed once per `u`; the plane's `lo ^ hi` comes from an
+/// extra unaligned load at +8 bytes (lane lo64 = x.hi, free of port 5) xored
+/// with the plane. Per product: 3 clmul (was 4); `mid` is accumulated as the
+/// Karatsuba sum and fixed up once with `^ lo ^ hi`. Bit-identical results.
+/// The +8 load would overread the final ZMM of the slice, so the last `u`
+/// uses an in-register `vpshufd` swap instead.
+#[inline]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn accumulate_eq_bot_planes_x86_avx512(
+    base_ptr: *const core::arch::x86_64::__m512i,
+    eq_bot: &[F128],
+) -> [crate::field::gf2_128::x86_64::WideGhashX4; 8] {
+    use crate::field::gf2_128::x86_64::WideGhashX4;
+    use core::arch::x86_64::*;
+    unsafe {
+        let mut acc = [WideGhashX4::zero(); 8];
+        let n = eq_bot.len();
+        let mut u = 0usize;
+        if !r1_kara_enabled() {
+            while u + 2 <= n {
+                let e0 = *eq_bot.get_unchecked(u);
+                let e1 = *eq_bot.get_unchecked(u + 1);
+                let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
+                let wb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(e1.hi as i64, e1.lo as i64));
+                let p0 = base_ptr.add(u * 16);
+                let p1 = base_ptr.add((u + 1) * 16);
+                for k in 0..8 {
+                    acc[k].mul_acc2(
+                        _mm512_loadu_si512(p0.add(k)), wb0,
+                        _mm512_loadu_si512(p1.add(k)), wb1,
+                    );
+                }
+                u += 2;
+            }
+            while u < n {
+                let e0 = *eq_bot.get_unchecked(u);
+                let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
+                let p0 = base_ptr.add(u * 16);
+                for k in 0..8 {
+                    acc[k].mul_acc(_mm512_loadu_si512(p0.add(k)), wb0);
+                }
+                u += 1;
+            }
+            return acc;
+        }
+        // acc[k].mid holds the Karatsuba sum until the fixup below.
+        let sum_ptr = |p: *const __m512i| -> __m512i { _mm512_loadu_si512((p as *const u8).add(8) as *const __m512i) };
+        while u + 3 <= n {
+            let e0 = *eq_bot.get_unchecked(u);
+            let e1 = *eq_bot.get_unchecked(u + 1);
+            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
+            let wb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(e1.hi as i64, e1.lo as i64));
+            let ws0 = _mm512_set1_epi64((e0.lo ^ e0.hi) as i64);
+            let ws1 = _mm512_set1_epi64((e1.lo ^ e1.hi) as i64);
+            let p0 = base_ptr.add(u * 16);
+            let p1 = base_ptr.add((u + 1) * 16);
+            for k in 0..8 {
+                let x0 = _mm512_loadu_si512(p0.add(k));
+                let x1 = _mm512_loadu_si512(p1.add(k));
+                let s0 = _mm512_xor_si512(x0, sum_ptr(p0.add(k)));
+                let s1 = _mm512_xor_si512(x1, sum_ptr(p1.add(k)));
+                let a = &mut acc[k];
+                a.lo = _mm512_ternarylogic_epi64::<0x96>(
+                    a.lo,
+                    _mm512_clmulepi64_epi128::<0x00>(x0, wb0),
+                    _mm512_clmulepi64_epi128::<0x00>(x1, wb1),
+                );
+                a.hi = _mm512_ternarylogic_epi64::<0x96>(
+                    a.hi,
+                    _mm512_clmulepi64_epi128::<0x11>(x0, wb0),
+                    _mm512_clmulepi64_epi128::<0x11>(x1, wb1),
+                );
+                a.mid = _mm512_ternarylogic_epi64::<0x96>(
+                    a.mid,
+                    _mm512_clmulepi64_epi128::<0x00>(s0, ws0),
+                    _mm512_clmulepi64_epi128::<0x00>(s1, ws1),
+                );
+            }
+            u += 2;
+        }
+        while u < n {
+            let e0 = *eq_bot.get_unchecked(u);
+            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
+            let ws0 = _mm512_set1_epi64((e0.lo ^ e0.hi) as i64);
+            let p0 = base_ptr.add(u * 16);
+            for k in 0..8 {
+                let x0 = _mm512_loadu_si512(p0.add(k));
+                let s0 = _mm512_xor_si512(x0, _mm512_shuffle_epi32::<0x0E>(x0));
+                let a = &mut acc[k];
+                a.lo = _mm512_xor_si512(a.lo, _mm512_clmulepi64_epi128::<0x00>(x0, wb0));
+                a.hi = _mm512_xor_si512(a.hi, _mm512_clmulepi64_epi128::<0x11>(x0, wb0));
+                a.mid = _mm512_xor_si512(a.mid, _mm512_clmulepi64_epi128::<0x00>(s0, ws0));
+            }
+            u += 1;
+        }
+        for a in acc.iter_mut() {
+            a.mid = _mm512_ternarylogic_epi64::<0x96>(a.mid, a.lo, a.hi);
+        }
+        acc
+    }
+}
+
 /// tc twin of [`accumulate_transposed_banks_half_x86_avx512`]: same eq_bot
 /// accumulation; only the band-end eq_hi fold differs (see
 /// [`fold_ab_plane_banks_tc_x86_avx512`]).
@@ -2537,54 +2656,14 @@ unsafe fn accumulate_transposed_banks_half_tc_x86_avx512(
     half_offset: usize,
     local_res_ab: &mut [F128; ELL],
 ) {
-    use crate::field::gf2_128::x86_64::{WideGhashX4, ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     debug_assert_eq!(plane_banks.len(), eq_bot.len() * 16 * ELL);
     debug_assert!(half_offset == 0 || half_offset == 8);
     unsafe {
         let base_ptr = (plane_banks.as_ptr() as *const __m512i).add(half_offset);
-        let mut acc0 = WideGhashX4::zero();
-        let mut acc1 = WideGhashX4::zero();
-        let mut acc2 = WideGhashX4::zero();
-        let mut acc3 = WideGhashX4::zero();
-        let mut acc4 = WideGhashX4::zero();
-        let mut acc5 = WideGhashX4::zero();
-        let mut acc6 = WideGhashX4::zero();
-        let mut acc7 = WideGhashX4::zero();
-
-        let mut u = 0usize;
-        let n = eq_bot.len();
-        while u + 2 <= n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let e1 = *eq_bot.get_unchecked(u + 1);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let wb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(e1.hi as i64, e1.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            let p1 = base_ptr.add((u + 1) * 16);
-            acc0.mul_acc2(_mm512_loadu_si512(p0.add(0)), wb0, _mm512_loadu_si512(p1.add(0)), wb1);
-            acc1.mul_acc2(_mm512_loadu_si512(p0.add(1)), wb0, _mm512_loadu_si512(p1.add(1)), wb1);
-            acc2.mul_acc2(_mm512_loadu_si512(p0.add(2)), wb0, _mm512_loadu_si512(p1.add(2)), wb1);
-            acc3.mul_acc2(_mm512_loadu_si512(p0.add(3)), wb0, _mm512_loadu_si512(p1.add(3)), wb1);
-            acc4.mul_acc2(_mm512_loadu_si512(p0.add(4)), wb0, _mm512_loadu_si512(p1.add(4)), wb1);
-            acc5.mul_acc2(_mm512_loadu_si512(p0.add(5)), wb0, _mm512_loadu_si512(p1.add(5)), wb1);
-            acc6.mul_acc2(_mm512_loadu_si512(p0.add(6)), wb0, _mm512_loadu_si512(p1.add(6)), wb1);
-            acc7.mul_acc2(_mm512_loadu_si512(p0.add(7)), wb0, _mm512_loadu_si512(p1.add(7)), wb1);
-            u += 2;
-        }
-        while u < n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            acc0.mul_acc(_mm512_loadu_si512(p0.add(0)), wb0);
-            acc1.mul_acc(_mm512_loadu_si512(p0.add(1)), wb0);
-            acc2.mul_acc(_mm512_loadu_si512(p0.add(2)), wb0);
-            acc3.mul_acc(_mm512_loadu_si512(p0.add(3)), wb0);
-            acc4.mul_acc(_mm512_loadu_si512(p0.add(4)), wb0);
-            acc5.mul_acc(_mm512_loadu_si512(p0.add(5)), wb0);
-            acc6.mul_acc(_mm512_loadu_si512(p0.add(6)), wb0);
-            acc7.mul_acc(_mm512_loadu_si512(p0.add(7)), wb0);
-            u += 1;
-        }
+        let [acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7] =
+            accumulate_eq_bot_planes_x86_avx512(base_ptr, eq_bot);
 
         // 128-bit lane k carries eq_hi of band (x & 31) + 32k.
         let tv = _mm512_set_epi64(
@@ -2681,54 +2760,14 @@ unsafe fn accumulate_transposed_banks_half_tc2_x86_avx512(
     half_offset: usize,
     local_res_ab: &mut [F128; ELL],
 ) {
-    use crate::field::gf2_128::x86_64::{WideGhashX4, ghash_mul_x4_split, ghash_shift64_x4};
+    use crate::field::gf2_128::x86_64::{ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     debug_assert_eq!(plane_banks.len(), eq_bot.len() * 16 * ELL);
     debug_assert!(half_offset == 0 || half_offset == 8);
     unsafe {
         let base_ptr = (plane_banks.as_ptr() as *const __m512i).add(half_offset);
-        let mut acc0 = WideGhashX4::zero();
-        let mut acc1 = WideGhashX4::zero();
-        let mut acc2 = WideGhashX4::zero();
-        let mut acc3 = WideGhashX4::zero();
-        let mut acc4 = WideGhashX4::zero();
-        let mut acc5 = WideGhashX4::zero();
-        let mut acc6 = WideGhashX4::zero();
-        let mut acc7 = WideGhashX4::zero();
-
-        let mut u = 0usize;
-        let n = eq_bot.len();
-        while u + 2 <= n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let e1 = *eq_bot.get_unchecked(u + 1);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let wb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(e1.hi as i64, e1.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            let p1 = base_ptr.add((u + 1) * 16);
-            acc0.mul_acc2(_mm512_loadu_si512(p0.add(0)), wb0, _mm512_loadu_si512(p1.add(0)), wb1);
-            acc1.mul_acc2(_mm512_loadu_si512(p0.add(1)), wb0, _mm512_loadu_si512(p1.add(1)), wb1);
-            acc2.mul_acc2(_mm512_loadu_si512(p0.add(2)), wb0, _mm512_loadu_si512(p1.add(2)), wb1);
-            acc3.mul_acc2(_mm512_loadu_si512(p0.add(3)), wb0, _mm512_loadu_si512(p1.add(3)), wb1);
-            acc4.mul_acc2(_mm512_loadu_si512(p0.add(4)), wb0, _mm512_loadu_si512(p1.add(4)), wb1);
-            acc5.mul_acc2(_mm512_loadu_si512(p0.add(5)), wb0, _mm512_loadu_si512(p1.add(5)), wb1);
-            acc6.mul_acc2(_mm512_loadu_si512(p0.add(6)), wb0, _mm512_loadu_si512(p1.add(6)), wb1);
-            acc7.mul_acc2(_mm512_loadu_si512(p0.add(7)), wb0, _mm512_loadu_si512(p1.add(7)), wb1);
-            u += 2;
-        }
-        while u < n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            acc0.mul_acc(_mm512_loadu_si512(p0.add(0)), wb0);
-            acc1.mul_acc(_mm512_loadu_si512(p0.add(1)), wb0);
-            acc2.mul_acc(_mm512_loadu_si512(p0.add(2)), wb0);
-            acc3.mul_acc(_mm512_loadu_si512(p0.add(3)), wb0);
-            acc4.mul_acc(_mm512_loadu_si512(p0.add(4)), wb0);
-            acc5.mul_acc(_mm512_loadu_si512(p0.add(5)), wb0);
-            acc6.mul_acc(_mm512_loadu_si512(p0.add(6)), wb0);
-            acc7.mul_acc(_mm512_loadu_si512(p0.add(7)), wb0);
-            u += 1;
-        }
+        let [acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7] =
+            accumulate_eq_bot_planes_x86_avx512(base_ptr, eq_bot);
 
         let tv_of = |h: usize| {
             let e = &eq8[4 * h..4 * h + 4];
@@ -2777,55 +2816,15 @@ unsafe fn accumulate_transposed_banks_half_x86_avx512(
     local_res_ab: &mut [F128; ELL],
 ) {
     use crate::field::gf2_128::x86_64::{
-        WideGhashX4, ghash_broadcast_split, ghash_mul_x4_split,
+        ghash_broadcast_split, ghash_mul_x4_split,
     };
     use core::arch::x86_64::*;
     debug_assert_eq!(plane_banks.len(), eq_bot.len() * 16 * ELL);
     debug_assert!(half_offset == 0 || half_offset == 8);
     unsafe {
         let base_ptr = (plane_banks.as_ptr() as *const __m512i).add(half_offset);
-        let mut acc0 = WideGhashX4::zero();
-        let mut acc1 = WideGhashX4::zero();
-        let mut acc2 = WideGhashX4::zero();
-        let mut acc3 = WideGhashX4::zero();
-        let mut acc4 = WideGhashX4::zero();
-        let mut acc5 = WideGhashX4::zero();
-        let mut acc6 = WideGhashX4::zero();
-        let mut acc7 = WideGhashX4::zero();
-
-        let mut u = 0usize;
-        let n = eq_bot.len();
-        while u + 2 <= n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let e1 = *eq_bot.get_unchecked(u + 1);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let wb1 = _mm512_broadcast_i32x4(_mm_set_epi64x(e1.hi as i64, e1.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            let p1 = base_ptr.add((u + 1) * 16);
-            acc0.mul_acc2(_mm512_loadu_si512(p0.add(0)), wb0, _mm512_loadu_si512(p1.add(0)), wb1);
-            acc1.mul_acc2(_mm512_loadu_si512(p0.add(1)), wb0, _mm512_loadu_si512(p1.add(1)), wb1);
-            acc2.mul_acc2(_mm512_loadu_si512(p0.add(2)), wb0, _mm512_loadu_si512(p1.add(2)), wb1);
-            acc3.mul_acc2(_mm512_loadu_si512(p0.add(3)), wb0, _mm512_loadu_si512(p1.add(3)), wb1);
-            acc4.mul_acc2(_mm512_loadu_si512(p0.add(4)), wb0, _mm512_loadu_si512(p1.add(4)), wb1);
-            acc5.mul_acc2(_mm512_loadu_si512(p0.add(5)), wb0, _mm512_loadu_si512(p1.add(5)), wb1);
-            acc6.mul_acc2(_mm512_loadu_si512(p0.add(6)), wb0, _mm512_loadu_si512(p1.add(6)), wb1);
-            acc7.mul_acc2(_mm512_loadu_si512(p0.add(7)), wb0, _mm512_loadu_si512(p1.add(7)), wb1);
-            u += 2;
-        }
-        while u < n {
-            let e0 = *eq_bot.get_unchecked(u);
-            let wb0 = _mm512_broadcast_i32x4(_mm_set_epi64x(e0.hi as i64, e0.lo as i64));
-            let p0 = base_ptr.add(u * 16);
-            acc0.mul_acc(_mm512_loadu_si512(p0.add(0)), wb0);
-            acc1.mul_acc(_mm512_loadu_si512(p0.add(1)), wb0);
-            acc2.mul_acc(_mm512_loadu_si512(p0.add(2)), wb0);
-            acc3.mul_acc(_mm512_loadu_si512(p0.add(3)), wb0);
-            acc4.mul_acc(_mm512_loadu_si512(p0.add(4)), wb0);
-            acc5.mul_acc(_mm512_loadu_si512(p0.add(5)), wb0);
-            acc6.mul_acc(_mm512_loadu_si512(p0.add(6)), wb0);
-            acc7.mul_acc(_mm512_loadu_si512(p0.add(7)), wb0);
-            u += 1;
-        }
+        let [acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7] =
+            accumulate_eq_bot_planes_x86_avx512(base_ptr, eq_bot);
 
         let (eq_hi_v, eq_hi_x64) = ghash_broadcast_split(eq_hi_val);
         let dst = (local_res_ab.as_mut_ptr() as *mut __m512i).add(half_offset);
