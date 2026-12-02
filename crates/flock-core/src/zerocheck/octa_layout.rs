@@ -51,6 +51,27 @@ pub const B_WIN_OFF: [usize; 29] = {
 };
 /// Bytes of one octa in the B stream (windows 2..=29 tightly packed, padded to 64B = 10,880 B).
 pub const B_OCTA_BYTES: usize = (B_WIN_OFF[28] + 63) & !63;
+/// Exact non-overlapping 64B cache-line start byte and line count for each B
+/// window (`sum(B_WIN_PF_LINES) == B_OCTA_BYTES / 64 == 170`).
+pub const B_WIN_PF_START: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut i = 0;
+    while i < 28 {
+        t[i] = (B_WIN_OFF[i] / 64) * 64;
+        i += 1;
+    }
+    t
+};
+pub const B_WIN_PF_LINES: [usize; 28] = {
+    let mut t = [0usize; 28];
+    let mut i = 0;
+    while i < 28 {
+        let next_line = if i == 27 { B_OCTA_BYTES / 64 } else { B_WIN_OFF[i + 1] / 64 };
+        t[i] = next_line - (B_WIN_OFF[i] / 64);
+        i += 1;
+    }
+    t
+};
 
 /// Bit `8g + j` set: byte `j` of row-group `g` of B's window `w` is `0xff` in
 /// every compression (a constant-one wire of the BLAKE3 circuit). Windows 0,
