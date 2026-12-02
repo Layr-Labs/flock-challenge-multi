@@ -121,6 +121,37 @@ unsafe extern "C" {
     fn flock_blake3_planes_leaf_512(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_leaf_1024(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_parent(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
+    fn flock_blake3_parent_keep_planes(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
+}
+
+#[repr(C, align(64))]
+struct AlignedPlanes([u8; 128 * 32]);
+static SCALAR_PIPE: crate::KFlag = crate::KFlag(true);
+
+/// Collapse a complete depth-three slab in one buffer. At each edge batch j
+/// reads bytes [1024j, 1024j+1024) before writing [512j, 512j+512).
+/// Future batches therefore never read an overwritten word.
+pub(super) fn cut3_1k(data: &[u8], out: &mut [Hash]) {
+    assert_eq!(data.len(), 128 * 1024);
+    assert_eq!(out.len(), 16);
+    let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();
+    let p = scratch.as_mut_ptr().cast::<u8>();
+    let iv = BLAKE3_IV.as_ptr();
+    // SAFETY: complete SIMD groups and the checked byte lengths cover every
+    // raw access. Only the last call writes canonical CVs to the caller.
+    unsafe {
+        if *SCALAR_PIPE {
+            flock_leaf_scalar_pipe16(data.as_ptr(), 128, iv, p);
+        } else {
+            flock_blake3_planes_leaf_1024(data.as_ptr(), 128, 16, iv, 0, false, 0,
+                super::BLAKE3_CHUNK_START, super::BLAKE3_CHUNK_END, p);
+        }
+        for n in [64, 32] {
+            flock_blake3_parent_keep_planes(p, n, 1, iv, 0, false, super::BLAKE3_PARENT, 0, 0, p);
+        }
+        flock_blake3_planes_parent(p, 16, 1, iv, 0, false, super::BLAKE3_PARENT, 0, 0,
+            out.as_mut_ptr().cast());
+    }
 }
 
 /// Complete groups only. Every 32 leaves become 16 canonical parent CVs.
@@ -139,9 +170,6 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
     };
     // At most 128 leaves / 64 parents. No typed initialized scratch reference
     // exists before the assembly has written every byte the parent reads.
-    #[repr(C, align(64))]
-    struct AlignedPlanes([u8; 128 * 32]);
-    static SCALAR_PIPE: crate::KFlag = crate::KFlag(true);
     let scalar_pipe = N == 1024 && *SCALAR_PIPE;
     let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();
     for (parents, leaves) in out.chunks_mut(64).zip(data.chunks(128 * N)) {

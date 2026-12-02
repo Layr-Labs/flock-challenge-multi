@@ -4421,7 +4421,7 @@ pub(crate) fn fold3_oct_plain_and_round_pair_lookahead_into(
                 unsafe {
                     macro_rules! go {
                         ($nt:literal, $lm:literal, $b7:literal) => {
-                            kernels::x86_64::fold3_oct_and_message_lookahead_wtab_x86::<$nt, $lm, $b7, false>(ap, bp, aop, bop, rho, lo_size, wt, bc)
+                            kernels::x86_64::fold3_oct_and_message_lookahead_wtab_x86::<$nt, $lm, $b7, false, false>(ap, bp, aop, bop, rho, lo_size, wt, bc)
                         };
                     }
                     match (*nt, out_lm, b7.is_some()) {
@@ -4893,9 +4893,12 @@ pub(crate) fn fold3_oct_plain_and_round_pair_lookahead_inplace(
             // and each output tile is stored only after the inputs it
             // overwrites were loaded (see above).
             unsafe {
+                static PLAIN_KARA: std::sync::LazyLock<bool> =
+                    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_KA_PLAIN").is_none());
                 macro_rules! go {
-                    ($lm:literal, $b7:literal, $a31:literal) => {
-                        kernels::x86_64::fold3_oct_and_message_lookahead_wtab_x86::<false, $lm, $b7, $a31>(
+                    ($lm:literal, $b7:literal, $a31:literal) => { go!($lm, $b7, $a31, false) };
+                    ($lm:literal, $b7:literal, $a31:literal, $kara:literal) => {
+                        kernels::x86_64::fold3_oct_and_message_lookahead_wtab_x86::<false, $lm, $b7, $a31, $kara>(
                             ap as *const F128, bp as *const F128, ap, bp, rho, lo_size, wt, bc,
                         )
                     };
@@ -4905,6 +4908,7 @@ pub(crate) fn fold3_oct_plain_and_round_pair_lookahead_inplace(
                     (false, false, _) => go!(false, false, false),
                     (true, true, false) => go!(true, true, false),
                     (false, true, false) => go!(false, true, false),
+                    (true, true, true) if *PLAIN_KARA => go!(true, true, true, true),
                     (true, true, true) => go!(true, true, true),
                     (false, true, true) => go!(false, true, true),
                 }

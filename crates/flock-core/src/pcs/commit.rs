@@ -457,6 +457,8 @@ fn finalize_cpu_commit(
             };
             if merkle_cut_depth == 1 {
                 merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
+            } else if merkle_cut_depth == 3 && leaf_size == 1024 && merkle::try_cut3_1k(bytes, out, kind) {
+                // Depth-three CVs have already been written in canonical order.
             } else if merkle_cut_depth > 1 {
                 // Deeper cut: hash the leaf pairs and the next levels in a
                 // small worker-local scratch (L1-resident) and store only
