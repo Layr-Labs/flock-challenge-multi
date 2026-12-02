@@ -1729,7 +1729,7 @@ static TEAM: std::sync::LazyLock<TeamKnobs> = std::sync::LazyLock::new(|| TeamKn
     small_bits: env_knob("FLOCK_GRIND_SMALL_BITS", 0) as u32,
     small_team: env_knob("FLOCK_GRIND_SMALL_TEAM", 4) as usize,
     detach: env_knob("FLOCK_GRIND_DETACH", 1) != 0,
-    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 60),
+    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 1),
 });
 
 /// Low-latency PoW grind (x86 AVX-512, BLAKE3, `1 ≤ bits ≤ 32`), or `None`
