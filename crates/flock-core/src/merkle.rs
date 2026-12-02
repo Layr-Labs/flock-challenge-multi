@@ -676,6 +676,30 @@ pub(crate) fn hash_leaf_pairs_serial(
     }
 }
 
+#[inline]
+pub(crate) fn try_hash_blake3_octets_1k(
+    data: &[u8],
+    leaf_size: usize,
+    out: &mut [Hash],
+    kind: HashKind,
+) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux",
+              target_feature = "avx512f", target_feature = "avx512vl"))]
+    if kind == HashKind::Blake3 && leaf_size == 1024 && out.len() == 16 {
+        contiguous::hash_blake3_octets_1k(data, out);
+        #[cfg(feature = "hash-count")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            hash_count::LEAF_CALLS.fetch_add(128, Relaxed);
+            hash_count::LEAF_COMPRESSIONS.fetch_add(128 * 16, Relaxed);
+            hash_count::PAIR_CALLS.fetch_add(112, Relaxed);
+        }
+        return true;
+    }
+    let _ = (data, leaf_size, out, kind);
+    false
+}
+
 /// Nodes per rayon task in the batched BLAKE3 paths: enough to amortize task
 /// dispatch over many `hash_many` calls, small enough to stay cache-resident.
 const BLAKE3_GROUP: usize = 1024;

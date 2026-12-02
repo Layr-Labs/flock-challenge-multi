@@ -457,7 +457,9 @@ fn finalize_cpu_commit(
             };
             if merkle_cut_depth == 1 {
                 merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
-            } else if merkle_cut_depth > 1 {
+            } else if merkle_cut_depth > 1
+                && !(merkle_cut_depth == 3 && merkle::try_hash_blake3_octets_1k(bytes, leaf_size, out, kind))
+            {
                 // Deeper cut: hash the leaf pairs and the next levels in a
                 // small worker-local scratch (L1-resident) and store only
                 // level `merkle_cut_depth`. Same pair hashes, same node values;
@@ -484,7 +486,7 @@ fn finalize_cpu_commit(
                     core::mem::swap(&mut cur, &mut nxt);
                 }
                 merkle::hash_pairs_level_serial(&cur[..n], out, kind);
-            } else {
+            } else if merkle_cut_depth == 0 {
                 merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
             }
 
