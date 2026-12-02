@@ -8193,7 +8193,12 @@ fn ligero_commit_after_seed6(
     assert_eq!(mat.len(), block_len * num_interleaved);
     let leaf_size_bytes = num_interleaved * core::mem::size_of::<F128>();
     crate::rstrace::ev("lc:start", log_block_len as u32);
-    let mut tree = crate::pcs::commit::take_tree(2 * block_len - 1);
+    // The ranked recursive L1 witness retains all 128-byte rows for opening.
+    // Keep the first parent level and reconstruct only queried leaf siblings.
+    let omit_leaves = log_msg_cols == 16 && log_num_interleaved == 3 && log_inv_rate == 2
+        && kind == HashKind::Blake3 && !crate::sl2_env_set!("FLOCK_NO_L1_MERKLE_CUT");
+    let stored_leaves = if omit_leaves { block_len / 2 } else { block_len };
+    let mut tree = crate::pcs::commit::take_tree(2 * stored_leaves - 1);
     let folded = crate::pcs::commit::fused_leaves_subtree_after_seed6(
         ntt,
         log_inv_rate,
@@ -8205,7 +8210,7 @@ fn ligero_commit_after_seed6(
         kind,
     );
     crate::rstrace::ev("lc:fused", log_block_len as u32);
-    crate::pcs::commit::build_upper_levels(&mut tree, block_len, block_len >> folded, kind);
+    crate::pcs::commit::build_upper_levels(&mut tree, stored_leaves, stored_leaves >> folded, kind);
     crate::rstrace::ev("lc:end", log_block_len as u32);
     LigeroWitness {
         mat,
@@ -9909,7 +9914,7 @@ fn merkle_multi_proof_for_l0_with_par(
                 || gather_stored(stored_out),
             );
         } else {
-            merkle::hash_indexed_blake3_1k_serial(bytes, &rows, &mut hashes);
+            merkle::hash_indexed_blake3_serial::<1024>(bytes, &rows, &mut hashes);
             gather_stored(stored_out);
         }
         leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
@@ -9962,6 +9967,29 @@ fn merkle_multi_proof_for_l0_with_par(
     } else {
         indices.iter().map(gather).collect()
     }
+}
+
+/// A compact recursive L1 tree owns every parent; the codeword owns every
+/// input row. The sibling plan lists leaf indices before retained indices.
+fn recursive_proof_gather(
+    tree: &[Hash], mat: &[F128], block_len: usize, queries: &[usize], par: bool,
+) -> Vec<Hash> {
+    if tree.len() != block_len - 1 {
+        return multi_proof_gather(tree, block_len, queries, par);
+    }
+    assert_eq!(mat.len(), block_len * 8);
+    let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
+    let leaf_count = indices.partition_point(|&i| i < block_len);
+    let mut proof = Vec::with_capacity(indices.len());
+    proof.resize(leaf_count, [0; 32]);
+    // SAFETY: F128 is two little-endian u64s on this target. Each logical
+    // row of eight F128s occupies the same contiguous 128 bytes as at commit.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(mat.as_ptr().cast::<u8>(), core::mem::size_of_val(mat))
+    };
+    merkle::hash_indexed_blake3_serial::<128>(bytes, &indices[..leaf_count], &mut proof);
+    proof.extend(indices[leaf_count..].iter().map(|&i| tree[i - block_len]));
+    proof
 }
 
 fn multi_proof_gather(tree: &[Hash], block_len: usize, queries: &[usize], par: bool) -> Vec<Hash> {
@@ -11082,12 +11110,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let (opened_rows_last, merkle_proof_last): (Vec<Vec<F128>>, Vec<Hash>) = if *FIN_JOIN {
                 rayon::join(
                     || gather_opened_rows(&queries_last, |q| wtns_prev.row(q), false),
-                    || multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_last, false),
+                    || recursive_proof_gather(&wtns_prev.tree, &wtns_prev.mat, wtns_prev.block_len, &queries_last, false),
                 )
             } else {
                 let rows = gather_opened_rows(&queries_last, |q| wtns_prev.row(q), lf1_open_par());
                 crate::rstrace::evd("fin:rows", 0);
-                let mp = multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_last, lf1_open_par());
+                let mp = recursive_proof_gather(&wtns_prev.tree, &wtns_prev.mat, wtns_prev.block_len, &queries_last, lf1_open_par());
                 (rows, mp)
             };
             crate::rstrace::ev("fin:open", 0);
@@ -11282,7 +11310,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 gather_opened_rows(&queries_i, |q| wtns_prev.row(q), lf1_open_par());
             crate::rstrace::evd("lv:rows", i as u32);
             let merkle_proof =
-                multi_proof_gather(&wtns_prev.tree, wtns_prev.block_len, &queries_i, lf1_open_par());
+                recursive_proof_gather(&wtns_prev.tree, &wtns_prev.mat, wtns_prev.block_len, &queries_i, lf1_open_par());
             crate::rstrace::evd("lv:mp", i as u32);
             (opened_rows, merkle_proof)
         };
@@ -11305,7 +11333,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                     let (mat, tree) = unsafe { (mat_p.get(), tree_p.get()) };
                     let rows = gather_opened_rows(&qs, |q| &mat[q * ni..(q + 1) * ni], false);
                     crate::rstrace::evd("lv:rows", lvl);
-                    let mp = multi_proof_gather(tree, bl, &qs, false);
+                    let mp = recursive_proof_gather(tree, mat, bl, &qs, false);
                     crate::rstrace::evd("lv:mp", lvl);
                     (rows, mp)
                 }));
@@ -13125,6 +13153,34 @@ mod tests {
                 proof_seq,
                 "corrupted sibling went undetected log_leaves={log_leaves}"
             );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+    #[test]
+    fn seeded_recursive_cut_matches_full_tree_and_openings() {
+        use crate::challenger::Challenger;
+        let n = 1 << 13;
+        let mut rng = crate::challenger::RandomChallenger::new(0x1c01_72ef);
+        let mut mat = rng.sample_f128_vec(n * 8);
+        let mut cut = vec![[0; 32]; n - 1];
+        let kind = HashKind::Blake3;
+        let folded = crate::pcs::commit::fused_leaves_subtree_after_seed6(
+            &AdditiveNttF128::standard(13), 2, &mut mat, 8, &mut cut, n, 128, kind,
+        );
+        crate::pcs::commit::build_upper_levels(&mut cut, n / 2, (n / 2) >> folded, kind);
+        // SAFETY: the initialized matrix has contiguous 128-byte rows.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(mat.as_ptr().cast::<u8>(), core::mem::size_of_val(&mat[..]))
+        };
+        let full = merkle::merkle_tree(bytes, n, kind);
+        assert_eq!(cut, &full[n..]);
+        let sparse: Vec<_> = (0..106).map(|q| q * 73).collect();
+        for queries in [&[][..], &[1, 2, 3, 4, n - 1], &sparse] {
+            let want = merkle::merkle_multi_proof(&full, n, queries);
+            for par in [false, true] {
+                assert_eq!(recursive_proof_gather(&cut, &mat, n, queries, par), want);
+            }
         }
     }
 

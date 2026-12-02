@@ -991,7 +991,7 @@ const fn residual_row_live(blk: usize, k: usize) -> bool {
     (blk != 2 || k >= 2) && (blk != 29 || k <= 3)
 }
 #[inline(always)]
-unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPACT_COLS:usize, const PRUNE: bool, const DEFER: bool, const ALIGN: bool, const TC: bool, const TC2: bool, const OCTA: bool>(
+unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPACT_COLS:usize, const PRUNE: bool, const DEFER: bool, const ALIGN: bool, const TC: bool, const TC2: bool, const OCTA: bool, const EARLY_Z: bool>(
     proj: &StreamProj<'_>,
     rows: RankedRows<COMPACT_COLS>,
     a: [__m512i; 8],
@@ -1020,7 +1020,7 @@ unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPAC
         }
         let acc = &mut *acc_slot.as_mut_ptr();
         let pend_live = DEFER && (*proj.ab_pend).live;
-        if OCTA { rows.publish_octa_dense::<BLK>(0, a[0], super::octa_block_vec(ar, rw, 0), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(0, a[0], b[0]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(0, a[0], super::octa_block_vec(ar, rw, 0), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(0, a[0], b[0]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 0); }
         if residual_row_live(BLK, 7) {
         match mode(BLK, 7) {
@@ -1048,7 +1048,7 @@ _ => unreachable!(),
         // can observe published stores but writes no memory.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(1, a[1], super::octa_block_vec(ar, rw, 1), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(1, a[1], b[1]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(1, a[1], super::octa_block_vec(ar, rw, 1), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(1, a[1], b[1]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 1); }
         if residual_row_live(BLK, 6) {
         match mode(BLK, 6) {
@@ -1075,7 +1075,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(2, a[2], super::octa_block_vec(ar, rw, 2), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(2, a[2], b[2]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(2, a[2], super::octa_block_vec(ar, rw, 2), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(2, a[2], b[2]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 2); }
         if residual_row_live(BLK, 5) {
         match mode(BLK, 5) {
@@ -1102,7 +1102,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(3, a[3], super::octa_block_vec(ar, rw, 3), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(3, a[3], b[3]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(3, a[3], super::octa_block_vec(ar, rw, 3), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(3, a[3], b[3]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 3); }
         if residual_row_live(BLK, 4) {
         match mode(BLK, 4) {
@@ -1129,7 +1129,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(4, a[4], super::octa_block_vec(ar, rw, 4), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(4, a[4], b[4]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(4, a[4], super::octa_block_vec(ar, rw, 4), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(4, a[4], b[4]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 4); }
         if BLK == 29 {
         match mode(BLK, 3) {
@@ -1176,7 +1176,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(5, a[5], super::octa_block_vec(ar, rw, 5), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(5, a[5], b[5]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(5, a[5], super::octa_block_vec(ar, rw, 5), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(5, a[5], b[5]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 5); }
         if residual_row_live(BLK, 2) {
         match mode(BLK, 2) {
@@ -1203,7 +1203,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(6, a[6], super::octa_block_vec(ar, rw, 6), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(6, a[6], b[6]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(6, a[6], super::octa_block_vec(ar, rw, 6), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(6, a[6], b[6]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 6); }
         if residual_row_live(BLK, 1) {
         match mode(BLK, 1) {
@@ -1230,7 +1230,7 @@ _ => unreachable!(),
         // forcing accumulator vectors through asm register operands.
         core::arch::asm!("/* Horner NT publication boundary */", options(readonly, nostack, preserves_flags));
 
-        if OCTA { rows.publish_octa_dense::<BLK>(7, a[7], super::octa_block_vec(ar, rw, 7), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(7, a[7], b[7]); }
+        if OCTA { rows.publish_octa_dense::<BLK, EARLY_Z>(7, a[7], super::octa_block_vec(ar, rw, 7), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(7, a[7], b[7]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 7); }
         if pend_live { (*proj.ab_pend).live = false; }
         if residual_row_live(BLK, 0) {
@@ -1437,8 +1437,29 @@ pub(super) unsafe fn project<const COMPACT_COLS:usize>(
 // Keep the selected policy constant through the inlined per-block arithmetic.
 // This prevents opaque publication boundaries from causing repeated reloads
 // of the incoming row descriptor's runtime flag. Values and stores are unchanged.
-#[inline(never)]
+#[inline(always)]
 unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const COMPACT_COLS:usize, const PRUNE: bool, const DEFER: bool, const ALIGN: bool, const TC: bool, const TC2: bool, const OCTA: bool>(
+    proj: &StreamProj<'_>,
+    blk: usize,
+    rows: RankedRows<COMPACT_COLS>,
+    ar: *const V8,
+    br: *const V8,
+    rw: usize,
+    t: &Tables,
+) {
+    static EARLY: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WIT_EARLY_Z").is_none());
+    unsafe {
+        if OCTA && COMPACT_COLS != 0 && *EARLY {
+            project_policy_inner::<CACHED_Z, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, true>(proj, blk, rows, ar, br, rw, t);
+        } else {
+            project_policy_inner::<CACHED_Z, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, false>(proj, blk, rows, ar, br, rw, t);
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn project_policy_inner<const CACHED_Z: bool, const CROSS_QUARTER: bool,const COMPACT_COLS:usize, const PRUNE: bool, const DEFER: bool, const ALIGN: bool, const TC: bool, const TC2: bool, const OCTA: bool, const EARLY_Z: bool>(
     proj: &StreamProj<'_>,
     blk: usize,
     rows: RankedRows<COMPACT_COLS>,
@@ -1462,35 +1483,43 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
         // the a/b blocks come straight from the rings in `project_const`.
         let a = if OCTA { super::tr8x16_and_zmm(ar, br, rw) } else { tr8x16_zmm(ar, rw) };
         let b = if OCTA { a } else { tr8x16_zmm(br, rw) };
+        // The seed tile is private until the whole window is drained. Writing
+        // its eight disjoint lines here ends the transpose's live range before
+        // the row-product calls start clobbering vector registers.
+        if EARLY_Z {
+            for (j, z) in a.iter().copied().enumerate() {
+                rows.publish_octa_z_only(j, z);
+            }
+        }
         match blk {
-            2 => project_const::<2, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            3 => project_const::<3, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            4 => project_const::<4, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            5 => project_const::<5, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            6 => project_const::<6, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            7 => project_const::<7, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            8 => project_const::<8, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            9 => project_const::<9, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            10 => project_const::<10, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            11 => project_const::<11, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            12 => project_const::<12, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            13 => project_const::<13, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            14 => project_const::<14, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            15 => project_const::<15, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            16 => project_const::<16, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            17 => project_const::<17, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            18 => project_const::<18, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            19 => project_const::<19, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            20 => project_const::<20, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            21 => project_const::<21, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            22 => project_const::<22, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            23 => project_const::<23, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            24 => project_const::<24, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            25 => project_const::<25, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            26 => project_const::<26, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            27 => project_const::<27, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            28 => project_const::<28, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
-            29 => project_const::<29, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            2 => project_const::<2, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            3 => project_const::<3, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            4 => project_const::<4, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            5 => project_const::<5, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            6 => project_const::<6, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            7 => project_const::<7, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            8 => project_const::<8, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            9 => project_const::<9, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            10 => project_const::<10, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            11 => project_const::<11, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            12 => project_const::<12, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            13 => project_const::<13, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            14 => project_const::<14, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            15 => project_const::<15, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            16 => project_const::<16, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            17 => project_const::<17, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            18 => project_const::<18, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            19 => project_const::<19, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            20 => project_const::<20, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            21 => project_const::<21, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            22 => project_const::<22, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            23 => project_const::<23, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            24 => project_const::<24, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            25 => project_const::<25, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            26 => project_const::<26, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            27 => project_const::<27, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            28 => project_const::<28, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+            29 => project_const::<29, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA, EARLY_Z>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
             _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
         }
     }

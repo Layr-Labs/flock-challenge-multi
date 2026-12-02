@@ -113,6 +113,7 @@ pub(super) fn hash_many<const N: usize>(
 }
 
 unsafe extern "C" {
+    fn flock_blake3_cut3_1024(data: *const u8, key: *const u32, out: *mut u8);
     fn flock_blake3_planes_leaf_64(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_leaf_128(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_leaf_256(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
@@ -155,9 +156,44 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
     }
 }
 
+/// Produce the sixteen canonical level-3 CVs owned by one ranked NTT block.
+pub(super) fn hash_cut3_1k(data: &[u8], out: &mut [Hash]) {
+    assert_eq!(data.len(), 128 * 1024);
+    assert_eq!(out.len(), 16);
+    // SAFETY: the module gate supplies SysV AVX-512F/VL; both slices have
+    // the fixed extents of this kernel and the mutable output is disjoint.
+    unsafe { flock_blake3_cut3_1024(data.as_ptr(), BLAKE3_IV.as_ptr(), out.as_mut_ptr().cast()) }
+}
+
 #[cfg(test)]
 mod plane_tests {
     use super::*;
+    #[test]
+    fn cut3_plane_chain_matches_hazmat_tree() {
+        let mut state = 0x94d049bb133111ebu64;
+        for offset in [0, 1, 63] {
+            let mut input = vec![0; offset + 128 * 1024];
+            for byte in &mut input {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            let data = &input[offset..];
+            let mut level: Vec<Hash> = data.chunks_exact(1024).map(super::super::blake3_leaf_cv).collect();
+            for _ in 0..3 {
+                level = level.chunks_exact(2)
+                    .map(|p| super::super::blake3_parent_cv(&p[0], &p[1]))
+                    .collect();
+            }
+            let guard = [0xa5; 32];
+            let mut output = [guard; 18];
+            hash_cut3_1k(data, &mut output[1..17]);
+            assert_eq!(&output[1..17], &level[..]);
+            assert_eq!((output[0], output[17]), (guard, guard));
+        }
+    }
+
     #[test]
     fn direct_leaf_planes_match_hazmat_words() {
         use blake3::hazmat::HasherExt;

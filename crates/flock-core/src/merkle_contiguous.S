@@ -4013,6 +4013,7 @@ flock_blake3_contiguous_1024:
         or      r14d, r12d
         mov     rbx, qword ptr [rbp+0x50]
 2:
+.Lflock_leaf_group_1024:
         vpbroadcastd zmm0, dword ptr [rcx]
         vpbroadcastd zmm1, dword ptr [rcx+0x1*0x4]
         vpbroadcastd zmm2, dword ptr [rcx+0x2*0x4]
@@ -5104,8 +5105,11 @@ flock_blake3_contiguous_1024:
         vpxord  zmm5, zmm5, zmm13
         vpxord  zmm6, zmm6, zmm14
         vpxord  zmm7, zmm7, zmm15
+        cmp     r10d, 2
+        je      .Lflock_cut3_leaf_done
         test    r10d, r10d
         jnz     .Lflock_leaf_store_1024
+.Lflock_leaf_canonical_1024:
         vpunpckldq zmm16, zmm0, zmm1
         vpunpckhdq zmm17, zmm0, zmm1
         vpunpckldq zmm18, zmm2, zmm3
@@ -5170,6 +5174,7 @@ flock_blake3_contiguous_1024:
 .hidden flock_blake3_planes_parent
 .type flock_blake3_planes_parent, @function
 flock_blake3_planes_parent:
+        xor     r10d, r10d
         push    r15
         push    r14
         push    r13
@@ -5242,6 +5247,7 @@ flock_blake3_planes_parent:
         vmovdqa32 zmm31, zmm23
         vpermt2d zmm23, zmm8, zmm10
         vpermt2d zmm31, zmm9, zmm10
+.Lflock_parent_rounds:
         vpaddd  zmm0, zmm0, zmm16
         vpaddd  zmm1, zmm1, zmm18
         vpaddd  zmm2, zmm2, zmm20
@@ -6032,8 +6038,9 @@ flock_blake3_planes_parent:
         vpxord  zmm5, zmm5, zmm13
         vpxord  zmm6, zmm6, zmm14
         vpxord  zmm7, zmm7, zmm15
-        movzx   eax, byte ptr [rbp+0x38]
-        jne     9b
+        // This entry always compresses a single 64-byte parent block.
+        test    r10d, r10d
+        jnz     .Lflock_cut3_parent_done
         mov     rbx, qword ptr [rbp+0x50]
         vpunpckldq zmm16, zmm0, zmm1
         vpunpckhdq zmm17, zmm0, zmm1
@@ -6092,6 +6099,87 @@ flock_blake3_planes_parent:
         pop     r15
         ret
 .size flock_blake3_planes_parent, .-flock_blake3_planes_parent
+
+
+// Ranked cut-3 forest. Each group contains 16 consecutive leaves or parents.
+// rdi/rsi advance through the 128 leaves; rbx is the final output. r10d=2
+// selects our continuations in the shared leaf and parent compression bodies.
+.p2align 6
+.global flock_blake3_cut3_1024
+.hidden flock_blake3_cut3_1024
+.type flock_blake3_cut3_1024, @function
+flock_blake3_cut3_1024:
+        push    r15
+        push    r14
+        push    r13
+        push    r12
+        push    rbx
+        push    rbp
+        mov     rbp, rsp
+        // The leaf body uses [rsp+136] for flags. Each of the three
+        // following cache-aligned 512-byte slots holds one pending group.
+        sub     rsp, 192+3*512
+        and     rsp, -64
+        mov     rbx, rdx
+        mov     rcx, rsi
+        mov     esi, 128
+        xor     r12d, r12d
+        mov     r13d, 2                 // CHUNK_END
+        mov     r14d, 1                 // CHUNK_START
+        mov     r10d, 2
+        jmp     .Lflock_leaf_group_1024
+
+.Lflock_cut3_leaf_done:
+        add     rdi, 16*1024
+        sub     esi, 16
+        lea     r8, [rsp+192]
+        mov     r9d, 16                 // group width in original leaves
+.Lflock_cut3_fold:
+        // An odd number of groups left at this level means we just
+        // produced the first of a pair. Save it and resume leaf hashing.
+        test    esi, r9d
+        jnz     .Lflock_cut3_save
+
+        // The next parent lanes need (CV 0, CV 1), (CV 2, CV 3), etc.
+        // The first 16 CVs come from the slot; the next 16 are in zmm0..7.
+        vmovdqa32 zmm8, zmmword ptr [.Lflock_planes_EVEN+rip]
+        vmovdqa32 zmm9, zmmword ptr [.Lflock_planes_ODD+rip]
+.macro flock_cut3_word even, odd, recent, offset
+        vmovdqa32 \even, zmmword ptr [r8+\offset]
+        vmovdqa32 \odd, \even
+        vpermt2d \even, zmm8, \recent
+        vpermt2d \odd, zmm9, \recent
+.endm
+        flock_cut3_word zmm16, zmm24, zmm0, 0
+        flock_cut3_word zmm17, zmm25, zmm1, 64
+        flock_cut3_word zmm18, zmm26, zmm2, 128
+        flock_cut3_word zmm19, zmm27, zmm3, 192
+        flock_cut3_word zmm20, zmm28, zmm4, 256
+        flock_cut3_word zmm21, zmm29, zmm5, 320
+        flock_cut3_word zmm22, zmm30, zmm6, 384
+        flock_cut3_word zmm23, zmm31, zmm7, 448
+.purgem flock_cut3_word
+        add     r8, 512
+        shl     r9d, 1
+        mov     dword ptr [rsp+136], 4  // PARENT
+.irp word,0,1,2,3,4,5,6,7
+        vpbroadcastd zmm\word, dword ptr [rcx+4*\word]
+.endr
+        jmp     .Lflock_parent_rounds
+
+.Lflock_cut3_save:
+.irp word,0,1,2,3,4,5,6,7
+        vmovdqa32 zmmword ptr [r8+64*\word], zmm\word
+.endr
+        jmp     .Lflock_leaf_group_1024
+
+.Lflock_cut3_parent_done:
+        cmp     r9d, 128
+        jb      .Lflock_cut3_fold
+        // Reuse the canonical 16-CV transpose, store and SysV epilogue.
+        mov     esi, 16
+        jmp     .Lflock_leaf_canonical_1024
+.size flock_blake3_cut3_1024, .-flock_blake3_cut3_1024
 
 .section .rodata
 .p2align 6

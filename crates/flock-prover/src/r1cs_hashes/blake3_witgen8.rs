@@ -2552,12 +2552,13 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
     /// line moves to the front of the staging for the next window.
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
     #[inline(always)]
-    unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+    unsafe fn publish_octa_dense<const BLK: usize, const EARLY_Z: bool>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
         use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
         unsafe {
             debug_assert!(self.octa);
-            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
-            self.publish_z(j, self.z.add(o), zv);
+            if !EARLY_Z {
+                self.publish_octa_z_only(j, zv);
+            }
             stream_ranked_line(self.a.add(16 * j), av);
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];

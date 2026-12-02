@@ -356,6 +356,8 @@ fn finalize_cpu_commit(
     crate::rstrace::ev("fc:in", 0);
     let timing = crate::sl2_env_set!("FLOCK_COMMIT_TIMING");
     let merkle_cut_depth = ranked_l0_merkle_cut_depth(params);
+    let use_plane_chain = merkle_cut_depth == 3
+        && !crate::sl2_env_set!("FLOCK_NO_MERKLE_PLANE_CHAIN");
     // ---- Merkle rewrite 1: stream leaf hashes into the same 2n−1 tree as
     // each NTT deep-pass sub-group retires (regular stores, same worker).
     // Parents fold after the encode join via [`build_upper_levels`] — the
@@ -455,35 +457,10 @@ fn finalize_cpu_commit(
                     stored_range.len(),
                 )
             };
-            if merkle_cut_depth == 1 {
-                merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
-            } else if merkle_cut_depth > 1 {
-                // Deeper cut: hash the leaf pairs and the next levels in a
-                // small worker-local scratch (L1-resident) and store only
-                // level `merkle_cut_depth`. Same pair hashes, same node values;
-                // the levels below the cut are never written to the tree.
-                // Ranked blocks are 128 leaves: the scratch lives on the stack
-                // (64 + 32 CVs), no per-block heap allocation.
-                let half = range.len() / 2;
-                let mut heap_a: Vec<merkle::Hash>;
-                let mut heap_b: Vec<merkle::Hash>;
-                let mut sa = [[0u8; 32]; 64];
-                let mut sb = [[0u8; 32]; 32];
-                let (mut cur, mut nxt): (&mut [merkle::Hash], &mut [merkle::Hash]) = if half <= 64 {
-                    (&mut sa[..half], &mut sb[..half / 2])
-                } else {
-                    heap_a = vec![[0u8; 32]; half];
-                    heap_b = vec![[0u8; 32]; half / 2];
-                    (&mut heap_a[..], &mut heap_b[..])
-                };
-                merkle::hash_leaf_pairs_serial(bytes, leaf_size, cur, kind);
-                let mut n = half;
-                for _ in 2..merkle_cut_depth {
-                    merkle::hash_pairs_level_serial(&cur[..n], &mut nxt[..n / 2], kind);
-                    n /= 2;
-                    core::mem::swap(&mut cur, &mut nxt);
-                }
-                merkle::hash_pairs_level_serial(&cur[..n], out, kind);
+            if merkle_cut_depth > 0 {
+                merkle::hash_below_cut_serial(
+                    bytes, leaf_size, out, kind, merkle_cut_depth, use_plane_chain,
+                );
             } else {
                 merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
             }
@@ -753,7 +730,31 @@ pub fn set_gpu_merkle_split(chunks: usize) {
 /// re-allocating it would churn a fresh wire+wrap every prove (season-1 rule).
 static TREE_POOL: Mutex<Vec<Vec<Hash>>> = Mutex::new(Vec::new());
 
+// The last three recursive levels at log2 18 retain 2*n-1 nodes each.
+// They coexist until their deferred openings finish. Keep one allocation
+// per level so a change of proving thread can reuse the pages warmed by
+// its predecessor, without consuming a slot for the much larger trees.
+const SMALL_TREE_NODES: [usize; 3] = [(2 << 14) - 1, (2 << 12) - 1, (2 << 10) - 1];
+static SMALL_TREES: [Mutex<Option<Vec<Hash>>>; 3] = [const { Mutex::new(None) }; 3];
+
+fn small_tree_slot(nodes: usize) -> Option<&'static Mutex<Option<Vec<Hash>>>> {
+    let slot = SMALL_TREE_NODES.iter().position(|&n| n == nodes)?;
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && std::env::var_os("FLOCK_NO_SMALL_TREE_POOL").is_none()
+    });
+    ON.then_some(&SMALL_TREES[slot])
+}
+
 pub(crate) fn take_tree(total_nodes: usize) -> Vec<Hash> {
+    if let Some(slot) = small_tree_slot(total_nodes) {
+        if let Ok(mut slot) = slot.lock()
+            && let Some(tree) = slot.take()
+        {
+            return tree;
+        }
+        return crate::alloc_uninit_vec(total_nodes);
+    }
     if let Ok(mut pool) = TREE_POOL.lock() {
         // Smallest-fit: an L1 (16 MiB) take must not steal the parked L0
         // (64 MiB) tree. First-fit would force a fresh mmap of the 64 MiB
@@ -853,6 +854,16 @@ fn tree_collapse_done(base: usize) {
 }
 
 pub(crate) fn give_tree(mut tree: Vec<Hash>) {
+    if tree.len() == tree.capacity()
+        && let Some(slot) = small_tree_slot(tree.len())
+    {
+        if let Ok(mut slot) = slot.lock()
+            && slot.is_none()
+        {
+            *slot = Some(tree);
+        }
+        return;
+    }
     // Only park allocations big enough to matter for wrap-cache stability.
     // Floor at 2^16 nodes (~4 MiB) so the ranked L2 Ligerito tree (2^16
     // leaves, 131071 nodes) is recycled alongside L0 (64 MiB) and L1 (16 MiB).
@@ -1096,8 +1107,9 @@ pub(crate) fn fused_encode_leaves_subtree(
 }
 
 /// Lane h3: [`fused_encode_leaves_subtree`] for a codeword whose seed6
-/// layers are already applied (see `AdditiveNttF128::seed6_plan`): only the
-/// seed6 route's deep pass runs, with the same leaf / subtree callback.
+/// layers are already applied (see `AdditiveNttF128::seed6_plan`). A tree
+/// with `n_leaves - 1` slots starts at the first parent level. The returned
+/// fold depth is relative to the bottom of the supplied tree.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
@@ -1141,7 +1153,10 @@ fn fused_leaves_subtree_with(
 ) -> usize {
     debug_assert_eq!(codeword.len(), n_leaves * num_ntts);
     debug_assert_eq!(leaf_size, num_ntts * core::mem::size_of::<F128>());
-    debug_assert_eq!(tree.len(), 2 * n_leaves - 1);
+    let stored_leaves = tree.len().div_ceil(2);
+    let omit_leaves = stored_leaves != n_leaves;
+    assert_eq!(tree.len(), 2 * stored_leaves - 1);
+    assert!(!omit_leaves || n_leaves == 2 * stored_leaves);
     let tree_addr = tree.as_mut_ptr() as usize;
     let subtree_parents = subtree_parents_enabled();
     let local_levels = AtomicUsize::new(usize::MAX);
@@ -1161,21 +1176,34 @@ fn fused_leaves_subtree_with(
                 sub_data.len() * core::mem::size_of::<F128>(),
             )
         };
-        // SAFETY: each finalized sub-group maps to a disjoint leaf-index
+        // The seeded L1 deep pass retires pair-aligned subgroups. A compact
+        // tree numbers each pair as one leaf of its stored bottom level.
+        let logical_start = range.start as u32;
+        let range = if omit_leaves {
+            assert_eq!((range.start | range.end) & 1, 0);
+            (range.start / 2)..(range.end / 2)
+        } else {
+            range
+        };
+        // SAFETY: each finalized sub-group maps to a disjoint stored-node
         // range; only this worker writes `tree[range]`, and the NTT writes to
         // those leaves have retired on this thread.
         let out = unsafe {
             core::slice::from_raw_parts_mut((tree_addr as *mut Hash).add(range.start), range.len())
         };
-        crate::rstrace::evd("cb:start", range.start as u32);
-        merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
-        crate::rstrace::evd("cb:leaves", range.start as u32);
+        crate::rstrace::evd("cb:start", logical_start);
+        if omit_leaves {
+            merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
+        } else {
+            merkle::hash_leaves_serial(bytes, leaf_size, out, kind);
+        }
+        crate::rstrace::evd("cb:leaves", logical_start);
         if !subtree_parents {
             return;
         }
         let len = range.len();
         let depth =
-            if len.is_power_of_two() && len >= 2 && range.start % len == 0 && n_leaves % len == 0 {
+            if len.is_power_of_two() && len >= 2 && range.start % len == 0 && stored_leaves % len == 0 {
                 len.trailing_zeros() as usize
             } else {
                 0
@@ -1198,8 +1226,8 @@ fn fused_leaves_subtree_with(
         let mut lvl_read_off = range.start;
         let mut lvl_read_len = len;
         for j in 1..=depth {
-            let nodes_j = n_leaves >> j;
-            let base_j = 2 * n_leaves - 2 * nodes_j;
+            let nodes_j = stored_leaves >> j;
+            let base_j = 2 * stored_leaves - 2 * nodes_j;
             let write_off = base_j + (range.start >> j);
             let write_len = len >> j;
             // SAFETY: read = this worker's own just-written nodes of level
@@ -1221,7 +1249,7 @@ fn fused_leaves_subtree_with(
             lvl_read_off = write_off;
             lvl_read_len = write_len;
         }
-        crate::rstrace::evd("cb:end", range.start as u32);
+        crate::rstrace::evd("cb:end", logical_start);
     });
     match local_levels.load(Ordering::Acquire) {
         usize::MAX | 0 => 0,

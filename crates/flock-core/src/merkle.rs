@@ -415,15 +415,18 @@ pub(crate) fn hash_indexed_blake3_1k(data: &[u8], indices: &[usize], out: &mut [
     out.par_chunks_mut(BLAKE3_BATCH)
         .zip(indices.par_chunks(BLAKE3_BATCH))
         .for_each(|(outs, positions)| {
-            hash_indexed_blake3_1k_chunk(data.as_ptr(), outs, positions);
+            hash_indexed_blake3_chunk::<1024>(data.as_ptr(), outs, positions);
         });
 }
 
-/// Serial variant of [`hash_indexed_blake3_1k`] for background side-workers
-/// so deferred L0 multiproof hashing never injects nested Rayon work onto the
-/// owner's critical path.
-pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out: &mut [Hash]) {
-    const LEAF_SIZE: usize = 1024;
+/// Hash the sparse leaves of a compact tree on its opening worker. Each
+/// selected row is a complete BLAKE3 chunk or a whole-block prefix of one.
+pub(crate) fn hash_indexed_blake3_serial<const LEAF_SIZE: usize>(
+    data: &[u8],
+    indices: &[usize],
+    out: &mut [Hash],
+) {
+    const { assert!(LEAF_SIZE > 0 && LEAF_SIZE <= 1024 && LEAF_SIZE % 64 == 0) };
     assert_eq!(indices.len(), out.len());
     assert_eq!(data.len() % LEAF_SIZE, 0);
     let n_leaves = data.len() / LEAF_SIZE;
@@ -439,16 +442,19 @@ pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out:
     }
     let base_ptr = data.as_ptr();
     for (outs, positions) in out.chunks_mut(BLAKE3_BATCH).zip(indices.chunks(BLAKE3_BATCH)) {
-        hash_indexed_blake3_1k_chunk(base_ptr, outs, positions);
+        hash_indexed_blake3_chunk::<LEAF_SIZE>(base_ptr, outs, positions);
     }
 }
 
 #[inline]
-fn hash_indexed_blake3_1k_chunk(base_ptr: *const u8, outs: &mut [Hash], positions: &[usize]) {
-    const LEAF_SIZE: usize = 1024;
+fn hash_indexed_blake3_chunk<const LEAF_SIZE: usize>(
+    base_ptr: *const u8,
+    outs: &mut [Hash],
+    positions: &[usize],
+) {
     let n = outs.len();
     // SAFETY: every element 0..n is written directly into the MaybeUninit
-    // buffer and the caller assertions prove each indexed 1 KiB message
+    // buffer and the caller assertions prove each indexed message
     // lies in `data`. Shared inputs may alias.
     let mut inputs = core::mem::MaybeUninit::<[&[u8; LEAF_SIZE]; BLAKE3_BATCH]>::uninit();
     let inputs_ptr = inputs.as_mut_ptr() as *mut &[u8; LEAF_SIZE];
@@ -674,6 +680,64 @@ pub(crate) fn hash_leaf_pairs_serial(
         hash_leaves_serial(leaves, leaf_size, leaf_hashes, kind);
         hash_pairs_level_serial(leaf_hashes, parents, kind);
     }
+}
+
+/// Hash a block of leaves up to the first retained level. All levels below
+/// the cut belong to this callback and can be discarded after their last use.
+pub(crate) fn hash_below_cut_serial(
+    data: &[u8],
+    leaf_size: usize,
+    out: &mut [Hash],
+    kind: HashKind,
+    cut_depth: usize,
+    _use_plane_chain: bool,
+) {
+    debug_assert!(cut_depth > 0);
+    if cut_depth == 1 {
+        hash_leaf_pairs_serial(data, leaf_size, out, kind);
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_os = "linux",
+              target_feature = "avx512f", target_feature = "avx512vl"))]
+    if _use_plane_chain && cut_depth == 3 && leaf_size == 1024
+        && kind == HashKind::Blake3 && out.len() == 16
+    {
+        contiguous::hash_cut3_1k(data, out);
+        #[cfg(feature = "hash-count")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            hash_count::LEAF_CALLS.fetch_add(128, Relaxed);
+            hash_count::LEAF_COMPRESSIONS.fetch_add(128 * 16, Relaxed);
+            hash_count::PAIR_CALLS.fetch_add(64 + 32 + 16, Relaxed);
+        }
+        return;
+    }
+    // Deeper cut: hash the leaf pairs and the next levels in a
+    // small worker-local scratch (L1-resident) and store only
+    // level `cut_depth`. Same pair hashes, same node values;
+    // the levels below the cut are never written to the tree.
+    // Ranked blocks are 128 leaves: the scratch lives on the stack
+    // (64 + 32 CVs), no per-block heap allocation.
+    let half = out.len() << (cut_depth - 1);
+    let mut heap_a: Vec<Hash>;
+    let mut heap_b: Vec<Hash>;
+    let mut sa = [[0u8; 32]; 64];
+    let mut sb = [[0u8; 32]; 32];
+    let (mut cur, mut nxt): (&mut [Hash], &mut [Hash]) = if half <= 64 {
+        (&mut sa[..half], &mut sb[..half / 2])
+    } else {
+        heap_a = vec![[0u8; 32]; half];
+        heap_b = vec![[0u8; 32]; half / 2];
+        (&mut heap_a[..], &mut heap_b[..])
+    };
+    hash_leaf_pairs_serial(data, leaf_size, cur, kind);
+    let mut n = half;
+    for _ in 2..cut_depth {
+        hash_pairs_level_serial(&cur[..n], &mut nxt[..n / 2], kind);
+        n /= 2;
+        core::mem::swap(&mut cur, &mut nxt);
+    }
+    hash_pairs_level_serial(&cur[..n], out, kind);
 }
 
 /// Nodes per rayon task in the batched BLAKE3 paths: enough to amortize task
