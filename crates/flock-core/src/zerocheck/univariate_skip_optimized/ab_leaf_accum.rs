@@ -38,17 +38,14 @@ fn pack_groups(windows: Vec<u64>, groups: &[usize]) -> Vec<u64> {
 }
 
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_AB_LEAF_ACCUM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 // The layout is fixed once per process. Keep one coefficient allocation
 // pair, in the selected grouping, while retaining an exact diagnostic rollback.
 fn grouped_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_AB_MERGED").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -60,15 +57,12 @@ fn grouped_enabled() -> bool {
 /// Mahmoud514 5b2ced50's interpolate kernels without the trailing vzeroupper
 /// the incumbent kernels. Same instructions otherwise, so the same planes.
 fn novzu_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_AB_NOVZU").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(super) fn prepared_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_AB_PREPARED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -118,6 +112,25 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn from_scales(scales: &[F128]) -> Self {
+        use rayon::prelude::*;
+        assert_eq!(scales.len(), 32);
+        let mut m0 = vec![0; 32 * 78];
+        let mut m2 = vec![0; 32 * 78];
+        m0.par_chunks_exact_mut(78)
+            .zip(m2.par_chunks_exact_mut(78))
+            .zip(scales.par_iter())
+            .for_each(|((m0, m2), &scale)| {
+                let coefficients = decode(scale);
+                for (forms, row) in [(&COEFF0, m0), (&COEFF2, m2)] {
+                    for (&form, dst) in forms.iter().zip(row) {
+                        *dst = leaf_matrix(&coefficients, form);
+                    }
+                }
+            });
+        Self::pack(m0, m2)
+    }
+
     pub(super) fn new(mats: &[u64]) -> Option<Self> {
         if mats.len() != 32 * 256 {
             return None;
@@ -145,27 +158,25 @@ impl Prepared {
             let coefficients = decode(scale);
             for (forms, dest) in [(&COEFF0, &mut m0), (&COEFF2, &mut m2)] {
                 for &form in forms {
-                    let mut mask = form;
-                    let mut coefficient = 0u8;
-                    while mask != 0 {
-                        coefficient ^= coefficients[mask.trailing_zeros() as usize];
-                        mask &= mask - 1;
-                    }
-                    dest.push(GF8_MATRICES[coefficient as usize]);
+                    dest.push(leaf_matrix(&coefficients, form));
                 }
             }
         }
+        Some(Self::pack(m0, m2))
+    }
+
+    fn pack(m0: Vec<u64>, m2: Vec<u64>) -> Self {
         let merged = grouped_enabled();
         let (m0_packed, m2_packed) = if merged {
             (pack_groups(m0, &[27, 24, 27]), pack_groups(m2, &[24, 27, 27]))
         } else {
             (pack_groups(m0, &GROUPS0), pack_groups(m2, &GROUPS2))
         };
-        Some(Self {
+        Self {
             m0: m0_packed,
             m2: m2_packed,
             merged,
-        })
+        }
     }
 }
 
@@ -180,6 +191,16 @@ pub(super) struct Cache {
     tables: Option<(Vec<u64>, Vec<u64>)>,
     merged: Option<(Vec<u64>, Vec<u64>)>,
     scratch: Vec<u8>,
+}
+
+#[inline]
+fn leaf_matrix(coefficients: &[u8; 16], mut mask: u16) -> u64 {
+    let mut coefficient = 0u8;
+    while mask != 0 {
+        coefficient ^= coefficients[mask.trailing_zeros() as usize];
+        mask &= mask - 1;
+    }
+    GF8_MATRICES[coefficient as usize]
 }
 
 fn decode(scale: F128) -> [u8; 16] {
@@ -222,13 +243,7 @@ impl Cache {
             let coefficients = decode(scale);
             for (forms, dest) in [(&COEFF0, &mut m0), (&COEFF2, &mut m2)] {
                 for &form in forms {
-                    let mut mask = form;
-                    let mut coefficient = 0u8;
-                    while mask != 0 {
-                        coefficient ^= coefficients[mask.trailing_zeros() as usize];
-                        mask &= mask - 1;
-                    }
-                    dest.push(GF8_MATRICES[coefficient as usize]);
+                    dest.push(leaf_matrix(&coefficients, form));
                 }
             }
         }

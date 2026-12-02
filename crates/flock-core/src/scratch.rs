@@ -312,8 +312,7 @@ mod hostlat {
     const N: usize = 64;
 
     pub(super) fn enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_XINT_HOSTLAT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -474,8 +473,7 @@ mod hostfix {
     const MADV_HUGEPAGE: i32 = 14;
 
     pub(super) fn enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_XINT_HOSTFIX").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -615,8 +613,7 @@ pub fn clear() {
 /// (every one of those buffers is written before it is read, so the zero fill
 /// is dead and the recycled stale bytes are never observed).
 pub(crate) fn fold_buf_pool_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PCS_FOLD_BUF_POOL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

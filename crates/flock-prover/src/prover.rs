@@ -79,8 +79,7 @@ fn ranked_direct_fold4_precompute_enabled(
 /// `FLOCK_NO_R1CS_C0_ID_CACHE=1` restores the per-prove walk. The env var is
 /// read once into a `LazyLock`, never inside a loop.
 fn c0_is_identity_cached(r1cs: &BlockR1cs) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1CS_C0_ID_CACHE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if !*ON {
         return r1cs.c0_is_identity();
     }
@@ -175,8 +174,7 @@ fn ab_capture_mode(
     r1cs: &BlockR1cs,
     captured: &zerocheck::CapturedSHatVC,
 ) -> lincheck::ZCaptureMode {
-    static REUSE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_FOL8_CAPTURE_REUSE").is_none());
+    static REUSE: crate::KFlag = crate::KFlag(true);
     if *REUSE
         && ranked_direct_fold8_precompute_enabled(r1cs, captured)
         && r1cs.k_log.checked_sub(r1cs.k_skip) == Some(8)
@@ -587,8 +585,7 @@ pub(crate) fn prove_fast_ligerito_from_generated_witness<Ch: Challenger>(
 }
 
 fn sl2_stash_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_STASH").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -671,12 +668,10 @@ fn prove_fast_ligerito_from_witness_inner<Ch: Challenger>(
     type CfgKey = (usize, usize, usize, pcs::ligerito::LigeritoProfile, flock_core::hash::HashKind);
     static FAST_CFG: std::sync::OnceLock<(CfgKey, &'static pcs::ligerito::ProverConfig)> =
         std::sync::OnceLock::new();
-    static NO_LOCKFREE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NV_LOCKFREE").is_some());
+    static NO_LOCKFREE: crate::KFlag = crate::KFlag(false);
     static CFG: std::sync::Mutex<Option<(CfgKey, &'static pcs::ligerito::ProverConfig)>> =
         std::sync::Mutex::new(None);
-    static CFG_ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_CFG").is_none());
+    static CFG_ON: crate::KFlag = crate::KFlag(true);
     let owned_cfg;
     let lig_config: &pcs::ligerito::ProverConfig = if *CFG_ON {
         let key: CfgKey = (
@@ -1067,9 +1062,15 @@ pub fn prove_fast_core_with_codeword<Ch: Challenger>(
 fn build_root_source(
     z_packed: &mut Vec<F128>,
     k_log: usize,
-    plan: Option<&'static lincheck::LinearFoldPlan>,
+    circuit: &dyn lincheck::LincheckCircuit,
     ab_inner: &mut zerocheck::univariate_skip_optimized::Round1AbInner,
 ) -> Option<std::sync::Arc<lincheck::RootFoldSource>> {
+    let plan = circuit.root_fold_plan();
+    let new_source = |z: &[F128], plan| {
+        let reconstruct = (circuit.n_cols() == 1 << k_log)
+            .then(|| circuit.root_reconstruct()).flatten();
+        lincheck::RootFoldSource::with_reconstruct(z, k_log, plan, reconstruct)
+    };
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -1091,7 +1092,7 @@ fn build_root_source(
             // This buffer is dense: no stale registration may shadow it.
             flock_core::pcs::elided_z::forget(z_packed.as_ptr() as usize, z_packed.len());
             return plan.map(|plan| {
-                let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+                let source = new_source(z_packed, plan);
                 if let Some(tiles) = ab_inner.take_witness_root_tiles() {
                     source.install_witness_root_tiles(z_packed, tiles);
                 }
@@ -1110,7 +1111,7 @@ fn build_root_source(
             TileRegen::owned(tiles.take().expect("elided z keeps its tiles")).materialize(z_packed);
         }
         flock_core::rstrace::ev("br:eligible", 0);
-        let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+        let source = new_source(z_packed, plan);
         flock_core::rstrace::ev("br:new", 0);
         let mut installed = false;
         if let Some(tiles) = tiles {
@@ -1143,7 +1144,7 @@ fn build_root_source(
     )))]
     {
         plan.map(|plan| {
-            let source = lincheck::RootFoldSource::new(z_packed, k_log, plan);
+            let source = new_source(z_packed, plan);
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1265,7 +1266,7 @@ fn prove_fast_core_with_codeword_inner<Ch: Challenger>(
         build_root_source(
             &mut z_packed,
             r1cs.k_log,
-            lincheck_circuit.root_fold_plan(),
+            lincheck_circuit,
             &mut ab_inner,
         )
     } else {

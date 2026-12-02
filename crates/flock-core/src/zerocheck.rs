@@ -666,8 +666,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // Lane v1: round two's packed split eq depends on `r` only; with the
     // switch on, the first idle AB thread of round one builds it (the same
     // call as below, so the tensors are bit-identical). `FLOCK_NO_V1_PEQ_EARLY=1`.
-    static V1_PEQ_EARLY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_V1_PEQ_EARLY").is_none());
+    static V1_PEQ_EARLY: crate::KFlag = crate::KFlag(true);
     let peq_slot: std::sync::OnceLock<crate::zerocheck::univariate_skip::SplitEqGhash> =
         std::sync::OnceLock::new();
     let mlv_pre: Vec<F128> = {
@@ -677,8 +676,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     };
     // Lane gl1 (`FLOCK_NO_GL1_R345_PRE`): the same idle thread then builds
     // the rounds 3+4+5 pass's challenge-independent tables from that eq.
-    static GL1_R345_PRE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_R345_PRE").is_none());
+    static GL1_R345_PRE: crate::KFlag = crate::KFlag(true);
     let gl1_r345_pre = *GL1_R345_PRE;
     let r345_pre_slot: std::sync::OnceLock<(Vec<F128>, Option<Vec<F128>>, Option<Vec<F128>>)> = std::sync::OnceLock::new();
     let teq_slot: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -692,8 +690,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     let peq_idle_arg: Option<&(dyn Fn() + Sync)> = if *V1_PEQ_EARLY { Some(&peq_idle) } else { None };
     // Keep-warm guard taken right after the round-one join instead of after z
     // is sampled (`FLOCK_NO_ZC_R1_EXIT_WARM` restores the later start).
-    static R1_EXIT_WARM: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_EXIT_WARM").is_none());
+    static R1_EXIT_WARM: crate::KFlag = crate::KFlag(true);
     let mut early_hot: Option<crate::hot_pool::HotPool> = None;
     let (round1_ab_opt, round1_c_opt, s_hat_v_c) = if let Some(ab_inner) = precomputed_ab.as_mut() {
         assert!(
@@ -736,12 +733,19 @@ fn prove_packed_padded_inner<C: Challenger>(
             // interleaved recovers the fused kernel's stream-level
             // parallelism over the same total bytes.
             let t_r1 = std::time::Instant::now();
+            let volunteer = || {
+                if let Some(source) = roots {
+                    source.help_round_one();
+                }
+            };
+            let help = (roots.is_some() && !hoisted_flag!("FLOCK_NO_OVL_ASSIST"))
+                .then_some(&volunteer as &(dyn Fn() + Sync));
             #[allow(unused_mut)]
             let mut ab_closure = || {
                 crate::rstrace::ev("r1:ab0", 0);
                 let t = std::time::Instant::now();
-                let ab = crate::zerocheck::univariate_skip_optimized::round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
-                    ab_inner, a_packed, b_packed, m, k_skip, &r, inv_table, padding, peq_idle_arg,
+                let ab = crate::zerocheck::univariate_skip_optimized::round1_ab_with_helpers(
+                    ab_inner, a_packed, b_packed, m, k_skip, &r, inv_table, padding, peq_idle_arg, help,
                 );
                 crate::gaptime::mark("r1: AB closure end");
                 crate::rstrace::ev("r1:ab1", 0);
@@ -792,10 +796,8 @@ fn prove_packed_padded_inner<C: Challenger>(
             // Falls back to
             // the incumbent `rayon::join` whenever the pools are absent.
             crate::rstrace::ev("r1:start", 0);
-            static AB1_R1_SEQPOOL: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_AB1_R1_SEQPOOL").is_some());
-            static V1_R1_SEQ: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_V1_R1_SEQ").is_some());
+            static AB1_R1_SEQPOOL: crate::KFlag = crate::KFlag(false);
+            static V1_R1_SEQ: crate::KFlag = crate::KFlag(false);
             let ((mut ab, t_ab_ms), (c, s_hat_v_c, quad, fold4, fold8, one_ab, canon, t_c_ms)) =
                 match crate::smt_split::zc_r1_pools() {
                     // Timing probe: each arm alone on the full 16-thread pool.

@@ -292,8 +292,7 @@ fn full_stage_matches_scalar_packed_witness() {
 
 /// Preserve the root-plus-dependency expansion for same-binary comparisons.
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DIRECT_Z_STAGE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

@@ -34,8 +34,7 @@ fn build(count: usize) -> Matrices {
 
 #[inline]
 pub(super) fn apply(value: F128, count: usize) -> Option<F128> {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("FLOCK_NO_FROBENIUS_GFNI").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     if !*ENABLED { return None; }
     static SEVEN: LazyLock<Matrices> = LazyLock::new(|| build(7));
     static TWENTY_ONE: LazyLock<Matrices> = LazyLock::new(|| build(21));

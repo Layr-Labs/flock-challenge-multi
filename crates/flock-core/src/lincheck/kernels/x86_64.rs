@@ -563,8 +563,7 @@ pub(crate) unsafe fn gfni_fold_rows(
 /// have no architectural effect, so the folded planes are identical either way.
 #[cfg(target_arch = "x86_64")]
 fn x7_prefetchw_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_X7_PREFETCHW").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

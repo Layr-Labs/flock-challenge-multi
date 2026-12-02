@@ -12,8 +12,7 @@ use super::{
 };
 
 pub(super) fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_INDUCE_SPARSE_TRIE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

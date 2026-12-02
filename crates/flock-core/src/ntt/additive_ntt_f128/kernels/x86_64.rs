@@ -3442,8 +3442,7 @@ fn low_twiddle_fused3_disabled() -> bool {
 // This preserves every arithmetic operation and all dispatch preconditions.
 #[inline]
 fn fused3_spill_fix_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED3_SPILL_FIX").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4594,15 +4593,14 @@ pub(crate) struct PreparedFour {
 
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(crate) unsafe fn prepare_four(t: &[F128; 15]) -> Option<PreparedFour> {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_TWIDDLE_PREP").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     if *OFF {
         return None;
     }
     if mul_diet_disabled() {
         return None;
     }
-    static ZERO_CHAIN:std::sync::LazyLock<bool>=std::sync::LazyLock::new(||std::env::var_os("FLOCK_NO_NTT_ZERO_CHAIN").is_none());
+    static ZERO_CHAIN: crate::KFlag = crate::KFlag(true);
     static PREFETCH_LINES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("FLOCK_NTT_PREFETCH_LINES")
             .ok().and_then(|s| s.parse().ok())

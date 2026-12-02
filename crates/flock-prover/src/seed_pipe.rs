@@ -414,8 +414,7 @@ static ARMED: AtomicBool = AtomicBool::new(false);
 /// process exit after publication instead of inside the timed window.
 static TIMED_SPEC_PROVE: AtomicBool = AtomicBool::new(false);
 
-static SL2_LATECLOSE_OFF: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_LATECLOSE").is_some());
+static SL2_LATECLOSE_OFF: crate::KFlag = crate::KFlag(false);
 
 pub(crate) fn is_timed_speculative_prove() -> bool {
     TIMED_SPEC_PROVE.load(Ordering::Relaxed)
@@ -949,8 +948,7 @@ fn setup_sized_set(path: &Path, bundle: &R1csProofBundleLigerito) -> bool {
 /// shortly before the publish, so the timed rename does not run with every
 /// cache cold. `FLOCK_NO_GL2_RN_WARM=1` disables it. Read once.
 fn gl2_rn_warm() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_RN_WARM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -982,16 +980,14 @@ fn drop_sized_set(set: SizedSet) {
 /// Lane gl2 experiment: `FLOCK_GL2_PUB_LINK=1` publishes with `link` instead
 /// of `rename` (same atomic appearance of the complete file). Read once.
 fn gl2_pub_link() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_GL2_PUB_LINK").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
 /// Lane gl2: `FLOCK_NO_GL2_ENC_WIN=1` restores the planned parallel encode
 /// (`write_par`); default: windowed parallel encode (`write_win`). Read once.
 fn gl2_enc_win() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_ENC_WIN").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1418,7 +1414,7 @@ fn speculative_main(
     // proof changes, and keeping the pool spinning before the seed is what this wait already does.
     // Read before the seed arrives (the first env read after the long hot
     // wait costs ~2 us of cold misses).
-    std::sync::LazyLock::force(&SL2_LATECLOSE_OFF);
+    let _ = &SL2_LATECLOSE_OFF;
     let late_signal = hot && ready_when_hot_enabled();
     let signal_warm = move || {
         let (lock, cv) = &*warm;
@@ -1544,8 +1540,7 @@ fn speculative_main(
                     // After a successful publish the seed thread waits up to
                     // 50 ms before closing the writer. `FLOCK_NO_PUB_HOLD=1`
                     // restores the immediate close.
-                    static PUB_HOLD: std::sync::LazyLock<bool> =
-                        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUB_HOLD").is_none());
+                    static PUB_HOLD: crate::KFlag = crate::KFlag(true);
                     if *PUB_HOLD {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }

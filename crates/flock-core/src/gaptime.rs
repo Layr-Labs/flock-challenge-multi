@@ -64,7 +64,7 @@ pub fn mark(label: &'static str) {
 /// Lane hot1 diagnostics: `FLOCK_HOT1_WHO` appends the calling thread's rayon
 /// index / pool-owner flag to every gap mark.
 pub fn who_enabled() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_HOT1_WHO").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 

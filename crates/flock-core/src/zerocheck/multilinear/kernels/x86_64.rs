@@ -2464,8 +2464,7 @@ unsafe fn fold2_and_message_lookahead_general_x86_avx512(
     target_feature = "vpclmulqdq"
 ))]
 pub(crate) fn zc_fold_nt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_FOLD_NT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2475,8 +2474,7 @@ pub(crate) fn zc_fold_nt_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 pub(crate) fn zc_regfold_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_REGFOLD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2486,50 +2484,42 @@ pub(crate) fn zc_regfold_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 pub(crate) fn zc_fold_defer_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_FOLD_DEFER").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_r2_tr_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_TR_EMIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_r2_bcast_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_BCAST").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_r34_bcast_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R34_BCAST").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_c4_lm_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_C4_LM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_lm_handoff_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_LM_HANDOFF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_defer_split_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZC_DEFER_SPLIT").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
 pub(crate) fn zc_pkt_pf_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_PKT_PF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2539,34 +2529,29 @@ const ZC_PKT_PF_TILES: usize = match option_env!("NO_ZC_PKT_PF2") {
 };
 
 pub(crate) fn zc_pkt_pf_far_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_PKT_PF_FAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_pkt_pf_spread_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_PKT_PF_SPREAD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_tail_pf_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_PF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 const ZC_TAIL_PF_TILES: usize = 2;
 
 pub(crate) fn zc_tail_pf_spread_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_PF_SPREAD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_tail_nt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_NT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2576,8 +2561,7 @@ pub(crate) const ZC_TAIL_NT_LOG: u32 = 20;
 /// the ranked brand's four static B lines again instead of using their
 /// constants. Same transcript either way.
 pub(crate) fn zc_r345_b_canon_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R345_B_CANON").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2586,20 +2570,17 @@ pub(crate) static R345_B_CANON_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn zc_wtab_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_WTAB").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_wsplit_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_WSPLIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn zc_r2_eq_bake_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_EQ_BAKE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2608,8 +2589,7 @@ pub(crate) fn zc_r2_unroll16_enabled() -> bool {
     if let Some(on) = R2_UNROLL16_OVERRIDE.with(|c| c.get()) {
         return on;
     }
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_UNROLL16").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2682,14 +2662,12 @@ pub(crate) struct R2EqBake {
 }
 
 fn zc_fold_split_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_FOLD_SPLIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn luna_foldmsg_reorder_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LUNA_FOLDMSG_REORDER").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2706,33 +2684,27 @@ pub(crate) static R2_CANON_ELIDE_HITS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) fn zc_b_ones_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_B_ONES").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 #[inline]
 fn zc_b_sparse_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_B_SPARSE").is_none());
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
 #[cfg(all(target_feature = "avx512vbmi", target_feature = "gfni"))]
 #[inline]
 fn zc_b_canonical_prefold_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_B_CANONICAL_PREFOLD").is_none()
-    });
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
 #[cfg(all(target_feature = "avx512vbmi", target_feature = "gfni"))]
 #[inline]
 fn zc_b_canonical_direct_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_B_CANONICAL_DIRECT").is_none()
-    });
+    static ENABLED: crate::KFlag = crate::KFlag(true);
     *ENABLED
 }
 
@@ -4611,8 +4583,7 @@ const BT_NOYS: [i8; 64] = [
 ];
 
 pub(crate) fn zc_r4_split_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_C1").is_none() && std::env::var_os("FLOCK_NO_ZC_R4_SPLIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4621,8 +4592,7 @@ pub(crate) fn zc_r4_split_enabled() -> bool {
 /// halves before the byte transpose (2 `vshufi64x2` per 16 rows) so their
 /// outputs are already FoldCache ZMMs (4 fewer `vshufi64x2` per 16 rows).
 pub(crate) fn lo1_ys_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LO1_YS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4750,9 +4720,7 @@ pub(crate) fn build_cfold_mats_ext(
         #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
         unsafe fn inner(data: &[F128], coeffs: [F128; 4], include_plane: bool) -> CFoldMats {
             fn cfold_mats_fast_enabled() -> bool {
-                static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                    std::env::var_os("FLOCK_NO_ZC_CFOLD_MATS_FAST").is_none()
-                });
+                static ON: crate::KFlag = crate::KFlag(true);
                 *ON
             }
             let per: [[u64; 128]; 4] = if cfold_mats_fast_enabled() {
@@ -4791,9 +4759,7 @@ pub(crate) fn build_cfold_mats_ext(
     {
         #[cfg(all(target_feature = "avx512vbmi", target_feature = "gfni"))]
         fn cfold_mats_fast_enabled() -> bool {
-            static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-                std::env::var_os("FLOCK_NO_ZC_CFOLD_MATS_FAST").is_none()
-            });
+            static ON: crate::KFlag = crate::KFlag(true);
             *ON
         }
         #[cfg(all(target_feature = "avx512vbmi", target_feature = "gfni"))]
@@ -7059,9 +7025,7 @@ pub(crate) struct R4LaneWeights {
 )]
 #[inline(never)]
 unsafe fn r4_round4_batch(fa: *const F128, fb: *const F128, acc4: &mut [WideGhashX4; 10], skip: u8) {
-    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_R4_STREAM").is_some()
-    });
+    static OFF: crate::KFlag = crate::KFlag(false);
     unsafe {
         if *OFF {
             return r4_round4_batch_staged(fa, fb, acc4, skip);
@@ -7561,9 +7525,7 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_r4_red_x86(
     lw: &R4LaneWeights,
     ys: bool,
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
-    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_R4_CANON_PAIR").is_some()
-    });
+    static OFF: crate::KFlag = crate::KFlag(false);
     let pair = !*OFF && lw.lv4[0] == lw.lv4[2] && lw.lv4[1] == lw.lv4[3];
     unsafe {
         macro_rules! go { ($p:literal,$a:literal,$b:literal) => {
@@ -7589,8 +7551,7 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_r4_red_x86(
 /// `accum1` passes and its three separate canonical round-four sets. Read
 /// once per process.
 pub(crate) fn zc_r2_merge_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_MERGE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7668,9 +7629,7 @@ pub(crate) unsafe fn round2_lookahead_chunk_baked_elide_r4_x86(
     lw: &R4LaneWeights,
     ys: bool,
 ) -> ([F128; 8], [F128; 18]) {
-    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_ZC_R4_CANON_PAIR").is_some()
-    });
+    static OFF: crate::KFlag = crate::KFlag(false);
     // The contraction moves each partial set by two F128 lanes. It is
     // valid exactly when the final lane weights repeat after two lanes.
     let pair = !*OFF && lw.lv4[0] == lw.lv4[2] && lw.lv4[1] == lw.lv4[3];
@@ -8587,8 +8546,7 @@ unsafe fn casc_finish(
 /// pass no longer emits the round-seven biquadratic, and the first plain
 /// cascade level folds two variables instead of three.
 pub(crate) fn zc_c3_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_C3").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -9254,6 +9212,7 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
@@ -9261,9 +9220,9 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     use crate::field::gf2_128::x86_64::{f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
-    debug_assert!(bk.b_mats.len() >= lo_size / 32);
+    debug_assert!(bk.b_mats.len() >= 4 * first_octa + lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
-    assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
+    assert!(bk.b_kappa.len() >= 32 * first_octa + lo_size / 4, "octa-major round two needs the B constants");
     use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
     unsafe {
         // [lane half][row-quad h][accumulator]: both windows of a 16-row set
@@ -9272,8 +9231,8 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
         let mut acc4 = [[WideGhashX4::zero(); 10]; 2];
         let a_even = bk.a_mats.as_ptr().cast::<u64>();
         let a_odd = bk.a_odd.as_ptr().cast::<u64>();
-        let b_mats = bk.b_mats.as_ptr();
-        let b_kappa = bk.b_kappa.as_ptr();
+        let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
+        let b_kappa = bk.b_kappa.as_ptr().add(32 * first_octa);
         let zero = _mm512_setzero_si512();
         // [window parity][row-group][lane half]
         let mut ra = [[[zero; 2]; 8]; 2];
@@ -9807,6 +9766,7 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
@@ -9815,17 +9775,17 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
     use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
-    debug_assert!(bk.b_mats.len() >= lo_size / 32);
+    debug_assert!(bk.b_mats.len() >= 4 * first_octa + lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
-    assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
+    assert!(bk.b_kappa.len() >= 32 * first_octa + lo_size / 4, "octa-major round two needs the B constants");
     unsafe {
         let zero = _mm512_setzero_si512();
         let mut acc = [[[[zero; 2]; 8]; 2]; 3];
         let mut acc4 = [[[zero; 2]; 10]; 3];
         let a_even = bk.a_mats.as_ptr().cast::<u64>();
         let a_odd = bk.a_odd.as_ptr().cast::<u64>();
-        let b_mats = bk.b_mats.as_ptr();
-        let b_kappa = bk.b_kappa.as_ptr();
+        let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
+        let b_kappa = bk.b_kappa.as_ptr().add(32 * first_octa);
         let n_octas = lo_size / 128;
         if n_octas > 0 {
             let bt = _mm512_loadu_si512(OCTA_PLANE_OUT.as_ptr().cast::<__m512i>());
@@ -9939,16 +9899,16 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
-    static USE_KARA_V2: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_KARA_V2").is_none());
+    static USE_KARA_V2: crate::KFlag = crate::KFlag(true);
     unsafe {
         if *USE_KARA_V2 {
-            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, bk, eq_hi)
+            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         } else {
-            round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, bk, eq_hi)
+            round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         }
     }
 }
@@ -10092,9 +10052,9 @@ mod octa_round2_tests {
                         for i in 0..10 { want4[i] = _mm512_xor_si512(want4[i], ghash_mul_x4_split(red4[i], w, w64)); }
                     }
                 }
-                let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
                 assert_eq!(r2_r4_finish(&got, &got4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "schoolbook case={case}");
-                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
                 assert_eq!(r2_r4_finish(&got_v2, &got4_v2, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2 case={case}");
             }
         }
@@ -10186,7 +10146,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($bb:expr, $w:expr) => {{
                 let w = $w;
                 if (2..30).contains(&w) {
-                    let wf = w + 4;
+                    let wf = w + 1;
                     let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
                     for l in 0..7usize {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
@@ -10204,7 +10164,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 for l in 0..16usize {
-                    _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch($ab.wrapping_add((w0 + 2) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 let [a0, a1, a2, a3] = gfni_fold_octa_block_pair2_c8_registers($ab.add(w0 * 512), cfold8);
                 ra[w0] = [a0, a1];
@@ -10213,14 +10173,14 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 fold_b_win!($bb, w0 + 1);
                 if w0 + 3 < 31 {
                     for l in 0..16usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     let [a4, a5, a6, a7] = gfni_fold_octa_block_pair2_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                     ra[w0 + 2] = [a4, a5];
                     ra[w0 + 3] = [a6, a7];
                 } else {
                     for l in 0..8usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     ra[w0 + 2] = gfni_fold_octa_block_g0_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                 }

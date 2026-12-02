@@ -753,7 +753,31 @@ pub fn set_gpu_merkle_split(chunks: usize) {
 /// re-allocating it would churn a fresh wire+wrap every prove (season-1 rule).
 static TREE_POOL: Mutex<Vec<Vec<Hash>>> = Mutex::new(Vec::new());
 
+// The last three recursive levels at log2 18 retain 2*n-1 nodes each.
+// They coexist until their deferred openings finish. Keep one allocation
+// per level so a change of proving thread can reuse the pages warmed by
+// its predecessor, without consuming a slot for the much larger trees.
+const SMALL_TREE_NODES: [usize; 3] = [(2 << 14) - 1, (2 << 12) - 1, (2 << 10) - 1];
+static SMALL_TREES: [Mutex<Option<Vec<Hash>>>; 3] = [const { Mutex::new(None) }; 3];
+
+fn small_tree_slot(nodes: usize) -> Option<&'static Mutex<Option<Vec<Hash>>>> {
+    let slot = SMALL_TREE_NODES.iter().position(|&n| n == nodes)?;
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && std::env::var_os("FLOCK_NO_SMALL_TREE_POOL").is_none()
+    });
+    ON.then_some(&SMALL_TREES[slot])
+}
+
 pub(crate) fn take_tree(total_nodes: usize) -> Vec<Hash> {
+    if let Some(slot) = small_tree_slot(total_nodes) {
+        if let Ok(mut slot) = slot.lock()
+            && let Some(tree) = slot.take()
+        {
+            return tree;
+        }
+        return crate::alloc_uninit_vec(total_nodes);
+    }
     if let Ok(mut pool) = TREE_POOL.lock() {
         // Smallest-fit: an L1 (16 MiB) take must not steal the parked L0
         // (64 MiB) tree. First-fit would force a fresh mmap of the 64 MiB
@@ -781,8 +805,7 @@ pub(crate) fn take_tree(total_nodes: usize) -> Vec<Hash> {
 /// Merkle tree. Ranked env is cleared, so the untimed prove's first-touched
 /// 4/16/64 MiB trees are collapsed before the timed prove takes them.
 fn tree_collapse_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TREE_COLLAPSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -809,8 +832,7 @@ const TREE_COLLAPSE_MAX_ATTEMPTS: u8 = 4;
 static TREE_COLLAPSED: Mutex<Vec<(usize, u8, bool)>> = Mutex::new(Vec::new());
 
 fn tree_recollapse_every_park() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_TREE_RECOLLAPSE").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -853,6 +875,16 @@ fn tree_collapse_done(base: usize) {
 }
 
 pub(crate) fn give_tree(mut tree: Vec<Hash>) {
+    if tree.len() == tree.capacity()
+        && let Some(slot) = small_tree_slot(tree.len())
+    {
+        if let Ok(mut slot) = slot.lock()
+            && slot.is_none()
+        {
+            *slot = Some(tree);
+        }
+        return;
+    }
     // Only park allocations big enough to matter for wrap-cache stability.
     // Floor at 2^16 nodes (~4 MiB) so the ranked L2 Ligerito tree (2^16
     // leaves, 131071 nodes) is recycled alongside L0 (64 MiB) and L1 (16 MiB).
@@ -988,14 +1020,12 @@ fn cpu_join_hash_leaves(
 /// (exact A/B control: the full upper-level build then runs as before).
 /// Resolved once per process.
 pub(crate) fn subtree_parents_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_PARENTS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn sl2_super_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_SUPER").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1027,8 +1057,7 @@ fn subtree_parent_regroup_enabled(
     leaf_size: usize,
     kind: HashKind,
 ) -> bool {
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MERKLE_SUBTREE_REGROUP").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     subtree_parent_regroup_selected(n_leaves, num_ntts, leaf_size, kind, *DISABLED)
 }
 
@@ -1058,8 +1087,7 @@ fn local_parent_fold_range(
 /// incumbent shape (full `rs_encode_interleaved`, then a separate parallel
 /// `fill_merkle_tree` pass over the codeword). Resolved once per process.
 pub(crate) fn lig_fused_commit_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_FUSED_COMMIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

@@ -311,8 +311,7 @@ unsafe fn butterfly_fused_2layer_publish_nt_hot_cold<const ALIGNED_ZMM: bool>(
 ))]
 #[inline]
 pub(super) fn pubnt_prep_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUBNT_PREP").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -323,8 +322,7 @@ pub(super) fn pubnt_prep_enabled() -> bool {
 ))]
 #[inline]
 fn pubnt_core_fix_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PUBNT_CORE_FIX").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

@@ -357,8 +357,7 @@ const AB_EQ_FOLD_MATS_PAR_MIN_W: usize = 8;
     allow(dead_code)
 )]
 fn ab_eq_fold_mats_transpose_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_AB_MATS_TRANSPOSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -625,8 +624,7 @@ pub fn ab1_row_offset(c: usize) -> usize {
 /// Kill switch for the hole-free layout, read once per process; callers read
 /// it once per phase.
 pub fn ab1_hole_layout_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_AB1_HOLE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1050,15 +1048,13 @@ impl Round1AbInner {
 
 /// Exact same-binary rollback for the ranked 29-row physical layout.
 pub fn ranked_ab_compact_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_AB_COMPACT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 /// Exact same-binary rollback for ranked complete-one-row reuse.
 pub fn ranked_one_rows_reuse_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_ONE_REUSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1389,8 +1385,7 @@ fn shift_reduce_windows_into_blocks(
 /// ab_inner publish (exact same-binary A/B control). Resolved once per
 /// process.
 pub fn abinner_nt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ABINNER_NT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1627,8 +1622,7 @@ fn prepare_round1_table_images(
 /// Disable-only switch for the residual-window B complement
 /// (`FLOCK_NO_R1_RESIDUAL_BCOMPLEMENT=1`). Read once per process.
 fn round1_residual_bcomplement_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_RESIDUAL_BCOMPLEMENT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1646,9 +1640,7 @@ fn prepare_round1_bcomplement_static(
         target_feature = "avx512bw"
     ))]
     {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_R1_B_COMPLEMENT_STATIC").is_none()
-        });
+        static ON: crate::KFlag = crate::KFlag(true);
         if !*ON
             || !kernels::shift_reduce_offsets_eligible(kernel, false, 2)
             || inv_table.k != 6
@@ -3156,8 +3148,7 @@ fn transpose_bits_8x8(mut x: u64) -> u64 {
 /// clear-then-accumulate form, which is the byte-identity oracle.
 #[inline]
 fn c_plane_first_write_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_C_PLANE_FIRST_WRITE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3751,8 +3742,7 @@ const ZC_R1AB_PF_WINDOWS: usize = 2;
 /// `FLOCK_NO_ZC_R1AB_PF=1` restores the incumbent no-prefetch round-1 AB
 /// sweep (exact same-binary A/B). Resolved once per process.
 fn zc_r1ab_pf_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1AB_PF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3763,8 +3753,7 @@ fn zc_r1ab_pf_enabled() -> bool {
 /// alternate instead of sixteen hints queueing ahead of sixteen loads.
 /// Exact same-binary A/B: a prefetch has no architectural effect.
 fn zc_r1ab_pf_spread_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1AB_PF_SPREAD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3778,8 +3767,7 @@ fn zc_r1ab_pf_spread_enabled() -> bool {
     target_feature = "gfni"
 ))]
 fn zc_r1_ab_direct_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_AB_DIRECT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3794,8 +3782,7 @@ fn zc_r1_ab_direct_enabled() -> bool {
     target_feature = "gfni"
 ))]
 fn zc_r1ab_first_write_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1AB_FIRST_WRITE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3810,8 +3797,7 @@ fn zc_r1ab_first_write_enabled() -> bool {
     target_feature = "gfni"
 ))]
 fn zc_r1ab_plane_cache_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1AB_PLANE_CACHE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4550,8 +4536,7 @@ unsafe fn process_one_x_hi_ab_only_direct_x86(
 /// `FLOCK_NO_ZC_R1AB_CLAIM=1` restores the adaptive `fold`/`reduce` split
 /// of the round-one AB bands (same bands, same leaves, XOR combine).
 fn zc_r1ab_claim_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1AB_CLAIM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4561,8 +4546,7 @@ fn zc_r1ab_claim_enabled() -> bool {
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f",
           target_feature = "vpclmulqdq", target_feature = "gfni"))]
 fn zc_r1_ab_batch4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
-        std::env::var_os("FLOCK_NO_ZC_R1_AB_BATCH4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4604,8 +4588,7 @@ unsafe fn process_ranked_ab_w4_band(
 /// `f128_slice::add_scaled` leaf. `FLOCK_NO_ZC_R1_EQFOLD_X4=1` restores the
 /// per-lane scalar loops. Read once per process; default ON.
 fn r1_eqfold_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_EQFOLD_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4614,8 +4597,7 @@ fn r1_eqfold_x4_enabled() -> bool {
 /// `f128_slice::add_scaled` leaf. `FLOCK_NO_ZC_R1_CFOLD_X4=1` restores the
 /// per-slot scalar loops. Read once per process; default ON.
 fn r1_cfold_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_CFOLD_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4653,6 +4635,22 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     inv_table: &InvNttTableByteSingleGf8,
     padding: &PaddingSpec,
     idle: Option<&(dyn Fn() + Sync)>,
+) -> Vec<F128> {
+    round1_ab_with_helpers(ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn round1_ab_with_helpers(
+    ab_inner: &mut Round1AbInner,
+    a_packed: &[u8],
+    b_packed: &[u8],
+    m: usize,
+    k_skip: usize,
+    r: &[F128],
+    inv_table: &InvNttTableByteSingleGf8,
+    padding: &PaddingSpec,
+    idle: Option<&(dyn Fn() + Sync)>,
+    help: Option<&(dyn Fn() + Sync)>,
 ) -> Vec<F128> {
     use rayon::prelude::*;
     assert_eq!(k_skip, K_SKIP, "optimized variant is k_skip=6 only");
@@ -4738,6 +4736,13 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     ))]
+    let mut fold_scales = Vec::new();
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
     let eq_fold_state = eq_fold_enabled.then(|| {
         let bank_bits = if n_lo == 12 {
             7
@@ -4747,6 +4752,7 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
         let r_lo = &r_outer[..n_lo];
         let (eq_bot, eq_top_scaled) = ab_eq_fold_factors(r_lo, bank_bits);
         let mats = build_ab_eq_fold_mats(&eq_top_scaled, convert);
+        fold_scales = eq_top_scaled;
         (eq_bot, mats, bank_bits)
     });
     let eq_lo_scaled: Vec<F128> = if eq_fold_enabled {
@@ -4835,7 +4841,14 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     let ab_prepared = if ab_leaf_accum::prepared_enabled() && ab1_gates {
         eq_fold_state.as_ref().and_then(|(eq_bot, mats, bank_bits)| {
             if eq_bot.len() == 128 && *bank_bits == 7 && mats.len() == 32 * 256 {
-                ab_leaf_accum::Prepared::new(mats)
+                static DIRECT: crate::KFlag = crate::KFlag(true);
+                if *DIRECT {
+                    // These are the actual scales passed to build_ab_eq_fold_mats.
+                    // The validated matrix constructor recovers the same values.
+                    Some(ab_leaf_accum::Prepared::from_scales(&fold_scales))
+                } else {
+                    ab_leaf_accum::Prepared::new(mats)
+                }
             } else {
                 None
             }
@@ -4861,8 +4874,8 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
     if ab_inner.tc_layout && !tc_bands {
         ab_inner.restore_tc_layout();
         if tc2 {
-            return round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
-                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle,
+            return round1_ab_with_helpers(
+                ab_inner, a_packed, b_packed, m, k_skip, r, inv_table, padding, idle, help,
             );
         }
     }
@@ -4983,6 +4996,9 @@ pub fn round1_shift_reduce_ab_packed_padded_with_precomputed_idle(
                 f();
                 crate::rstrace::evd("ab:idle", ctx.index() as u32);
             }
+            if let Some(help) = help {
+                help();
+            }
             arrived.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if spin && Some(ctx.index()) == caller {
                 // Stay on CPU until every AB thread has parked its sum, so
@@ -5086,8 +5102,7 @@ fn round1_lifted_from_fold8(
     /// `FLOCK_NO_ZC_ONE_FOLD8_DIRECT=1` restores the fold4 → quad → collapse
     /// chain for the one-row statistic. Read once per process.
     fn one_fold8_direct_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_ONE_FOLD8_DIRECT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -5116,8 +5131,7 @@ const RANKED_W30_SLOT: usize = 240 - 128;
 /// incumbent one-slot sixty-four-bank statistic instead of its closed form
 /// (see [`round1_w30_delta_ab`]). Read once per process.
 fn w30_delta_direct_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_W30_DELTA_DIRECT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

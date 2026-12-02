@@ -637,8 +637,7 @@ fn advise_hugepages(ptr: *mut u8, bytes: usize) {
     if bytes < HUGE {
         return;
     }
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HUGEPAGES").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     if *DISABLED {
         return;
     }
@@ -703,8 +702,7 @@ pub mod r1_owner_awake {
     const SPIN_LIMIT: Duration = Duration::from_millis(5);
 
     pub fn enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_OWNER_AWAKE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -713,8 +711,7 @@ pub mod r1_owner_awake {
     const HOLD_LIMIT: Duration = Duration::from_micros(1500);
 
     pub fn corewarm_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_EXIT_COREWARM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -781,21 +778,35 @@ pub mod r1_owner_awake {
         PREWAKE_ARRIVED.store(0, Ordering::Relaxed);
     }
 
-    /// One deep-pass worker has finished; the `at`-th arrival fires the pre-wake.
-    pub fn prewake_arrive(at: usize) {
-        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == at {
-            prewake();
-        }
+    pub fn async_prewake() -> bool {
+        static ON: crate::KFlag = crate::KFlag(true);
+        *ON
     }
 
-    fn prewake() {
+    /// The retiring deep worker can return from its broadcast as soon as
+    /// the two pool wakeups have been queued. Capture the epoch before
+    /// queueing so a delayed wakeup cannot hold a subsequent round.
+    pub fn prewake_arrive(at: usize) {
+        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 != at {
+            return;
+        }
         let Some((ab_pool, c_pool)) = crate::smt_split::zc_r1_pools() else {
             return;
         };
         let epoch = HOLD_EPOCH.load(Ordering::Acquire);
         PREWAKE_LIVE.store(true, Ordering::Release);
-        for pool in [ab_pool, c_pool] {
-            pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+        let wake = move || {
+            for pool in [ab_pool, c_pool] {
+                if HOLD_EPOCH.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+                pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+            }
+        };
+        if async_prewake() && crate::ranked_pool_built() {
+            rayon::spawn(wake);
+        } else {
+            wake();
         }
     }
 
@@ -819,7 +830,7 @@ pub mod r1_owner_awake {
     const S_DONE: u32 = 3;
 
     pub fn side_enabled() -> bool {
-        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_SIDE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -906,8 +917,7 @@ pub mod r1_owner_awake {
     // result order: proof bytes are unchanged. `FLOCK_NO_V1_R1_SPIN=1` restores
     // the sleeping waits.
     pub fn v1_spin_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_V1_R1_SPIN").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     static AB_DRAIN: AtomicBool = AtomicBool::new(false);
@@ -1069,15 +1079,13 @@ pub mod flat_par {
     /// `done` RMW per claimed run. `FLOCK_NO_CMB_DONE1=1` restores per-run.
     #[inline]
     fn done_once() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_CMB_DONE1").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
     /// `FLOCK_NO_RU_FLAT_PAR=1` makes callers keep their rayon route.
     pub fn enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RU_FLAT_PAR").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1213,8 +1221,7 @@ pub mod flat_par {
 
     /// Kill switch, read once per process; callers resolve it once per phase.
     pub fn team_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_TEAM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1268,8 +1275,7 @@ pub mod flat_par {
         std::sync::Mutex::new((0, 0, 0, 0));
 
     pub fn sl1_aff_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_AFF").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1452,8 +1458,7 @@ pub mod hot_pool {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn enabled() -> bool {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT_POOL").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         !*OFF
     }
 
@@ -1663,8 +1668,7 @@ pub mod hot_pool {
             // sleeping worker (one futex wake each, 0.02-0.03 ms on the owner,
             // which is on the serial path). Hand it to one woken worker
             // instead: the owner pays a single spawn + wake.
-            static DEFER: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_HOT_DEFER").is_none());
+            static DEFER: crate::KFlag = crate::KFlag(true);
             if *DEFER {
                 rayon::spawn(bcast);
             } else {
@@ -1758,8 +1762,7 @@ macro_rules! sl2_env_set {
 
 #[doc(hidden)]
 pub fn sl2_env_live() -> bool {
-    static LIVE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_ENV").is_some());
+    static LIVE: crate::KFlag = crate::KFlag(false);
     *LIVE
 }
 
@@ -1789,14 +1792,12 @@ pub static SL2_TIMED_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// `FLOCK_NO_SL2_LEAK=1` keeps every free in the timed prove's tail.
 pub fn sl2_leak_tail() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_LEAK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON && SL2_TIMED_TAIL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_IN_POOL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if !*ON || rayon::current_thread_index().is_some() {
         return op();
     }
@@ -1820,8 +1821,7 @@ pub(crate) fn collapse_hugepages(ptr: *mut u8, bytes: usize) -> bool {
     if bytes < HUGE {
         return true;
     }
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MADV_COLLAPSE").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     if *DISABLED {
         return false;
     }
@@ -1933,8 +1933,7 @@ thread_local! {
 }
 
 fn always_advise() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ALWAYS_ADVISE").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -1953,8 +1952,7 @@ pub(crate) fn alloc_uninit_f128_vec(n: usize) -> Vec<crate::field::F128> {
 /// Read once per process. `FLOCK_NO_SERIAL_PAR=1` restores every incumbent
 /// sequential form (each site keeps it verbatim as its oracle).
 pub(crate) fn serial_par_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SERIAL_PAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2040,3 +2038,13 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+
+#[doc(hidden)]
+pub struct KFlag(pub bool);
+impl core::ops::Deref for KFlag {
+    type Target = bool;
+    #[inline(always)]
+    fn deref(&self) -> &bool {
+        &self.0
+    }
+}

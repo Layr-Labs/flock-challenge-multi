@@ -44,8 +44,7 @@ pub fn build_eq(r: &[F128]) -> Vec<F128> {
         target_feature = "vpclmulqdq"
     ))]
     {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_X1_EQ_X4").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         if r.len() >= 3 && !*OFF {
             return crate::lincheck::build_eq_table(r);
         }
@@ -239,8 +238,7 @@ pub fn ntt_extend_f128_vec_ghash(in_s: &[F128], inv_table: &InvNttTableByteSingl
 /// `FLOCK_NO_NTT_EXTEND_UNITS=1` restores the bit-plane form of
 /// [`ntt_extend_f128_vec_ghash`]. Read once per process.
 fn ntt_extend_units_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_EXTEND_UNITS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -376,8 +374,7 @@ unsafe fn ntt_extend_f128_vec_ghash_units_avx512(
 /// `out[λ] += lo[N[z][λ] & 15] + hi[N[z][λ] >> 4]` adds exactly the same
 /// products as the masked form (XOR sums regroup freely): bit-identical.
 fn sl1_lift_m4rm_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_LIFT_M4RM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

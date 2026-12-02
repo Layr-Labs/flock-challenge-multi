@@ -102,8 +102,7 @@ std::thread_local! {
 }
 
 fn casc_batch_inv_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_XP_CASC_BATCH_INV").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -328,8 +327,7 @@ fn lagrange_denominator_inv(k_skip: usize, node_base: usize) -> &'static [F128] 
 /// worker's cleared environment never sets it.
 #[inline]
 fn lagrange_batch_inv_off() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LAGRANGE_BATCH_INV").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -709,8 +707,7 @@ fn zc_gfni_enabled() -> bool {
     target_feature = "vpclmulqdq"
 ))]
 fn cfold_bake_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_CFOLD_BAKE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1142,8 +1139,7 @@ const TAIL_SPLIT_MIN_LO_LOG: usize = 10;
 #[inline]
 fn tail_split_n_hi(n_vars: usize) -> usize {
     let base = lookahead_n_hi(n_vars);
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_TAIL_SPLIT").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     if *OFF {
         return base;
     }
@@ -1172,8 +1168,7 @@ fn gl1_split_lo() -> usize {
 }
 
 pub(crate) fn z3_teq_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_Z3_TEQ").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1255,8 +1250,7 @@ pub(crate) const fn lane_select(sel: [(u8, u8); 4]) -> [u64; 8] {
 }
 
 fn c4_tail_team() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_TAILTEAM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON && crate::flat_par::team_enabled()
 }
 
@@ -1658,8 +1652,7 @@ fn build_r2_eq_bake_checked(
     let mut a_on_team = false;
     // Lane gl1 (`FLOCK_NO_GL1_BAKE_TEAM`): the 128 per-batch matrix sets on
     // the hot pool's spinning team (fork/join-bound under rayon). Same values.
-    static GL1_BAKE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_BAKE_TEAM").is_none());
+    static GL1_BAKE: crate::KFlag = crate::KFlag(true);
     let (b_mats, b_kappa): (Vec<kernels::x86_64::R2FoldMats>, Vec<[F128; 8]>) =
         if *GL1_BAKE && crate::flat_par::team_enabled() && crate::flat_par::team_ready() && etop.len() >= 16 {
             let n = etop.len();
@@ -1756,8 +1749,7 @@ fn build_r2_eq_bake_checked(
     allow(dead_code)
 )]
 fn zc_r2_setup_trim_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_SETUP_TRIM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1768,8 +1760,7 @@ fn packed_split_n_hi(n_vars: usize) -> usize {
         // Leave at least one lo variable (and therefore even lo_size ≥ 2).
         return over.min(n_vars.saturating_sub(1));
     }
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_PACKED_SPLIT").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     if *OFF {
         return base;
     }
@@ -2021,8 +2012,7 @@ pub(crate) const CANON_ROWS: usize = 17;
 /// `FLOCK_NO_ZC_R2_CANON_ELIDE=1` restores the two canonical B windows in the
 /// round-two sweep and skips their round-one capture. Read once per process.
 pub(crate) fn round2_canonical_elide_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_CANON_ELIDE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2597,8 +2587,7 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
     // Lane gl1 (`FLOCK_NO_GL1_R2_DELTA_IDLE`): the canonical-window deltas
     // (pure functions of the fold table, challenges and rows) are computed by
     // the caller while the other claimers drain the sweep. Same values.
-    static GL1_DIDLE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_R2_DELTA_IDLE").is_none());
+    static GL1_DIDLE: crate::KFlag = crate::KFlag(true);
     let mut early_d: Option<(F128, F128, [F128; 6])> = None;
     let mut early_d4: Option<Round4Lookahead> = None;
     // Octa-major packed streams (`Round1AbInner::set_octa_packed`): one leaf
@@ -2638,10 +2627,12 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
         assert!(lo_size.is_multiple_of(128) && cpc.is_power_of_two() && cpc <= 1024);
         assert_eq!(hi_size * cpc, 1usize << 18);
         let per_k = 1024 / cpc;
-        move |g: usize| -> R2Sums {
+        let tail = super::octa_layout::OctaTail::new(hi_size / 8, cpc);
+        (tail.tasks, move |task: usize| -> R2Sums {
+            let (g, first_octa, count) = tail.range(task);
             crate::rstrace::item_start();
             let (kpair, t) = (g / per_k, g % per_k);
-            let stream = kpair * 1024 + t * cpc;
+            let stream = kpair * 1024 + t * cpc + first_octa;
             let c0 = 2048 * kpair + t * cpc;
             let w: [F128; 8] =
                 core::array::from_fn(|lane| eq_hi[(c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc]);
@@ -2650,7 +2641,8 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
                 kernels::x86_64::round2_octa_blocks_r4_red_x86(
                     oa.as_ptr().add(stream * crate::zerocheck::octa_layout::A_OCTA_BYTES),
                     ob.as_ptr().add(stream * crate::zerocheck::octa_layout::B_OCTA_BYTES),
-                    lo_size,
+                    count * 128,
+                    first_octa,
                     bk,
                     &w,
                 )
@@ -2660,7 +2652,7 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
             v[8..].copy_from_slice(&red4);
             crate::rstrace::item_end();
             (F128::ZERO, F128::ZERO, [F128::ZERO; 6], [F128::ZERO; 18], v)
-        }
+        })
     });
     #[cfg(not(all(
         target_os = "linux",
@@ -2671,15 +2663,15 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     )))]
-    let octa_leaf: Option<fn(usize) -> R2Sums> = {
+    let octa_leaf: Option<(usize, fn(usize) -> R2Sums)> = {
         assert!(octa.is_none(), "octa-major packed rows need the native AVX-512 route");
         None
     };
     let (hi_size, leaf) = (
-        if octa_leaf.is_some() { hi_size / 8 } else { hi_size },
+        octa_leaf.as_ref().map_or(hi_size, |(n, _)| *n),
         |i: usize| -> R2Sums {
             match octa_leaf.as_ref() {
-                Some(f) => f(i),
+                Some((_, f)) => f(i),
                 None => leaf(i),
             }
         },
@@ -4510,8 +4502,7 @@ pub(crate) struct TlPieces {
 
 /// `FLOCK_NO_TL=1` keeps tail level 1's separate non-temporal output tables.
 pub(crate) fn tl_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4620,15 +4611,41 @@ pub(crate) fn fold2_plain_tl_inplace(
     let (ab, bb) = (a.as_mut_ptr() as usize, b.as_mut_ptr() as usize);
     let (sa, sb) = (p.stride_a, p.stride_b);
 
+    // Previous workers left the in-place pieces in separate cache lines.
+    // Give each piece to its writer first, then let other workers steal it.
+    // eq_hi is common to all the pieces of an original high-index leaf.
+    static PIECE_TASKS: crate::KFlag = crate::KFlag(true);
+    let use_team = team && crate::flat_par::team_ready();
+    let piece_count = hi_size * per;
+    let piece_owners = if *PIECE_TASKS && use_team && per > 1
+        && piece_count <= crate::flat_par::SL1_OWN_CAP
+    {
+        sl1_owner_map(ab, a.len(), sa, piece_count)
+    } else {
+        None
+    };
+    let pieces_per_task = if piece_owners.is_some() { 1 } else { per };
+    let task_count = piece_count / pieces_per_task;
+    if piece_owners.is_some() {
+        *crate::flat_par::SL1_OWN_GEOM.lock().unwrap() = (ab, bb, sa * 16, piece_count);
+    }
+
     type Sums = (F128, F128, [F128; 6]);
-    let item = |x_hi: usize| -> Sums {
-        crate::rstrace::evd("zt:c0", x_hi as u32);
+    let item = |task: usize| -> Sums {
+        let first_piece = task * pieces_per_task;
+        let x_hi = first_piece / per;
+        let first_weight = first_piece % per;
+        if piece_owners.is_some() {
+            let owner = rayon::current_thread_index().map_or(u8::MAX, |i| i.min(250) as u8);
+            crate::flat_par::SL1_OWN[task].store(owner, core::sync::atomic::Ordering::Relaxed);
+        }
+        crate::rstrace::evd("zt:c0", task as u32);
         let mut out = [F128::ZERO; 8];
-        for j in 0..per {
-            let pi = x_hi * per + j;
-            let w = &wt[j * sub_lo..(j + 1) * sub_lo];
-            // SAFETY: item `x_hi` alone reads and writes pieces
-            // `x_hi*per .. x_hi*per + per` (disjoint across items), each
+        for j in 0..pieces_per_task {
+            let pi = first_piece + j;
+            let w0 = (first_weight + j) * sub_lo;
+            let w = &wt[w0..w0 + sub_lo];
+            // SAFETY: tasks partition all physical pieces without overlap, each
             // holding `p.piece` = 8·sub_lo elements; outputs overwrite only
             // inputs already loaded (see above). Both borrows outlive the
             // parallel region.
@@ -4648,7 +4665,7 @@ pub(crate) fn fold2_plain_tl_inplace(
             }
         }
         let eq_h = eq_hi[x_hi];
-        crate::rstrace::evd("zt:c1", x_hi as u32);
+        crate::rstrace::evd("zt:c1", task as u32);
         (
             eq_h * out[0],
             eq_h * out[1],
@@ -4670,11 +4687,14 @@ pub(crate) fn fold2_plain_tl_inplace(
         }
         (s1 + c1, sinf + cinf, a)
     };
-    let (sum1_even, sum_inf_even, agg) = if team && crate::flat_par::team_ready() {
-        // Same team route and writer-affinity hint as the piece reader.
-        match sl1_owner_map(ab, a.len(), per * sa, hi_size) {
-            Some(owner) => crate::flat_par::team_map_reduce_aff(hi_size, &owner, item, id, op),
-            None => crate::flat_par::team_map_reduce(hi_size, item, id, op),
+    let (sum1_even, sum_inf_even, agg) = if use_team {
+        if let Some(owners) = piece_owners.as_ref() {
+            crate::flat_par::team_map_reduce_aff(task_count, owners, item, id, op)
+        } else {
+            match sl1_owner_map(ab, a.len(), per * sa, hi_size) {
+                Some(owner) => crate::flat_par::team_map_reduce_aff(hi_size, &owner, item, id, op),
+                None => crate::flat_par::team_map_reduce(hi_size, item, id, op),
+            }
         }
     } else {
         (0..hi_size).into_par_iter().map(item).reduce(id, op)
@@ -4709,8 +4729,7 @@ pub(crate) fn fold2_plain_tl_inplace(
 /// `FLOCK_NO_TL2=1` keeps level 2's separate output tables under the
 /// in-place handoff (level 3 then reads them as usual).
 pub(crate) fn tl2_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TL2").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4753,8 +4772,7 @@ pub(crate) fn tl2_route_ok(n: usize) -> bool {
 }
 
 pub(crate) fn tl3_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SC_TL3").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4959,14 +4977,12 @@ pub(crate) fn fold3_oct_b7_route_ok(n: usize) -> bool {
 /// `FLOCK_NO_ZC_B7=1` keeps the rounds 3+4+5 pass's B table in the full
 /// eight-ZMM octet layout (its four static lanes per block stored and read).
 pub(crate) fn z3_a31_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_Z3_A31").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub(crate) fn b7_tables_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_B7").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -9121,7 +9137,6 @@ fn r2vec_add(_a: R2Vec, _b: R2Vec) -> R2Vec {}
 /// Round two's claimer-level vector sums (`FLOCK_NO_ZC_R2_VEC_SUMS` restores
 /// the per-chunk lane sums and scalar `eq_hi` products).
 fn r2_vec_sums_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R2_VEC_SUMS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }

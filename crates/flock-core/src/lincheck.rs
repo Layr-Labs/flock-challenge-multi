@@ -197,6 +197,12 @@ pub trait LincheckCircuit: Sync {
     fn root_fold_plan(&self) -> Option<&'static LinearFoldPlan> {
         None
     }
+
+    /// Optional circuit-specific evaluator of the same plan. Input is in
+    /// sorted root order, with possible trailing padding from the fold.
+    fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
+        None
+    }
 }
 
 /// XOR circuit over original witness columns: leaves 0..k, zero k, then
@@ -349,8 +355,7 @@ impl CompactSched {
 /// table entry the reconstruct reads is written first either way, so the
 /// output is bit-identical.
 fn sl1_rc_warm_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_SL1_RC_WARM").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -462,14 +467,12 @@ pub(crate) fn sl1_rc_warm_run() {
 }
 
 fn sl1_join_swap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_JOINSWAP").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn rc_compact_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT1_RC_COMPACT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -554,14 +557,12 @@ impl LevelSched {
 }
 
 fn hot1_rc_rerun() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_HOT1_RC_RERUN").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
 fn level_sched_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_LEVEL_SCHED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -767,6 +768,7 @@ pub use root_tile_cache::RootTileCache as WitnessRootTiles;
 pub use root_tile_cache::{WitnessTileView, RootPairGenerator, SHIFT_FREE_BLOCKS};
 
 pub struct RootFoldSource {
+    reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
     plan: &'static LinearFoldPlan,
     source: RootFoldStorage,
     k_log: usize,
@@ -794,6 +796,14 @@ enum RootFoldStorage {
 }
 
 impl RootFoldSource {
+    pub(crate) fn help_round_one(&self) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw",
+            target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
+        if let Some(tiles) = self.witness_root_tiles() {
+            tiles.help_round_one();
+        }
+    }
+
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -880,6 +890,13 @@ impl RootFoldSource {
     }
 
     pub fn new(z: &[F128], k_log: usize, plan: &'static LinearFoldPlan) -> Self {
+        Self::with_reconstruct(z, k_log, plan, None)
+    }
+
+    pub fn with_reconstruct(
+        z: &[F128], k_log: usize, plan: &'static LinearFoldPlan,
+        reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
+    ) -> Self {
         use rayon::prelude::*;
         let k = 1usize << k_log;
         let stride = k / 128;
@@ -903,6 +920,7 @@ impl RootFoldSource {
             if let Some(splice) = splice {
                 return Self {
                     plan,
+                    reconstruct,
                     source: RootFoldStorage::Splice(splice),
                     k_log,
                     #[cfg(all(
@@ -968,6 +986,7 @@ impl RootFoldSource {
         });
         Self {
             plan,
+            reconstruct,
             source: RootFoldStorage::Packed(packed),
             k_log,
             #[cfg(all(
@@ -1108,7 +1127,10 @@ impl RootFoldSource {
         // the table slot is filled on the reconstructing thread either way.
         sl1_rc_warm_run();
         crate::rstrace::ev("rf:recon0", self.plan.children.len() as u32);
-        let r = self.plan.reconstruct(&folded, k);
+        let r = match self.reconstruct {
+            Some(reconstruct) => reconstruct(&folded),
+            None => self.plan.reconstruct(&folded, k),
+        };
         crate::rstrace::ev("rf:end", 0);
         if hot1_rc_rerun() {
             // Lane hot1 timing experiment (proof unchanged): the same reconstruct twice more, caches now warm.
@@ -1155,8 +1177,7 @@ impl RootSplicePlan {
     /// process here; the clone is the same value. `FLOCK_NO_RU_SPLICE_CACHE=1`
     /// rebuilds it per call.
     fn cached(plan: &LinearFoldPlan, k: usize) -> Option<Self> {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RU_SPLICE_CACHE").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         let build = || {
             assert!(plan.roots.windows(2).all(|w| w[0] < w[1]));
             Self::new(plan, k)
@@ -1593,8 +1614,7 @@ pub struct CscCircuit {
 /// `FLOCK_NO_LC_CSC_U16=1` restores the 32-bit CSC row-index arrays in
 /// [`CscCircuit`] (exact A/B control: same sums, twice the index bytes).
 fn csc_u16_rows_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_CSC_U16").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2570,8 +2590,7 @@ fn partial_fold_packed_z_block_major_factorized_padded_with_top_bind(
 /// stripe. Default: two 4-lane `ghash_mul_x4` products. Same 8 field
 /// elements; F128 multiply is the canonical mod-p product either way.
 fn lc_eq8_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_EQ8_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2771,8 +2790,7 @@ pub(crate) fn fold_block_major_one_shot_bind_top(
 /// `FLOCK_NO_LC_ONE_ROWS_EQ8_X4=1` restores the ranked one-row identity-C
 /// fold's eight scalar `eq_lo * eq_hi` products per stripe. Read once.
 fn lc_one_rows_eq8_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ONE_ROWS_EQ8_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2843,8 +2861,7 @@ pub(crate) fn fold_block_major_one_shot_bind_top_ranked_one_rows(
     target_feature = "avx512bw"
 ))]
 fn lincheck_nibble_fold_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_NIBBLE_FOLD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2873,8 +2890,7 @@ fn block_major_gfni_enabled() -> bool {
     if BM_GFNI_FORCED_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_BM_GFNI").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2891,8 +2907,7 @@ fn block_major_gfni_enabled() -> bool {
 /// then serves every chunk). Resolved once per process.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 fn lc_gather4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_GATHER4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2902,14 +2917,12 @@ fn lc_gather4_enabled() -> bool {
 /// `FLOCK_NO_LC_COMB_ZFOLD_JOIN=1` runs the comb build before the z fold
 /// (same values, same transcript order) instead of beside it.
 fn lc_comb_zfold_join_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_COMB_ZFOLD_JOIN").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn lc_alpha_overlap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ALPHA_OVERLAP").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2929,8 +2942,7 @@ const LC_ZFOLD_PF_CHUNKS: usize = 4;
 /// effect, so the folded values are bit-identical either way.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 fn lc_zfold_pf_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ZFOLD_PF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2940,8 +2952,7 @@ fn lc_zfold_pf_enabled() -> bool {
 /// architectural effect, so the folded values are identical either way.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 fn lc_zfold_pf_near_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ZFOLD_PF_NEAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2953,8 +2964,7 @@ fn lc_zfold_pf_near_enabled() -> bool {
 /// no architectural effect, so the folded values are identical either way.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512vbmi"))]
 fn lc_zfold_pf_spread_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ZFOLD_PF_SPREAD").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3005,8 +3015,7 @@ unsafe fn lc_prefetch_rows16(base: *const F128, chunks_per_block: usize, ranked:
 
 #[allow(dead_code)] // Retained same-binary rollback selector.
 fn lc_gather_tr_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_GATHER_TR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3043,16 +3052,14 @@ fn lincheck_gt_fuse_enabled() -> bool {
 /// `FLOCK_NO_LC_DYNAMIC_TILES=1` restores the fixed contiguous tile range
 /// per worker in the block-major sweep (exact A/B control).
 fn dynamic_tiles_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_DYNAMIC_TILES").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 /// `FLOCK_NO_LC_REDUCE_SINGLE_PASS=1` restores the per-worker sequence of
 /// rayon reductions of the block-major partials (exact A/B control).
 fn reduce_single_pass_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_REDUCE_SINGLE_PASS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3066,8 +3073,7 @@ fn reduce_single_pass_enabled() -> bool {
 /// witness sweep. Pure instrumentation: the folded values are identical
 /// either way.
 fn fold_untimed_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_FOLD_UNTIMED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3077,8 +3083,7 @@ fn fold_untimed_enabled() -> bool {
 /// restores the incumbent GPR transpose. Same bytes either way.
 #[allow(dead_code)]
 fn lc_plane_f128_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_PLANE_F128").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3086,8 +3091,7 @@ fn lc_plane_f128_enabled() -> bool {
 /// the ranked identity-C one-row epilogue. Default uses [`add_scaled`] on
 /// the two live ranges (zero dest ⇒ `scale * src`). Ranked env is cleared.
 fn lc_one_scale_vec_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ONE_SCALE").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -4877,8 +4881,7 @@ fn gl1_lc_team_min() -> usize {
 const GL1_LC_CHUNKS: usize = 64;
 
 fn lc_capture_move_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_CAPTURE_MOVE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -5634,8 +5637,7 @@ fn prove_padded_inner<Ch: Challenger>(
     // Lane gl1 (`FLOCK_NO_GL1_EQIN_LATE`): only the comb fold reads
     // `eq_inner`; build it inside that closure so the pool-wide z fold (the
     // critical arm of the join below) starts 0.02 ms earlier. Same table.
-    static GL1_EQIN_LATE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_EQIN_LATE").is_none());
+    static GL1_EQIN_LATE: crate::KFlag = crate::KFlag(true);
     let eq_inner_early =
         (!*GL1_EQIN_LATE).then(|| build_quirky_eq_table(x_ab.z_skip, &x_ab.x_inner_rest, k_skip));
     crate::rstrace::ev("lc:eqin", 0);

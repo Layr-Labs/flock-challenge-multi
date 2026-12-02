@@ -77,8 +77,7 @@ pub(crate) fn fold_pairs(src: &[F128], base: usize, dst: &mut [F128], r: F128) {
 /// longer applies on Sapphire Rapids.
 #[allow(dead_code)] // Retained same-binary rollback selector.
 fn fold8_bind_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_FOLD8_BIND_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

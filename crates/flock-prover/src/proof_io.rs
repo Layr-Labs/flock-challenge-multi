@@ -342,8 +342,7 @@ pub(crate) enum StashDone {
 /// (~0.036 ms between lincheck and the ring switch). Queue the same job on
 /// the global pool instead: an idle worker runs it on its own CPU.
 fn sl1_stash_rayon_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_STASH_RAYON").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -376,8 +375,7 @@ impl StashDone {
 /// `FLOCK_NO_STASH_HELPER=1` restores one detached thread per prove for the
 /// publish-prefix pre-encode. Read once per process.
 fn stash_helper_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_STASH_HELPER").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

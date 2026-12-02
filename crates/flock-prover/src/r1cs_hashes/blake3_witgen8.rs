@@ -143,8 +143,7 @@ struct PreparedInputs {
 /// shape assumptions above are the ones already asserted for it.
 #[inline(always)]
 pub(crate) fn ey_dead_w31_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EY_DEAD_W31").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -360,8 +359,7 @@ unsafe fn widen_off_line(v: __m512i, op: *mut u16) {
 pub(crate) fn widen_maddubs_enabled() -> bool {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
     {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WIDEN_MADDUBS").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
@@ -715,8 +713,7 @@ pub(crate) struct OctaBStage(pub(crate) core::mem::MaybeUninit<[u8; 576]>);
 /// `FLOCK_NO_OCTA_AB=1` restores canonical packed a/b rows. Default ON; the
 /// ranked worker's cleared environment never disables it.
 pub(crate) fn octa_ab_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OCTA_AB").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -744,9 +741,7 @@ unsafe fn ranked_dense_rows_and_offsets_rollback<const P: bool>(
 pub(crate) fn ranked_direct_dense_publish_enabled() -> bool {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
     {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_WITGEN_RANKED_DIRECT_PUBLISH").is_none()
-        });
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
@@ -762,9 +757,7 @@ pub(crate) fn ranked_direct_dense_publish_enabled() -> bool {
 pub(crate) fn ranked_direct_dense_inline_enabled() -> bool {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
     {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_WITGEN_RANKED_DIRECT_INLINE").is_none()
-        });
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]
@@ -2223,8 +2216,7 @@ pub(crate) const fn tc2_octa_row(b: usize) -> usize {
     debug_assert!(b & 1024 == 0);
     (b & !2048) | ((b >> 1) & 1024)
 }
-pub(crate) static SB1_DEFER_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SB1_DEFER").is_none());
+pub(crate) static SB1_DEFER_ON: crate::KFlag = crate::KFlag(true);
 /// Stream one pending ab_inner line `j` (caller checked `live`).
 #[cfg(target_feature = "avx512f")]
 #[inline(always)]
@@ -2553,11 +2545,27 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
     #[inline(always)]
     unsafe fn publish_octa_dense<const BLK: usize>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+        unsafe { self.publish_octa_dense_impl::<BLK, true>(j, zv, av, br, rw, stage) }
+    }
+
+    /// [`Self::publish_octa_dense`] without the z line (already published by
+    /// [`Self::publish_octa_z_only`]); every other store is identical.
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    unsafe fn publish_octa_dense_noz<const BLK: usize>(&self, j: usize, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
+        unsafe { self.publish_octa_dense_impl::<BLK, false>(j, _mm512_setzero_si512(), av, br, rw, stage) }
+    }
+
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    unsafe fn publish_octa_dense_impl<const BLK: usize, const Z: bool>(&self, j: usize, zv: __m512i, av: __m512i, br: *const V8, rw: usize, stage: *mut u8) {
         use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
         unsafe {
             debug_assert!(self.octa);
-            let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
-            self.publish_z(j, self.z.add(o), zv);
+            if Z {
+                let o = compression_lane_offset(j, self.cross_quarter) * U32_PER_BLOCK;
+                self.publish_z(j, self.z.add(o), zv);
+            }
             stream_ranked_line(self.a.add(16 * j), av);
             let win = BLK.wrapping_sub(2) % 28;
             let d = B_GROUPS[win][j];
@@ -2684,9 +2692,7 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
 pub(crate) fn ranked_static01_direct_enabled() -> bool {
     #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw"))]
     {
-        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_WITGEN_STATIC01_DIRECT").is_none()
-        });
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     #[cfg(not(all(target_feature = "avx512f", target_feature = "avx512bw")))]

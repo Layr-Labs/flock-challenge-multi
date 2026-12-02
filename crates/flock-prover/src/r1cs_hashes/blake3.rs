@@ -116,8 +116,7 @@ pub const K_SKIP: usize = 6;
 
 #[inline]
 fn witgen_urm_share_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_URM_SHARE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1084,8 +1083,7 @@ fn linear_fold_enabled() -> bool {
 /// the ranked runner calls `env_clear()`, so the compiled-in default is what
 /// ships.
 fn lc_adjoint_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ADJOINT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1100,8 +1098,7 @@ fn lc_adjoint_enabled() -> bool {
 ))]
 #[inline]
 fn lc_adj_cz_aggregate_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ADJ_CZ_AGG").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1117,8 +1114,7 @@ fn lc_adj_cz_aggregate_enabled() -> bool {
 ))]
 #[inline]
 fn lc_adj_scalar_a_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_ADJ_SCALAR_A").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1412,6 +1408,73 @@ unsafe fn inject_alpha_e_x4(
     }
 }
 
+// Apply the linear wire identities directly to entire words of folded bits.
+// Every ADD's folded carry-in at bit i is the XOR of carry_aux[0..i].
+// The two consecutive ADDs producing A1 (and A2) only need the XOR of
+// their two prefixes. No multiplication of folded wire values is involved.
+fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
+    type Word = [F128; WORD_BITS];
+    const CARRIES: usize = ADDS_PER_G * CARRY_BITS_PER_ADD;
+    const HEAD: usize = GS_BASE - SLOT_BITS;
+    let mut z = vec![F128::ZERO; K];
+    z[..OUT_LO_BASE].copy_from_slice(&roots[..OUT_LO_BASE]);
+    z[Z_CONST_POS..GS_BASE].copy_from_slice(&roots[OUT_LO_BASE..HEAD]);
+    let word = |col: usize| -> Word { z[col..col + WORD_BITS].try_into().unwrap() };
+    let cv: [Word; 8] = std::array::from_fn(|w| word(cv_bit(w, 0)));
+    let msg: [Word; 16] = std::array::from_fn(|w| word(m_bit(w, 0)));
+    let mut state = [[F128::ZERO; WORD_BITS]; 16];
+    state[..8].copy_from_slice(&cv);
+    for i in 0..4 {
+        state[8 + i] = std::array::from_fn(|j| {
+            if BLAKE3_IV[i] >> j & 1 == 1 { z[Z_CONST_POS] } else { F128::ZERO }
+        });
+        state[12 + i] = word(T_LO_BASE + i * WORD_BITS);
+    }
+
+    static MSG: std::sync::LazyLock<[[[usize; 2]; N_G_PER_ROUND]; N_ROUNDS]> =
+        std::sync::LazyLock::new(per_round_msg_idx);
+    for g in 0..N_G {
+        let [la, lb, lc, ld] = G_LANES[g % N_G_PER_ROUND];
+        let [mx, my] = MSG[g / N_G_PER_ROUND][g % N_G_PER_ROUND];
+        let base = g_add_carry_bit(g, 0, 0);
+        let carry = &roots[HEAD + g * CARRIES..HEAD + (g + 1) * CARRIES];
+        z[base..base + CARRIES].copy_from_slice(carry);
+        let mut prefix = [[F128::ZERO; WORD_BITS]; 4];
+        for i in 0..CARRY_BITS_PER_ADD {
+            let at = |add: usize| carry[add * CARRY_BITS_PER_ADD + i];
+            prefix[0][i + 1] = prefix[0][i] + at(ADD_TMP0) + at(ADD_A1);
+            prefix[1][i + 1] = prefix[1][i] + at(ADD_C1);
+            prefix[2][i + 1] = prefix[2][i] + at(ADD_TMP1) + at(ADD_A2);
+            prefix[3][i + 1] = prefix[3][i] + at(ADD_C2);
+        }
+        let [pa, pc, qa, qc] = prefix;
+        let a1: Word = std::array::from_fn(|i| state[la][i] + state[lb][i] + msg[mx][i] + pa[i]);
+        let rotated = |x: &Word, y: &Word, by: usize| -> Word {
+            std::array::from_fn(|i| { let j = (i + by) % WORD_BITS; x[j] + y[j] })
+        };
+        let d1 = rotated(&state[ld], &a1, 16);
+        let c1: Word = std::array::from_fn(|i| state[lc][i] + d1[i] + pc[i]);
+        let b1 = rotated(&state[lb], &c1, 12);
+        let a2: Word = std::array::from_fn(|i| a1[i] + b1[i] + msg[my][i] + qa[i]);
+        let d2 = rotated(&d1, &a2, 8);
+        let c2: Word = std::array::from_fn(|i| c1[i] + d2[i] + qc[i]);
+        let b2 = rotated(&b1, &c2, 7);
+        z[base + CARRIES..base + CARRIES + WORD_BITS].copy_from_slice(&b2);
+        z[base + CARRIES + WORD_BITS..base + G_STRIDE].copy_from_slice(&d2);
+        state[la] = a2;
+        state[lb] = b2;
+        state[lc] = c2;
+        state[ld] = d2;
+    }
+    for w in 0..8 {
+        for i in 0..WORD_BITS {
+            z[out_lo_bit(w, i)] = state[w][i] + state[w + 8][i];
+            z[out_hi_bit(w, i)] = state[w + 8][i] + cv[w][i];
+        }
+    }
+    z
+}
+
 impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
     fn n_cols(&self) -> usize {
         K
@@ -1427,6 +1490,13 @@ impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
                 .linear_fold
                 .get_or_init(|| BLAKE3_ADJOINT_PLAN.linear_fold_plan())
         })
+    }
+
+    fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            cfg!(target_arch = "x86_64") && std::env::var_os("FLOCK_NO_OVL_WORDS").is_none()
+        );
+        (*ENABLED).then_some(reconstruct_folded_blake3)
     }
 
     fn fold_alpha_batched(&self, alpha: F128, eq_inner: &[F128]) -> Vec<F128> {
@@ -2338,8 +2408,7 @@ fn generate_witness_with_optional_commit_from(
 fn live_witgen_simd_enabled() -> bool {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_LIVE_SIMD").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
@@ -2796,8 +2865,7 @@ impl Iterator for OctaOrder<'_> {
 /// default: one process-lifetime vector with epoch-tagged counters. Read once.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
 fn gl2_octa_epoch_claims(groups: usize) -> Option<(&'static [OctaClaim], usize)> {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_OCTA_EPOCH").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     static CLAIMS: std::sync::OnceLock<Box<[OctaClaim]>> = std::sync::OnceLock::new();
     static EPOCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     if !*ON || groups != 1024 {
@@ -2812,8 +2880,7 @@ fn gl2_octa_epoch_claims(groups: usize) -> Option<(&'static [OctaClaim], usize)>
 /// same binary. Read once per process.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
 fn witness_octa_claim_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITNESS_OCTA_CLAIM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2853,8 +2920,7 @@ impl SharedRankedClosedWindowPreps {
         plan: flock_core::zerocheck::univariate_skip_optimized::Round1AbWindowPlan,
         align_class: (bool, usize),
     ) -> Self {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_PREPS").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         static CACHE: std::sync::Mutex<Vec<(usize, bool, usize, usize)>> = std::sync::Mutex::new(Vec::new());
         let shared = core::ptr::eq(inv_table, flock_core::zerocheck::shared_urm_inv_table());
         if !*ON || !shared {
@@ -3044,8 +3110,7 @@ mod octa_scratch {
     /// Diagnostic only (`FLOCK_OCTA_NO_REPAIR=1`): skip the repair, to show
     /// that a canonical pass after an octa-major one needs it.
     fn repair_off() -> bool {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_OCTA_NO_REPAIR").is_some());
+        static OFF: crate::KFlag = crate::KFlag(false);
         *OFF
     }
 
@@ -4045,8 +4110,7 @@ pub(crate) mod witgen_simd {
     /// buffer (exact same-binary A/B); the ranked worker's cleared env never
     /// sets it. A token miss independently falls back to full writes.
     pub(crate) fn const_elide_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_SCRATCH_CONST_ELIDE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4054,8 +4118,7 @@ pub(crate) mod witgen_simd {
     /// builder's z dump (exact same-binary A/B). Orthogonal to the elide and
     /// ab_inner switches.
     pub(crate) fn witgen_z_nt_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_Z_NT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4071,8 +4134,7 @@ pub(crate) mod witgen_simd {
     /// projection re-reads a/b and the skipped lines go cold (the measured
     /// +1 ms that closed this lane the first time).
     pub(crate) fn witgen_ab_const_elide_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_AB_CONST_ELIDE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4084,8 +4146,7 @@ pub(crate) mod witgen_simd {
     /// windows — deleting a/b's write-allocate RFO traffic. Orthogonal to the
     /// z, ab_inner and elide switches.
     pub(crate) fn witgen_ab_nt_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_AB_NT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4098,14 +4159,12 @@ pub(crate) mod witgen_simd {
     /// Same ab_inner bytes either way; only meaningful under
     /// `witgen_ab_nt_enabled`.
     pub(crate) fn witgen_ab_winstream_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_AB_WINSTREAM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
     pub(crate) fn enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_SIMD").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4114,16 +4173,14 @@ pub(crate) mod witgen_simd {
         // published profiles measured NT witness publishes as a loss on
         // Sapphire Rapids, so the default matches the scalar driver's plain
         // stores. `FLOCK_WITGEN_SIMD_NT=1` enables the NT drains for A/B.
-        static NT: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_WITGEN_SIMD_NT").is_some());
+        static NT: crate::KFlag = crate::KFlag(false);
         *NT
     }
 
     // Retained as the scalar/NEON rollback selector oracle.
     #[allow(dead_code)]
     fn z_nt_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_Z_NT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -5205,8 +5262,7 @@ impl Blake3Setup {
         // hasher allocation and the domain absorbs.
         static SPARE: std::sync::Mutex<Option<crate::challenger::FsChallenger>> =
             std::sync::Mutex::new(None);
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_CHAL").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         let mut challenger = if *ON {
             SPARE.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_else(fresh)
         } else {

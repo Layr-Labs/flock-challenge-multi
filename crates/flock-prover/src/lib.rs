@@ -64,3 +64,17 @@ static EY_V_ROLL_2491_STACK: [u8; 2491] = [0u8; 2491];
 /// Layout probe: a used static of fixed size.
 #[used]
 static EY_PROBE_1861_REDRAW_1: [u8; 1861] = [0u8; 1861];
+
+#[doc(hidden)]
+pub struct KFlag(pub bool);
+impl core::ops::Deref for KFlag {
+    type Target = bool;
+    #[inline(always)]
+    fn deref(&self) -> &bool {
+        &self.0
+    }
+}
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_3571_50: [u8; 3571] = [0u8; 3571];

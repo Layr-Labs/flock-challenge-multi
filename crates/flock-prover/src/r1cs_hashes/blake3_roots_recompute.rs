@@ -425,8 +425,7 @@ fn roots_only_timing() {
 }
 
 pub(crate) fn enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROOT_RECOMPUTE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -521,7 +520,7 @@ mod prepare16_fused;
 #[inline(always)]
 unsafe fn prepare16_raw(init:u64,base:usize)->Prepared16 {
     #[cfg(target_feature="avx512dq")]
-    {unsafe {prepare16_fused::prepare(init,base)}}
+    {unsafe {prepare16_fused::prepare::<true>(init,base)}}
     #[cfg(not(target_feature="avx512dq"))]
     {unsafe {prepare16_legacy(init,base)}}
 }
@@ -1359,8 +1358,7 @@ pub(crate) unsafe fn generate_tile16_inline(init: u64, tile: usize, out: *mut u8
 const SF_BLOCKS: usize = flock_core::lincheck::SHIFT_FREE_BLOCKS;
 
 pub(crate) fn shift_free_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROOT_SHIFT_FREE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1735,12 +1733,9 @@ pub(crate) fn selected_generator() -> Option<(
     if !enabled() || !direct_plan_valid() {
         return None;
     }
-    static EIGHT: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ROOT_RECOMPUTE8").is_some());
-    static REUSE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROOT_PAIR_REUSE").is_none());
-    static INLINE:std::sync::LazyLock<bool>=std::sync::LazyLock::new(||
-        std::env::var_os("FLOCK_NO_ROOT_INLINE_PREP").is_none());
+    static EIGHT: crate::KFlag = crate::KFlag(false);
+    static REUSE: crate::KFlag = crate::KFlag(true);
+    static INLINE: crate::KFlag = crate::KFlag(true);
     if *EIGHT {
         Some((generate_tile, None))
     } else {
