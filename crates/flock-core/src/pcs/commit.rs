@@ -164,6 +164,7 @@ impl Drop for ProverData {
     fn drop(&mut self) {
         // The buffer leaves this commitment: forget its row layout.
         crate::ntt::additive_ntt_f128::note_l0_layout(self.codeword.as_ptr(), self.codeword.len(), false);
+        crate::ntt::additive_ntt_f128::note_l0_oop_release(self.codeword.as_ptr());
         crate::scratch::give_f128(std::mem::take(&mut self.codeword));
         give_tree(std::mem::take(&mut self.merkle_tree));
     }
@@ -422,6 +423,9 @@ fn finalize_cpu_commit(
     let t_ntt = std::time::Instant::now();
     // `encode` reports whether the codeword rows were stored page-blocked;
     // the hashing callback below sees logical leaf ranges either way.
+    // Ranked shape: the deep layers run in per-worker scratch and the codeword
+    // keeps the top-stage rows (readers recompute blocks; see `deep_oop`).
+    let oop_request = crate::ntt::additive_ntt_f128::DeepOopRequest::scope(ranked_l0_oop(params));
     let blocked = encode(
         &mut codeword,
         &|range, sub_data| {
@@ -629,6 +633,7 @@ fn finalize_cpu_commit(
             t_ntt.elapsed().as_secs_f64() * 1e3
         );
     }
+    drop(oop_request);
     crate::rstrace::ev("cm:encoded", 0);
     crate::ntt::additive_ntt_f128::note_l0_layout(codeword.as_ptr(), codeword.len(), blocked);
     let t_merkle = std::time::Instant::now();
@@ -694,6 +699,13 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
     } else {
         0
     }
+}
+
+/// The ranked L0 commit keeps the codeword at its top-stage values (the deep
+/// layers run in worker scratch): same shape gate as the Merkle cut, plus
+/// `FLOCK_NO_DEEP_OOP` (also checked by the encoder).
+fn ranked_l0_oop(params: &PcsParams) -> bool {
+    ranked_l0_merkle_cut_depth(params) != 0 && !crate::sl2_env_set!("FLOCK_NO_DEEP_OOP")
 }
 
 // ---------------------------------------------------------------------------

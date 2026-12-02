@@ -609,6 +609,9 @@ impl DeepSplitState {
 #[derive(Clone, Copy)]
 struct DeepBlock {
     lo: usize,
+    /// 0: the block is final rows of the codeword; `n > 0`: it sits in
+    /// out-of-place deep scratch buffer `n - 1` (see [`deep_oop`]).
+    buf: u32,
 }
 
 #[cfg(target_os = "linux")]
@@ -632,10 +635,44 @@ impl DeepBlock {
                 == base_addr
                     + codeword_row(range.start, blocked) * columns * core::mem::size_of::<F128>()
         {
-            Some(Self { lo: range.start })
+            Some(Self { lo: range.start, buf: 0 })
         } else {
             None
         }
+    }
+
+    /// As [`Self::from_finished`], for a block finished inside out-of-place
+    /// scratch buffer `buf_idx` (base address `buf_addr`, one sub-group of
+    /// `sub_rows` rows).
+    #[inline]
+    fn from_finished_in(
+        range: &core::ops::Range<usize>,
+        blk: &[F128],
+        buf_addr: usize,
+        buf_idx: usize,
+        columns: usize,
+        sub_rows: usize,
+    ) -> Option<Self> {
+        if range.end - range.start == Self::ROWS
+            && range.start.is_multiple_of(Self::ROWS)
+            && blk.len() == Self::ROWS * columns
+            && blk.as_ptr() as usize
+                == buf_addr + (range.start & (sub_rows - 1)) * columns * core::mem::size_of::<F128>()
+        {
+            Some(Self { lo: range.start, buf: buf_idx as u32 + 1 })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn pack(self) -> usize {
+        self.lo | (self.buf as usize) << 32
+    }
+
+    #[inline]
+    fn unpack(w: usize) -> Self {
+        Self { lo: w & 0xffff_ffff, buf: (w >> 32) as u32 }
     }
 }
 
@@ -686,7 +723,7 @@ impl DeepQueue {
         }
         // The release on head publishes both this atomic token and the
         // producer's completed writes to the corresponding codeword block.
-        self.slots[h % Self::CAP].store(b.lo, Ordering::Relaxed);
+        self.slots[h % Self::CAP].store(b.pack(), Ordering::Relaxed);
         self.head.store(h + 1, Ordering::Release);
         true
     }
@@ -700,7 +737,7 @@ impl DeepQueue {
         }
         // The release on head publishes both this atomic token and the
         // producer's completed writes to the corresponding codeword block.
-        self.slots[h % Self::CAP].store(b.lo, Ordering::Relaxed);
+        self.slots[h % Self::CAP].store(b.pack(), Ordering::Relaxed);
         self.head.store(h + 1, Ordering::Release);
         true
     }
@@ -716,7 +753,7 @@ impl DeepQueue {
             if self.head.load(Ordering::Acquire) <= t {
                 return None;
             }
-            let b = DeepBlock { lo: self.slots[t % Self::CAP].load(Ordering::Relaxed) };
+            let b = DeepBlock::unpack(self.slots[t % Self::CAP].load(Ordering::Relaxed));
             match self
                 .tail
                 .compare_exchange_weak(t, t + 1, Ordering::AcqRel, Ordering::Acquire)
@@ -735,7 +772,7 @@ impl DeepQueue {
         let t = self.tail.load(Ordering::Relaxed);
         loop {
             if self.head.load(Ordering::Acquire) > t {
-                let b = DeepBlock { lo: self.slots[t % Self::CAP].load(Ordering::Relaxed) };
+                let b = DeepBlock::unpack(self.slots[t % Self::CAP].load(Ordering::Relaxed));
                 self.tail.store(t + 1, Ordering::Release);
                 return Some(b);
             }
@@ -1157,6 +1194,10 @@ pub(crate) fn note_l0_layout(base: *const F128, len: usize, blocked: bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct L0Rows {
     blocked: bool,
+    /// The deep layers were never stored into the codeword (see
+    /// [`deep_oop`]): final rows are recomputed into a side arena on demand,
+    /// and [`Self::row`] / [`Self::data`] address that arena instead.
+    oop: bool,
 }
 
 impl L0Rows {
@@ -1164,7 +1205,13 @@ impl L0Rows {
     #[inline]
     pub(crate) fn of(codeword: &[F128]) -> Self {
         let base = BLOCKED_L0_BASE.load(std::sync::atomic::Ordering::Acquire);
-        Self { blocked: base != 0 && base == codeword.as_ptr() as usize && codeword.len() == 1 << 26 }
+        let oop = deep_oop::base() != 0
+            && deep_oop::base() == codeword.as_ptr() as usize
+            && codeword.len() == 1 << 26;
+        Self {
+            blocked: base != 0 && base == codeword.as_ptr() as usize && codeword.len() == 1 << 26,
+            oop,
+        }
     }
 
     #[inline]
@@ -1172,10 +1219,24 @@ impl L0Rows {
         self.blocked
     }
 
-    /// Physical row of logical position `p`.
+    /// Row of logical position `p` in the buffer [`Self::data`] returns
+    /// (computes the final 128-row block into the side arena if needed).
     #[inline]
     pub(crate) fn row(self, p: usize) -> usize {
+        if self.oop {
+            return deep_oop::row(p);
+        }
         codeword_row(p, self.blocked)
+    }
+
+    /// Buffer holding the FINAL rows of the committed codeword, indexed by
+    /// [`Self::row`]: `codeword` itself, or the out-of-place side arena.
+    ///
+    /// For the arena, only rows whose `row()` call returned are initialised;
+    /// callers must read nothing else.
+    #[inline]
+    pub(crate) fn data<'a>(self, codeword: &'a [F128]) -> &'a [F128] {
+        if self.oop { deep_oop::arena() } else { codeword }
     }
 
     /// Physical first row of the `len` logical rows starting at `p`, which
@@ -1185,6 +1246,349 @@ impl L0Rows {
     pub(crate) fn aligned_run(self, p: usize, len: usize) -> usize {
         assert!(len.is_power_of_two() && len <= 128 && p.is_multiple_of(len));
         self.row(p)
+    }
+}
+
+/// Request for the out-of-place deep stage of the next ranked-shape encode
+/// (set by the committer around its encode; see [`deep_oop`]).
+pub(crate) struct DeepOopRequest;
+
+impl DeepOopRequest {
+    pub(crate) fn scope(on: bool) -> DeepOopGuard {
+        deep_oop::REQUEST.store(on, std::sync::atomic::Ordering::Release);
+        DeepOopGuard
+    }
+}
+
+pub(crate) struct DeepOopGuard;
+
+impl Drop for DeepOopGuard {
+    fn drop(&mut self) {
+        deep_oop::REQUEST.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The committed codeword at `base` leaves the commitment: forget any
+/// out-of-place deep-stage state keyed to it.
+pub(crate) fn oop_want(p: usize) {
+    deep_oop::want(p);
+}
+
+/// Recompute the blocks the (sorted) query rows touch, in parallel.
+pub(crate) fn oop_prefetch(queries: &[usize]) {
+    deep_oop::prefetch(queries);
+}
+
+pub(crate) fn note_l0_oop_release(base: *const F128) {
+    deep_oop::release(base as usize);
+}
+
+/// Out-of-place deep stage (ranked 2^20 x 64-lane x 1 KiB codeword, natural
+/// row order).
+///
+/// The fused commit runs the eleven deep layers per 2048-row sub-group (2 MiB).
+/// In place, every finished block is written back to the 1 GiB codeword, which
+/// is then evicted dirty. Here each producer instead copies the sub-group's
+/// top-stage rows into a reusable L2-resident scratch, runs the identical deep
+/// kernels there, and hashes the finished blocks from the scratch; `data`
+/// keeps the post-top-stage values and is never written by the deep stage.
+///
+/// Every later reader of the codeword goes through [`L0Rows`]: a 128-row block
+/// is recomputed on demand (copy the sub-group's top rows, sweep 1 over all
+/// of it, the per-block pass for that block only: same kernels, same
+/// twiddles, so the same field values) into a compact side arena, once per
+/// block per proof. `FLOCK_NO_DEEP_OOP=1` restores the in-place stage.
+pub(crate) mod deep_oop {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    pub(super) static REQUEST: AtomicBool = AtomicBool::new(false);
+    /// Base address of the codeword whose deep stage is out of place, or 0.
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    /// Packed `odd_tail | raw7 << 8 | hint << 16` of the commit.
+    static PARAMS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) const NI: usize = 64;
+    pub(super) const SUB_ROWS: usize = 2048;
+    pub(super) const BLOCK_ROWS: usize = 128;
+    /// F128 elements in one sub-group / one block.
+    pub(super) const SUB_F128: usize = SUB_ROWS * NI;
+    const BLOCK_F128: usize = BLOCK_ROWS * NI;
+    const BLOCKS: usize = (1 << 20) / BLOCK_ROWS;
+    /// Arena capacity in blocks (virtual; only touched slots are resident).
+    /// The ranked opening reads at most 218 distinct blocks.
+    const SLOTS: usize = 2048;
+    const BUSY: u32 = 1 << 30;
+    const READY: u32 = 1 << 31;
+
+    #[inline]
+    pub(super) fn base() -> usize {
+        BASE.load(Ordering::Acquire)
+    }
+
+    /// Whether the committer asked for (and the environment allows) the
+    /// out-of-place stage.
+    pub(super) fn requested() -> bool {
+        REQUEST.load(Ordering::Acquire) && !crate::sl2_env_set!("FLOCK_NO_DEEP_OOP")
+    }
+
+    /// Page-aligned scratch / arena allocation, never freed (pooled).
+    fn alloc_pages(f128s: usize) -> *mut F128 {
+        let layout = std::alloc::Layout::from_size_align(f128s * core::mem::size_of::<F128>(), 4096).unwrap();
+        // SAFETY: non-zero size; contents are always written before read.
+        let p = unsafe { std::alloc::alloc(layout) } as *mut F128;
+        assert!(!p.is_null());
+        p
+    }
+
+    struct Side {
+        state: Vec<AtomicU32>,
+        /// Blocks some reader is known to need (set while queries are drawn).
+        want: Vec<AtomicBool>,
+        next: AtomicU32,
+        arena: usize,
+    }
+
+    static SIDE: LazyLock<Side> = LazyLock::new(|| Side {
+        state: (0..BLOCKS).map(|_| AtomicU32::new(0)).collect(),
+        want: (0..BLOCKS).map(|_| AtomicBool::new(false)).collect(),
+        next: AtomicU32::new(0),
+        arena: alloc_pages(SLOTS * BLOCK_F128) as usize,
+    });
+
+    static POOL: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    fn scratch_take() -> *mut F128 {
+        let got = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        got.map_or_else(|| alloc_pages(SUB_F128), |a| a as *mut F128)
+    }
+
+    fn scratch_give(p: *mut F128) {
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(p as usize);
+    }
+
+    /// `n` pooled sub-group scratch buffers, returned to the pool on drop.
+    pub(super) struct Scratches(Vec<usize>);
+
+    impl Scratches {
+        pub(super) fn take(n: usize) -> Self {
+            Self((0..n).map(|_| scratch_take() as usize).collect())
+        }
+        pub(super) fn addrs(&self) -> &[usize] {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratches {
+        fn drop(&mut self) {
+            for &a in &self.0 {
+                scratch_give(a as *mut F128);
+            }
+        }
+    }
+
+    /// Per-scratch count of finished-but-unhashed blocks (own cache line).
+    #[repr(align(64))]
+    pub(super) struct Pending(AtomicU32);
+
+    impl Pending {
+        pub(super) fn new() -> Self {
+            Self(AtomicU32::new(0))
+        }
+        /// Block until every block of the buffer's previous sub-group has
+        /// been hashed (or `gone` reports its consumer left).
+        pub(super) fn wait_idle(&self, gone: &AtomicBool) {
+            while self.0.load(Ordering::Acquire) != 0 && !gone.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        }
+        pub(super) fn arm(&self, blocks: u32) {
+            self.0.store(blocks, Ordering::Relaxed);
+        }
+        /// One block's leaf callback returned: its scratch rows are free.
+        pub(super) fn retire(&self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// The deep pass finished out of place: publish `data` as the source of
+    /// on-demand block recomputes and reset the side arena.
+    pub(super) fn activate(data: *const F128, odd_tail: usize, raw7: bool, hint: u8) {
+        let side = &*SIDE;
+        for s in &side.state {
+            s.store(0, Ordering::Relaxed);
+        }
+        for w in &side.want {
+            w.store(false, Ordering::Relaxed);
+        }
+        side.next.store(0, Ordering::Relaxed);
+        PARAMS.store(odd_tail | (raw7 as usize) << 8 | (hint as usize) << 16, Ordering::Relaxed);
+        BASE.store(data as usize, Ordering::Release);
+    }
+
+    pub(super) fn release(addr: usize) {
+        let _ = BASE.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The whole side arena. Slots are written exactly once, before the
+    /// `READY` release that publishes them; readers touch only ready slots.
+    pub(super) fn arena() -> &'static [F128] {
+        // SAFETY: SLOTS * BLOCK_F128 F128s were allocated at `arena`.
+        unsafe { core::slice::from_raw_parts(SIDE.arena as *const F128, SLOTS * BLOCK_F128) }
+    }
+
+    /// Arena row of logical position `p`, recomputing its block if no thread
+    /// has yet (other threads waiting on the block spin until it is ready).
+    pub(super) fn row(p: usize) -> usize {
+        let blk = p >> 7;
+        let st = &SIDE.state[blk];
+        let slot = loop {
+            let v = st.load(Ordering::Acquire);
+            if v & READY != 0 {
+                break (v & !READY) as usize;
+            }
+            if v == 0 && st.compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                compute_group(blk);
+                break (st.load(Ordering::Acquire) & !READY) as usize;
+            }
+            std::hint::spin_loop();
+        };
+        slot * BLOCK_ROWS + (p & (BLOCK_ROWS - 1))
+    }
+
+    /// Note that logical row `p` will be read (query draw): its block is then
+    /// finished together with any other wanted block of its sub-group.
+    #[inline]
+    pub(super) fn want(p: usize) {
+        if BASE.load(Ordering::Relaxed) != 0 {
+            SIDE.want[p >> 7].store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Recompute every block the sorted `queries` touch, in parallel, one
+    /// sweep 1 per sub-group, before any reader needs them.
+    pub(super) fn prefetch(queries: &[usize]) {
+        if BASE.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut subs: Vec<usize> = queries.iter().map(|&q| q >> 11).collect();
+        subs.dedup();
+        subs.sort_unstable();
+        subs.dedup();
+        for &q in queries {
+            SIDE.want[q >> 7].store(true, Ordering::Relaxed);
+        }
+        let one = |i: usize| {
+            let sub = subs[i];
+            for b in 0..16 {
+                let blk = sub * 16 + b;
+                if SIDE.want[blk].load(Ordering::Relaxed)
+                    && SIDE.state[blk].compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    compute_group(blk);
+                }
+            }
+        };
+        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            crate::flat_par::team_map_reduce(subs.len(), one, || (), |_, _| ());
+        } else {
+            use rayon::prelude::*;
+            (0..subs.len()).into_par_iter().for_each(one);
+        }
+    }
+
+    /// Copy `n` F128s with ordinary (cache-allocating) stores: the scratch must
+    /// stay cache resident for the sweeps that follow.
+    #[inline]
+    pub(super) unsafe fn copy_cached(src: *const F128, dst: *mut F128, n: usize) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use core::arch::x86_64::*;
+            if cfg!(target_feature = "avx512f") {
+                let (s, d) = (src as *const __m512i, dst as *mut __m512i);
+                for i in 0..n / 4 {
+                    _mm512_storeu_si512(d.add(i), _mm512_loadu_si512(s.add(i)));
+                }
+                return;
+            }
+        }
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, n) };
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    )))]
+    fn compute_group(_blk: usize) {
+        unreachable!("out-of-place deep stage is never activated on this target");
+    }
+
+    /// The caller holds block `blk` (state BUSY). Final rows of its sub-group
+    /// are built once in scratch (top-stage rows copied in, sweep 1), then the
+    /// per-block pass runs for `blk` and for every other wanted, unclaimed
+    /// block of the sub-group; each is copied into its arena slot and
+    /// published READY.
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    fn compute_group(blk: usize) {
+        static NTT: LazyLock<AdditiveNttF128> = LazyLock::new(|| AdditiveNttF128::standard(20));
+        const N_TOP: usize = 9;
+        const LOG_D: usize = 20;
+        let side = &*SIDE;
+        let sub = blk >> 4;
+        let params = PARAMS.load(Ordering::Relaxed);
+        let (odd_tail, raw7, hint) = (params & 0xff, params >> 8 & 1 != 0, (params >> 16) as u8);
+        let src = BASE.load(Ordering::Acquire) as *const F128;
+        let scratch = scratch_take();
+        let ntt = &*NTT;
+        // SAFETY: `src` is the live committed codeword (its owner outlives
+        // every reader); `scratch` is exclusively ours (SUB_F128 elements);
+        // each arena slot is exclusively ours until published.
+        unsafe {
+            copy_cached(src.add(sub * SUB_F128), scratch, SUB_F128);
+            let group_stride = SUB_ROWS >> 4;
+            if ntt.v2_sweep1_prepared(sub, N_TOP) {
+                ntt.v2_sweep1_rows_x86(
+                    sub, scratch, 0, group_stride, N_TOP, LOG_D, NI, odd_tail, hint, group_stride, raw7,
+                );
+            } else {
+                ntt.v2_deep_sweep1_x86(
+                    sub, scratch, N_TOP, LOG_D, NI, odd_tail, SUB_ROWS, hint, group_stride, raw7,
+                );
+            }
+            let mut finish = |b: usize| {
+                let st = &side.state[sub * 16 + b];
+                let slot = side.next.fetch_add(1, Ordering::Relaxed) as usize;
+                assert!(slot < SLOTS, "deep_oop arena exhausted");
+                ntt.v2_deep_block_x86(
+                    sub, b, scratch, &|_, _| {}, N_TOP, LOG_D, NI, odd_tail, raw7, SUB_ROWS, hint, BLOCK_ROWS,
+                );
+                copy_cached(
+                    scratch.add(b * BLOCK_F128),
+                    (side.arena as *mut F128).add(slot * BLOCK_F128),
+                    BLOCK_F128,
+                );
+                st.store(READY | slot as u32, Ordering::Release);
+            };
+            finish(blk & 15);
+            for b in 0..16 {
+                let o = sub * 16 + b;
+                if o != blk
+                    && side.want[o].load(Ordering::Relaxed)
+                    && side.state[o].compare_exchange(0, BUSY, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    finish(b);
+                }
+            }
+        }
+        scratch_give(scratch);
     }
 }
 
@@ -5468,10 +5872,12 @@ impl AdditiveNttF128 {
         let dsteal_done = &dsteal_done;
         // Word = sub << 16 | phase << 8 | next. Phase 0: sweep-1 row chunks
         // (DSTEAL_NCH of them); phase 1: the sixteen per-block passes.
+        // Bits 40.. carry the owner's out-of-place scratch index (0 in place).
         const DSTEAL_NCH: u64 = 8;
         const DSTEAL_BLK: u64 = 1 << 8;
+        const DSTEAL_BUF: u32 = 40;
         #[cfg(target_os = "linux")]
-        let dsteal_claim = |w: &std::sync::atomic::AtomicU64| -> Option<(usize, bool, usize)> {
+        let dsteal_claim = |w: &std::sync::atomic::AtomicU64| -> Option<(usize, bool, usize, usize)> {
             use std::sync::atomic::Ordering;
             let mut cur = w.load(Ordering::Acquire);
             loop {
@@ -5483,11 +5889,40 @@ impl AdditiveNttF128 {
                     return None;
                 }
                 match w.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return Some(((cur >> 16) as usize, blk, (cur & 0xff) as usize)),
+                    Ok(_) => return Some((((cur >> 16) & 0xff_ffff) as usize, blk, (cur & 0xff) as usize, (cur >> DSTEAL_BUF) as usize)),
                     Err(v) => cur = v,
                 }
             }
         };
+        // Out-of-place deep stage (see `deep_oop`): ranked natural-order
+        // shape only; the deep layers run in per-producer scratch and `data`
+        // keeps the top-stage rows.
+        #[cfg(target_os = "linux")]
+        let oop = cfg!(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))
+            && deep_oop::requested()
+            && !blocked
+            && split_claim.is_some()
+            && fuse_blocks
+            && seed_msg.is_some()
+            && seed_fits
+            && seed_sub.is_none()
+            && on_sub_done.is_some()
+            && log_d == 20
+            && num_ntts == deep_oop::NI
+            && n_top == 9
+            && sub_size_positions == deep_oop::SUB_ROWS
+            && n_total == 1 << 26;
+        // Four scratch buffers per producer (round robin: hashing may lag) and their unhashed-block counts.
+        #[cfg(target_os = "linux")]
+        let oop_scratch = deep_oop::Scratches::take(
+            if oop { split_claim.as_ref().map_or(0, |(p, _)| 4 * p.len()) } else { 0 },
+        );
+        #[cfg(target_os = "linux")]
+        let oop_bufs = oop_scratch.addrs();
+        #[cfg(target_os = "linux")]
+        let oop_pending: Vec<deep_oop::Pending> = (0..oop_bufs.len()).map(|_| deep_oop::Pending::new()).collect();
+        #[cfg(target_os = "linux")]
+        let oop_pending = &oop_pending;
         #[cfg(target_os = "linux")]
         let deep_role = |idx: usize| {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5560,12 +5995,20 @@ impl AdditiveNttF128 {
                 // before publishing it, and the release on the ring head /
                 // acquire in the claiming pop order those writes before
                 // this read.
-                let ptr = (deep_base_addr as *const F128)
-                    .wrapping_add(codeword_row(b.lo, blocked) * num_ntts);
+                let ptr = if b.buf != 0 {
+                    (oop_bufs[b.buf as usize - 1] as *const F128)
+                        .wrapping_add((b.lo & (sub_size_positions - 1)) * num_ntts)
+                } else {
+                    (deep_base_addr as *const F128).wrapping_add(codeword_row(b.lo, blocked) * num_ntts)
+                };
                 let blk = unsafe { std::slice::from_raw_parts(ptr, DeepBlock::ROWS * num_ntts) };
                 crate::rstrace::evd("hb:s", (b.lo / DeepBlock::ROWS) as u32);
                 cb(b.lo..b.lo + DeepBlock::ROWS, blk);
                 crate::rstrace::evd("hb:e", (b.lo / DeepBlock::ROWS) as u32);
+                if b.buf != 0 {
+                    // The leaf callback has read the block: its scratch rows are free.
+                    oop_pending[b.buf as usize - 1].retire();
+                }
             };
             // Shared drain: own ring first, then every other pair's, until
             // all producers are done and every ring is empty.
@@ -5581,8 +6024,12 @@ impl AdditiveNttF128 {
                         }
                     }
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-                    if let Some((ws, (i, blk, b))) = got {
-                        let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
+                    if let Some((ws, (i, blk, b, ob))) = got {
+                        let sp = if oop {
+                            oop_bufs[ob] as *mut F128
+                        } else {
+                            unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) }
+                        };
                         if blk {
                             crate::rstrace::evd("ds:steal", (i * 16 + b) as u32);
                             // SAFETY: block `b` of sub-group `i` was claimed by
@@ -5594,6 +6041,9 @@ impl AdditiveNttF128 {
                                     n_top, log_d, num_ntts, odd_tail, raw7_pack, sub_size_positions, hint,
                                     block_stride,
                                 );
+                            }
+                            if oop {
+                                oop_pending[ob].retire();
                             }
                         } else {
                             crate::rstrace::evd("ds:chunk", (i * 16 + b) as u32);
@@ -5631,9 +6081,20 @@ impl AdditiveNttF128 {
                 std::hint::spin_loop();
             };
             if producer {
+                // Scratch (+1) the current sub-group is finished in; 0 in place.
+                let cur_buf = std::sync::atomic::AtomicU32::new(0);
                 let enqueue = |range: core::ops::Range<usize>, blk: &[F128]| {
-                    let Some(b) = DeepBlock::from_finished(&range, blk, deep_base_addr, num_ntts, blocked) else {
+                    let ob = cur_buf.load(Ordering::Relaxed) as usize;
+                    let b = if ob != 0 {
+                        DeepBlock::from_finished_in(&range, blk, oop_bufs[ob - 1], ob - 1, num_ntts, sub_size_positions)
+                    } else {
+                        DeepBlock::from_finished(&range, blk, deep_base_addr, num_ntts, blocked)
+                    };
+                    let Some(b) = b else {
                         cb(range, blk);
+                        if ob != 0 {
+                            oop_pending[ob - 1].retire();
+                        }
                         return;
                     };
                     let queued = if share {
@@ -5643,27 +6104,60 @@ impl AdditiveNttF128 {
                     };
                     if !queued {
                         cb(range, blk);
+                        if ob != 0 {
+                            oop_pending[ob - 1].retire();
+                        }
                     }
                 };
+                let mut oop_parity = 0usize;
                 loop {
                     let i = next_sub.fetch_add(1, Ordering::Relaxed);
                     if i >= n_subs {
                         break;
                     }
                     crate::rstrace::evd("dp:claim", i as u32);
+                    // Out-of-place: take the next ping-pong scratch once every
+                    // block of its previous sub-group has been hashed, then
+                    // copy this sub-group's top-stage rows into it.
+                    let oop_ob = 4 * slot + (oop_parity & 3);
+                    let oop_sp: *mut F128 = if oop {
+                        oop_parity += 1;
+                        oop_pending[oop_ob].wait_idle(&q.gone);
+                        oop_pending[oop_ob].arm(16);
+                        let dst = oop_bufs[oop_ob] as *mut F128;
+                        // SAFETY: the sub-group's top rows are final (the
+                        // pass's barrier); `dst` is this worker's scratch,
+                        // idle per the wait above.
+                        unsafe {
+                            deep_oop::copy_cached(
+                                (deep_base_addr as *const F128).add(i * sub_bytes),
+                                dst,
+                                sub_bytes,
+                            );
+                        }
+                        cur_buf.store(oop_ob as u32 + 1, Ordering::Relaxed);
+                        dst
+                    } else {
+                        core::ptr::null_mut()
+                    };
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                     if dsteal != 0 && i + 2 * n_pairs >= n_subs {
                         use std::sync::atomic::Ordering;
                         let w = &dsteal_words[slot];
-                        let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
+                        let sp = if oop {
+                            oop_sp
+                        } else {
+                            unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) }
+                        };
+                        let wbuf = if oop { (oop_ob as u64) << DSTEAL_BUF } else { 0 };
                         // SAFETY: sub-group `i` is this worker's alone until
                         // the claim word below opens its rows / blocks.
                         if unsafe { self.v2_sweep1_prepared(i, n_top) } {
                             let per = (sub_size_positions >> 4) / DSTEAL_NCH as usize;
                             dsteal_done[slot].store(0, Ordering::Relaxed);
-                            w.store((i as u64) << 16, Ordering::Release);
+                            w.store((i as u64) << 16 | wbuf, Ordering::Release);
                             let mut mine = 0u32;
-                            while let Some((si, blk, c)) = dsteal_claim(w) {
+                            while let Some((si, blk, c, _)) = dsteal_claim(w) {
                                 debug_assert!(si == i && !blk);
                                 unsafe {
                                     self.v2_sweep1_rows_x86(i, sp, c * per, (c + 1) * per, n_top, log_d, num_ntts, odd_tail, hint, group_stride, raw7_pack);
@@ -5678,8 +6172,8 @@ impl AdditiveNttF128 {
                                 self.v2_deep_sweep1_x86(i, sp, n_top, log_d, num_ntts, odd_tail, sub_size_positions, hint, group_stride, raw7_pack);
                             }
                         }
-                        w.store((i as u64) << 16 | DSTEAL_BLK, Ordering::Release);
-                        while let Some((si, _, b)) = dsteal_claim(w) {
+                        w.store((i as u64) << 16 | DSTEAL_BLK | wbuf, Ordering::Release);
+                        while let Some((si, _, b, _)) = dsteal_claim(w) {
                             debug_assert_eq!(si, i);
                             // SAFETY: block `b` claimed exactly once.
                             unsafe {
@@ -5721,11 +6215,12 @@ impl AdditiveNttF128 {
                     // codeword.
                     let sub_data = unsafe {
                         std::slice::from_raw_parts_mut(
-                            (deep_base_addr as *mut F128).add(i * sub_bytes),
+                            if oop { oop_sp } else { (deep_base_addr as *mut F128).add(i * sub_bytes) },
                             sub_bytes,
                         )
                     };
                     if !deep_sub(i, sub_data, Some(&enqueue), hint) {
+                        debug_assert!(!oop, "out-of-place deep stage needs the fused block schedule");
                         enqueue(
                             i * sub_size_positions..(i + 1) * sub_size_positions,
                             sub_data,
@@ -5772,6 +6267,10 @@ impl AdditiveNttF128 {
                 if self.seed_top_fused8_pass(msg, data, num_ntts, log_d, odd_tail, after, blocked, raw7_pack) {
                     // The deep pass ran inside the same broadcast.
                     crate::gaptime::mark("ntt: deep pass done");
+                    #[cfg(target_os = "linux")]
+                    if oop {
+                        deep_oop::activate(data.as_ptr(), odd_tail, raw7_pack, deep_pf_hint());
+                    }
                     return blocked;
                 }
                 crate::gaptime::mark("ntt: seed+top fused pass done");
@@ -5929,6 +6428,9 @@ impl AdditiveNttF128 {
                 if split_claim.is_some() {
                     rayon::broadcast(|ctx| deep_role(ctx.index()));
                     crate::gaptime::mark("ntt: deep pass done");
+                    if oop {
+                        deep_oop::activate(data.as_ptr(), odd_tail, raw7_pack, deep_pf_hint());
+                    }
                     return blocked;
                 }
                 debug_assert!(!blocked);
@@ -7864,13 +8366,13 @@ mod tests {
         use std::sync::atomic::Ordering;
         for after_wrap in [false, true] {
             let q = DeepQueue::new();
-            assert!(q.try_push(DeepBlock { lo: 0 }, 8));
+            assert!(q.try_push(DeepBlock { lo: 0, buf: 0 }, 8));
             let stale = q.tail.load(Ordering::Acquire);
             assert!(q.head.load(Ordering::Acquire) > stale);
             let before = q.slots[stale % DeepQueue::CAP].load(Ordering::Relaxed);
             for i in 0..DeepQueue::CAP {
                 assert_eq!(q.try_pop().unwrap().lo, i * DeepBlock::ROWS);
-                assert!(q.try_push(DeepBlock { lo: (i + 1) * DeepBlock::ROWS }, 8));
+                assert!(q.try_push(DeepBlock { lo: (i + 1) * DeepBlock::ROWS, buf: 0 }, 8));
             }
             let copied = if after_wrap {
                 q.slots[stale % DeepQueue::CAP].load(Ordering::Relaxed)
@@ -7970,7 +8472,7 @@ mod tests {
                 let mut all_published = true;
                 for i in 0..N {
                     all_published &= queue.push(
-                        DeepBlock { lo: i * 2 },
+                        DeepBlock { lo: i * 2, buf: 0 },
                         DeepQueue::DEFAULT_DEPTH,
                     );
                 }
