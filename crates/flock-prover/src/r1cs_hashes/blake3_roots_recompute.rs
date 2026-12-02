@@ -521,7 +521,7 @@ mod prepare16_fused;
 #[inline(always)]
 unsafe fn prepare16_raw(init:u64,base:usize)->Prepared16 {
     #[cfg(target_feature="avx512dq")]
-    {unsafe {prepare16_fused::prepare(init,base)}}
+    {unsafe {prepare16_fused::prepare::<true>(init,base)}}
     #[cfg(not(target_feature="avx512dq"))]
     {unsafe {prepare16_legacy(init,base)}}
 }
