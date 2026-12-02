@@ -24,6 +24,7 @@ impl Drop for PooledStorage {
 }
 
 pub struct RootTileCache {
+    assist: FoldAssist,
     storage: PooledStorage,
     offset: usize,
     tiles: usize,
@@ -38,6 +39,42 @@ pub struct RootTileCache {
     pair_generator: Option<RootPairGenerator>,
     stage_generator: Option<unsafe fn(u64, usize, usize, *mut u8, *mut u8, *const u8)>,
     fold_generator: Option<unsafe fn(u64, usize, *mut u8)>,
+}
+
+/// A scoped offer on this proof's cache. A helper retains its read lock
+/// for the entire call; withdrawing the offer joins all such calls before
+/// the fold can reduce the planes or drop the captured references.
+#[derive(Default)]
+struct FoldAssist(std::sync::RwLock<Option<usize>>);
+
+impl FoldAssist {
+    fn run(&self) {
+        if let Ok(guard) = self.0.try_read() {
+            if let Some(addr) = *guard {
+                // SAFETY: offer's stack slot lives through withdrawal, which
+                // requires the exclusive lock. The closure itself is Sync.
+                unsafe { (&**(addr as *const &(dyn Fn() + Sync)))() };
+            }
+        }
+    }
+
+    fn offer(&self, helper: &(dyn Fn() + Sync), main: impl FnOnce()) {
+        struct Clear<'a>(&'a FoldAssist);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                *self.0.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            drop(guard);
+            return main();
+        }
+        *guard = Some(&helper as *const &(dyn Fn() + Sync) as usize);
+        let _clear = Clear(self);
+        drop(guard);
+        main();
+    }
 }
 
 pub const SHIFT_FREE_BLOCKS: usize = 13 + 3 * 56;
@@ -171,6 +208,7 @@ fn prepare(
     // write-before-read contract as any other global scratch buffer.
     (
         RootTileCache {
+            assist: FoldAssist::default(),
             storage,
             offset,
             tiles,
@@ -228,7 +266,7 @@ impl RootTileCache {
         let fields = tiles.checked_mul(blocks).unwrap().checked_mul(32).unwrap();
         let offset = storage.0.as_ptr().align_offset(64);
         assert!(offset <= 3 && offset.checked_add(fields).unwrap() <= storage.0.len());
-        Self { storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None }
+        Self { assist: FoldAssist::default(), storage, offset, tiles, blocks, word_major: true, fixed_roots: true, cross_quarter: false, z_elided: false, generator: None, pair_generator: None, stage_generator: None, fold_generator: None }
     }
 
     /// Exact ranked root tiles generated into consumer-local scratch.
@@ -246,6 +284,7 @@ impl RootTileCache {
         seed: u64, generate: unsafe fn(u64, usize, *mut u8), pair_generator: Option<RootPairGenerator>,
     ) -> Self {
         Self {
+            assist: FoldAssist::default(),
             storage: PooledStorage(Vec::new()), offset: 0, tiles: 4096,
             blocks: 176, word_major: true, fixed_roots: true,
             cross_quarter: true, z_elided: false, generator: Some((seed, generate)), pair_generator, stage_generator: None, fold_generator: None,
@@ -432,6 +471,10 @@ impl RootTileCache {
         }
     }
 
+    pub(crate) fn help_round_one(&self) {
+        self.assist.run();
+    }
+
     pub(super) fn can_fold_cross_quarter_x18(&self) -> bool {
         Self::batch_mode()
             && self.cross_quarter
@@ -544,9 +587,22 @@ impl RootTileCache {
             (Some(g), Some((seed, _))) => (SHIFT_FREE_BLOCKS, Some((seed, g))),
             _ => (self.blocks, self.generator),
         };
+        let dynamic = dynamic_tiles_enabled();
+        static ASSIST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var_os("FLOCK_NO_OVL_ASSIST").is_none()
+        );
+        let assist_slots = if *ASSIST && dynamic && shift_free && BATCH_WORD_TILES
+            && crate::smt_split::zc_r1_pools().is_some_and(|(_, c)| c.current_thread_index().is_some())
+        {
+            // Two retiring AB threads add at most two plane banks to the reduction.
+            2
+        } else {
+            0
+        };
+        let slots = workers + assist_slots;
         let stride = fold_blocks * 1024;
         #[cfg(not(test))]
-        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride);
+        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(slots * stride);
         // The ranked prover's global recycler aligns allocations >=32 KiB to
         // 64 bytes. Core-only test binaries use System instead, so emulate that
         // alignment for the complete-reader premise rather than timing extra
@@ -554,21 +610,20 @@ impl RootTileCache {
         // separately exercises unaligned raw buffers.
         #[cfg(test)]
         let mut plane_storage =
-            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride + 63);
+            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(slots * stride + 63);
         #[cfg(test)]
         let plane_offset = plane_storage.as_ptr().align_offset(64);
         #[cfg(test)]
-        let mut planes = &mut plane_storage[plane_offset..plane_offset + workers * stride];
+        let mut planes = &mut plane_storage[plane_offset..plane_offset + slots * stride];
         let mut active_arr = [0u8; 64];
         let mut active_vec = Vec::new();
-        let active: &mut [u8] = if workers <= 64 {
-            &mut active_arr[..workers]
+        let active: &mut [u8] = if slots <= 64 {
+            &mut active_arr[..slots]
         } else {
-            active_vec.resize(workers, 0);
+            active_vec.resize(slots, 0);
             &mut active_vec
         };
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let dynamic = dynamic_tiles_enabled();
         crate::rstrace::ev("rf:par0", workers as u32);
         let run_worker = |worker: usize, dst: &mut [core::mem::MaybeUninit<u8>], active: &mut u8| {
                 crate::rstrace::evd("rf:w0", worker as u32);
@@ -753,28 +808,48 @@ impl RootTileCache {
         };
         static C4_FOLD_TEAM: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
-        if *C4_FOLD_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
-            let planes_addr = planes.as_mut_ptr() as usize;
-            let active_addr = active.as_mut_ptr() as usize;
-            crate::flat_par::team_map_reduce(
-                workers,
-                |worker| unsafe {
-                    let dst = core::slice::from_raw_parts_mut(
-                        (planes_addr as *mut core::mem::MaybeUninit<u8>).add(worker * stride),
-                        stride,
-                    );
-                    let act = &mut *(active_addr as *mut u8).add(worker);
-                    run_worker(worker, dst, act);
-                },
-                || (),
-                |_, _| (),
-            );
+        let main = |planes: &mut [core::mem::MaybeUninit<u8>], active: &mut [u8]| {
+            if *C4_FOLD_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+                let planes_addr = planes.as_mut_ptr() as usize;
+                let active_addr = active.as_mut_ptr() as usize;
+                crate::flat_par::team_map_reduce(
+                    workers,
+                    |worker| unsafe {
+                        let dst = core::slice::from_raw_parts_mut(
+                            (planes_addr as *mut core::mem::MaybeUninit<u8>).add(worker * stride),
+                            stride,
+                        );
+                        let act = &mut *(active_addr as *mut u8).add(worker);
+                        run_worker(worker, dst, act);
+                    },
+                    || (),
+                    |_, _| (),
+                );
+            } else {
+                planes
+                    .par_chunks_mut(stride)
+                    .zip(active.par_iter_mut())
+                    .enumerate()
+                    .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+            }
+        };
+        let (main_planes, extra_planes) = planes.split_at_mut(workers * stride);
+        let (main_active, extra_active) = active.split_at_mut(workers);
+        if assist_slots == 0 {
+            main(main_planes, main_active);
         } else {
-            planes
-                .par_chunks_mut(stride)
-                .zip(active.par_iter_mut())
-                .enumerate()
-                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+            let slots = std::sync::Mutex::new(
+                extra_planes.chunks_exact_mut(stride).zip(extra_active.iter_mut()).enumerate()
+            );
+            self.assist.offer(&|| {
+                if next.load(std::sync::atomic::Ordering::Relaxed) >= self.tiles {
+                    return;
+                }
+                let slot = slots.lock().unwrap().next();
+                if let Some((i, (dst, active))) = slot {
+                    run_worker(workers + i, dst, active);
+                }
+            }, || main(main_planes, main_active));
         }
         crate::rstrace::ev("rf:red0", 0);
         let active_workers: Vec<usize> = active
