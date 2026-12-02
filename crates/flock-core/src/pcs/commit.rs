@@ -687,10 +687,7 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
         && params.n_leaves() == (1 << 20)
         && params.leaf_size_bytes() == 1024
     {
-        // Retain level 3 and above (8 MiB instead of the 32 MiB level-1
-        // layer): the two lowest parent layers stay in each worker's scratch
-        // and are rebuilt from the codeword only for queried openings.
-        3
+        4
     } else {
         0
     }
