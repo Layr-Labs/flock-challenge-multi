@@ -781,21 +781,36 @@ pub mod r1_owner_awake {
         PREWAKE_ARRIVED.store(0, Ordering::Relaxed);
     }
 
-    /// One deep-pass worker has finished; the `at`-th arrival fires the pre-wake.
-    pub fn prewake_arrive(at: usize) {
-        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == at {
-            prewake();
-        }
+    pub fn async_prewake() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("FLOCK_NO_OVL_HANDOFF").is_none());
+        *ON
     }
 
-    fn prewake() {
+    /// The retiring deep worker can return from its broadcast as soon as
+    /// the two pool wakeups have been queued. Capture the epoch before
+    /// queueing so a delayed wakeup cannot hold a subsequent round.
+    pub fn prewake_arrive(at: usize) {
+        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 != at {
+            return;
+        }
         let Some((ab_pool, c_pool)) = crate::smt_split::zc_r1_pools() else {
             return;
         };
         let epoch = HOLD_EPOCH.load(Ordering::Acquire);
         PREWAKE_LIVE.store(true, Ordering::Release);
-        for pool in [ab_pool, c_pool] {
-            pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+        let wake = move || {
+            for pool in [ab_pool, c_pool] {
+                if HOLD_EPOCH.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+                pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+            }
+        };
+        if async_prewake() && crate::ranked_pool_built() {
+            rayon::spawn(wake);
+        } else {
+            wake();
         }
     }
 
@@ -1756,6 +1771,30 @@ macro_rules! sl2_env_set {
     }};
 }
 
+/// Pre-timer lane (`FLOCK_NO_PRETIMER`): like [`sl2_env_set!`] but gated on the
+/// pretimer switch. A per-site cached `var_os(name).is_some()` so the timed
+/// prove never walks the environment (CString alloc + environ scan + cold
+/// misses); the untimed warm-up proves populate every site.
+#[macro_export]
+macro_rules! pt_env_set {
+    ($name:expr) => {{
+        static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if $crate::pretimer_on() {
+            *C.get_or_init(|| std::env::var_os($name).is_some())
+        } else {
+            std::env::var_os($name).is_some()
+        }
+    }};
+}
+
+/// `FLOCK_NO_PRETIMER=1` disables every pre-timer change (default on).
+#[doc(hidden)]
+pub fn pretimer_on() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_PRETIMER").is_none());
+    *ON
+}
+
 #[doc(hidden)]
 pub fn sl2_env_live() -> bool {
     static LIVE: std::sync::LazyLock<bool> =
@@ -2040,3 +2079,4 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+// m7 150332
