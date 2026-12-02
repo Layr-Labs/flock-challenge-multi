@@ -656,36 +656,13 @@ mod prep16_cache {
     }
 
     impl Cache {
-        /// # Safety
-        /// `slot < SLOTS` and `slot == slot_of(base)`.
-        #[inline(always)]
-        pub(super) unsafe fn fetch(&self, init: u64, slot: usize, base: usize) -> Prepared16 {
+        #[cold]
+        #[inline(never)]
+        unsafe fn fetch_miss(&self, init: u64, slot: usize, base: usize) -> Prepared16 {
             unsafe {
                 let seq = self.seq.get_unchecked(slot);
                 let key = self.key.get_unchecked(slot);
                 let p = self.data.add(slot * VECS);
-                let s1 = seq.load(Ordering::Acquire);
-                if s1 != 0 && s1 & 1 == 0 && key.load(Ordering::Acquire) == init {
-                    // Every site walks the pairs of a tile, and mostly the
-                    // tiles, in slot order; a pair's own work (BLAKE3, publish
-                    // and fold) is long enough to cover the next slot's
-                    // 25 lines.
-                    let nx = p.add(VECS).cast::<i8>();
-                    let mut l = 0;
-                    while l < VECS {
-                        _mm_prefetch(nx.add(64 * l), _MM_HINT_T0);
-                        l += 1;
-                    }
-                    let v: [V16; VECS] =
-                        core::array::from_fn(|i| core::ptr::read_volatile(p.add(i)));
-                    core::sync::atomic::fence(Ordering::Acquire);
-                    if seq.load(Ordering::Acquire) == s1 {
-                        if self.check {
-                            check_hit(&v, init, base);
-                        }
-                        return build(&v);
-                    }
-                }
                 let fresh = prepare16_raw(init, base);
                 if self.check {
                     MISSES.fetch_add(1, Ordering::Relaxed);
@@ -717,6 +694,40 @@ mod prep16_cache {
                 fresh
             }
         }
+
+        /// # Safety
+        /// `slot < SLOTS` and `slot == slot_of(base)`.
+        #[inline(always)]
+        pub(super) unsafe fn fetch(&self, init: u64, slot: usize, base: usize) -> Prepared16 {
+            unsafe {
+                let seq = self.seq.get_unchecked(slot);
+                let key = self.key.get_unchecked(slot);
+                let p = self.data.add(slot * VECS);
+                let s1 = seq.load(Ordering::Acquire);
+                if s1 != 0 && s1 & 1 == 0 && key.load(Ordering::Acquire) == init {
+                    // Every site walks the pairs of a tile, and mostly the
+                    // tiles, in slot order; a pair's own work (BLAKE3, publish
+                    // and fold) is long enough to cover the next slot's
+                    // 25 lines.
+                    let nx = p.add(VECS).cast::<i8>();
+                    let mut l = 0;
+                    while l < VECS {
+                        _mm_prefetch(nx.add(64 * l), _MM_HINT_T0);
+                        l += 1;
+                    }
+                    let v: [V16; VECS] =
+                        core::array::from_fn(|i| core::ptr::read_volatile(p.add(i)));
+                    core::sync::atomic::fence(Ordering::Acquire);
+                    if seq.load(Ordering::Acquire) == s1 {
+                        if self.check {
+                            check_hit(&v, init, base);
+                        }
+                        return build(&v);
+                    }
+                }
+                self.fetch_miss(init, slot, base)
+            }
+        }
     }
 }
 
@@ -726,16 +737,12 @@ unsafe fn prepare16(init: u64, base: usize) -> Prepared16 {
 }
 
 /// [`prepare16`] through the memo table. Used by the shift-free tile
-/// generator only (round-one C arm, then the lincheck fold): the opening's
-/// generators are bound by carry-less multiplies on another port and measured
-/// slower with loads in place of the draws.
+/// generator only when `FLOCK_PREP16_CACHE=1` is opted in.
 #[inline(always)]
-unsafe fn prepare16_cached(init: u64, base: usize) -> Prepared16 {
+unsafe fn prepare16_cached(c: &prep16_cache::Cache, init: u64, base: usize) -> Prepared16 {
     unsafe {
-        if let Some(c) = prep16_cache::get() {
-            if let Some(slot) = prep16_cache::slot_of(base) {
-                return c.fetch(init, slot, base);
-            }
+        if let Some(slot) = prep16_cache::slot_of(base) {
+            return c.fetch(init, slot, base);
         }
         prepare16_raw(init, base)
     }
@@ -1448,7 +1455,7 @@ const _: () = {
 };
 
 #[inline(always)]
-unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
+unsafe fn recompute_pair_tile_sf<const CLEAN_ADDR: bool>(prepared: &Prepared16, out: *mut u8) {
     unsafe {
         let cv_v = &prepared.cv;
         let m = &prepared.message;
@@ -1495,34 +1502,67 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
             target_feature = "avx512vbmi",
             target_feature = "gfni"
         ))]
+        let (out_b0, out_b1, out_b2) = (out, out.add(64 * 128), out.add(128 * 128));
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        ))]
         macro_rules! pub_sf {
             ($group:expr, $lo:expr, $hi:expr) => {{
-                let dst = out.add(($group) * 128);
                 let lo: V16 = $lo;
                 let hi: V16 = $hi;
                 let (_t0, _t1): (V16, V16);
-                // Both index vectors only ever picked bytes from one 256-bit
-                // half of each source, so a lane shuffle plus one
-                // single-source byte permute replaces each two-source permute;
-                // the index and the transpose constant stay in registers.
-                core::arch::asm!(
-                    "vshufi64x2 {t0:z}, {lo:z}, {hi:z}, 0x44",
-                    "vshufi64x2 {t1:z}, {lo:z}, {hi:z}, 0xEE",
-                    "vpermb {t0:z}, {ix:z}, {t0:z}",
-                    "vpermb {t1:z}, {ix:z}, {t1:z}",
-                    "vgf2p8affineqb {t0:z}, {tr:z}, {t0:z}, 0",
-                    "vgf2p8affineqb {t1:z}, {tr:z}, {t1:z}, 0",
-                    "vmovdqa64 [{dst} + 0], {t0:z}",
-                    "vmovdqa64 [{dst} + 64], {t1:z}",
-                    dst = in(reg) dst,
-                    lo = in(zmm_reg) lo,
-                    hi = in(zmm_reg) hi,
-                    ix = in(zmm_reg) sf_ix,
-                    tr = in(zmm_reg) sf_tr,
-                    t0 = out(zmm_reg) _t0,
-                    t1 = out(zmm_reg) _t1,
-                    options(nostack, preserves_flags),
-                );
+                if CLEAN_ADDR {
+                    let dst = match const { ($group) / 64 } {
+                        0 => out_b0,
+                        1 => out_b1,
+                        _ => out_b2,
+                    };
+                    core::arch::asm!(
+                        "vshufi64x2 {t0:z}, {lo:z}, {hi:z}, 0x44",
+                        "vshufi64x2 {t1:z}, {lo:z}, {hi:z}, 0xEE",
+                        "vpermb {t0:z}, {ix:z}, {t0:z}",
+                        "vpermb {t1:z}, {ix:z}, {t1:z}",
+                        "vgf2p8affineqb {t0:z}, {tr:z}, {t0:z}, 0",
+                        "vgf2p8affineqb {t1:z}, {tr:z}, {t1:z}, 0",
+                        "vmovdqa64 [{dst} + {off}], {t0:z}",
+                        "vmovdqa64 [{dst} + {off64}], {t1:z}",
+                        dst = in(reg) dst,
+                        off = const ((($group) % 64) * 128),
+                        off64 = const ((($group) % 64) * 128 + 64),
+                        lo = in(zmm_reg) lo,
+                        hi = in(zmm_reg) hi,
+                        ix = in(zmm_reg) sf_ix,
+                        tr = in(zmm_reg) sf_tr,
+                        t0 = out(zmm_reg) _t0,
+                        t1 = out(zmm_reg) _t1,
+                        options(nostack, preserves_flags),
+                    );
+                } else {
+                    let dst = out.add(($group) * 128);
+                    core::arch::asm!(
+                        "vshufi64x2 {t0:z}, {lo:z}, {hi:z}, 0x44",
+                        "vshufi64x2 {t1:z}, {lo:z}, {hi:z}, 0xEE",
+                        "vpermb {t0:z}, {ix:z}, {t0:z}",
+                        "vpermb {t1:z}, {ix:z}, {t1:z}",
+                        "vgf2p8affineqb {t0:z}, {tr:z}, {t0:z}, 0",
+                        "vgf2p8affineqb {t1:z}, {tr:z}, {t1:z}, 0",
+                        "vmovdqa64 [{dst} + 0], {t0:z}",
+                        "vmovdqa64 [{dst} + 64], {t1:z}",
+                        dst = in(reg) dst,
+                        lo = in(zmm_reg) lo,
+                        hi = in(zmm_reg) hi,
+                        ix = in(zmm_reg) sf_ix,
+                        tr = in(zmm_reg) sf_tr,
+                        t0 = out(zmm_reg) _t0,
+                        t1 = out(zmm_reg) _t1,
+                        options(nostack, preserves_flags),
+                    );
+                }
             }};
         }
         #[cfg(not(all(
@@ -1576,20 +1616,20 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
         macro_rules! g {
             ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
              $mx:literal, $my:literal) => {{
-                let grp = 13 + 3 * ($g);
+                const GRP: usize = 13 + 3 * ($g);
                 let (t0, p0) = add_root16(state[$la], state[$lb]);
                 let (a1, p1) = add_root16(t0, m[$mx]);
                 let p0 = if ($g) == 0 { RootW16::select(0x8000_0000, thi, p0) } else { p0 };
-                pub_sf!(grp, p0, p1);
+                pub_sf!(GRP, p0, p1);
                 let d1 = xor_rotr16::<16, 16>(state[$ld], a1);
                 let (c1s, p2) = add_root16(state[$lc], d1);
                 let b1 = xor_rotr16::<12, 20>(state[$lb], c1s);
                 let (t1, p3) = add_root16(a1, b1);
-                pub_sf!(grp + 1, p2, p3);
+                pub_sf!(GRP + 1, p2, p3);
                 let (a2, p4) = add_root16(t1, m[$my]);
                 let d2 = xor_rotr16::<8, 24>(d1, a2);
                 let (c2s, p5) = add_root16(c1s, d2);
-                pub_sf!(grp + 2, p4, p5);
+                pub_sf!(GRP + 2, p4, p5);
                 core::arch::asm!("", options(nostack, preserves_flags));
                 let bn = xor_rotr16::<7, 25>(b1, c2s);
                 state[$la] = a2;
@@ -1624,17 +1664,19 @@ unsafe fn recompute_pair_tile_sf(prepared: &Prepared16, out: *mut u8) {
     }
 }
 
-/// # Safety
-pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
-    #[repr(C,align(64))] struct StackAnchor([u8;64]);
-    let mut aligned=core::mem::MaybeUninit::<StackAnchor>::uninit();
-    core::hint::black_box(aligned.as_mut_ptr());
-    assert!(tile < 4096);
+#[cold]
+#[inline(never)]
+unsafe fn generate_tile16_sf_cached_cold(
+    c: &prep16_cache::Cache,
+    init: u64,
+    tile: usize,
+    out: *mut u8,
+) {
     unsafe {
         for pair in 0..4 {
             let physical = tile * 64 + pair * 16;
             let base = physical / 256 + ((physical % 256) / 8) * 2048;
-            let input = prepare16_cached(init, base);
+            let input = prepare16_cached(c, init, base);
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1642,7 +1684,7 @@ pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             ))]
-            recompute_pair_tile_sf(&input, out.add(pair * SF_BLOCKS * 128));
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * SF_BLOCKS * 128));
             #[cfg(not(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -1650,7 +1692,80 @@ pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
                 target_feature = "avx512vbmi",
                 target_feature = "gfni"
             )))]
-            recompute_pair_tile_sf(&input, out.add(pair * 128));
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * 128));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn generate_tile16_sf_legacy_cold(init: u64, tile: usize, out: *mut u8) {
+    unsafe {
+        for pair in 0..4 {
+            let physical = tile * 64 + pair * 16;
+            let base = physical / 256 + ((physical % 256) / 8) * 2048;
+            let input = if let Some(c) = prep16_cache::get() {
+                prepare16_cached(c, init, base)
+            } else {
+                prepare16_raw(init, base)
+            };
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))]
+            recompute_pair_tile_sf::<false>(&input, out.add(pair * SF_BLOCKS * 128));
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            )))]
+            recompute_pair_tile_sf::<false>(&input, out.add(pair * 128));
+        }
+    }
+}
+
+/// # Safety
+pub(crate) unsafe fn generate_tile16_sf(init: u64, tile: usize, out: *mut u8) {
+    static USE_CLEAN: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GEN_TILE_SF_CLEAN").is_none());
+    #[repr(C,align(64))] struct StackAnchor([u8;64]);
+    let mut aligned=core::mem::MaybeUninit::<StackAnchor>::uninit();
+    core::hint::black_box(aligned.as_mut_ptr());
+    assert!(tile < 4096);
+    unsafe {
+        if !*USE_CLEAN {
+            generate_tile16_sf_legacy_cold(init, tile, out);
+            return;
+        }
+        if let Some(c) = prep16_cache::get() {
+            generate_tile16_sf_cached_cold(c, init, tile, out);
+            return;
+        }
+        for pair in 0..4 {
+            let physical = tile * 64 + pair * 16;
+            let base = physical / 256 + ((physical % 256) / 8) * 2048;
+            let input = prepare16_raw(init, base);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            ))]
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * SF_BLOCKS * 128));
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vbmi",
+                target_feature = "gfni"
+            )))]
+            recompute_pair_tile_sf::<true>(&input, out.add(pair * 128));
         }
     }
 }

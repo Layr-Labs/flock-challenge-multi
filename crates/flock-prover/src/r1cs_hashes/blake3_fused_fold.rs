@@ -89,19 +89,27 @@ impl Acc {
         }
     }
 }
-struct FoldW16<'a> {
+#[inline(always)]
+fn opaque_ptr<T>(mut p: *const T) -> *const T {
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) p, options(nomem, nostack, preserves_flags));
+    }
+    p
+}
+
+struct FoldW16 {
     pending: V16,
     word0: V16,
     word1: V16,
     word2: V16,
     a: Acc,
     b: Acc,
-    weights: &'a FoldWeights,
+    weights: *const FoldWeights,
     partial: *mut V16,
 }
-impl<'a> FoldW16<'a> {
+impl FoldW16 {
     #[inline(always)]
-    fn new(weights: &'a FoldWeights, partial: *mut V16, pending: V16) -> Self {
+    fn new(weights: *const FoldWeights, partial: *mut V16, pending: V16) -> Self {
         let z = dup16(0);
         Self {
             pending,
@@ -115,52 +123,95 @@ impl<'a> FoldW16<'a> {
         }
     }
     #[inline(always)]
-    unsafe fn write_word<const WORD: usize>(&mut self, v: V16) {
+    unsafe fn write_word<const WORD: usize, const NOSPILL: bool, const LOWSPILL: bool>(
+        &mut self,
+        v: V16,
+    ) {
         unsafe {
             match WORD % 4 {
                 0 => self.word0 = v,
                 1 => self.word1 = v,
                 2 => self.word2 = v,
                 _ => {
-                    let w = self.weights.lohi[(WORD / 4) % 64];
-                    let s = self.weights.sum[(WORD / 4) % 64];
-                    self.a.add(
-                        _mm512_unpacklo_epi32(self.word0, self.word1),
-                        _mm512_unpacklo_epi32(self.word2, v),
-                        w,
-                        s,
-                    );
-                    self.b.add(
-                        _mm512_unpackhi_epi32(self.word0, self.word1),
-                        _mm512_unpackhi_epi32(self.word2, v),
-                        w,
-                        s,
-                    );
+                    let idx = (WORD / 4) % 64;
+                    if LOWSPILL {
+                        let a_lo = _mm512_unpacklo_epi32(self.word0, self.word1);
+                        let b_lo = _mm512_unpackhi_epi32(self.word0, self.word1);
+                        let w = (*self.weights).lohi[idx];
+                        self.a.le = xor16(self.a.le, _mm512_clmulepi64_epi128::<0x00>(a_lo, w));
+                        self.a.lo = xor16(self.a.lo, _mm512_clmulepi64_epi128::<0x01>(a_lo, w));
+                        self.b.le = xor16(self.b.le, _mm512_clmulepi64_epi128::<0x00>(b_lo, w));
+                        self.b.lo = xor16(self.b.lo, _mm512_clmulepi64_epi128::<0x01>(b_lo, w));
+                        let a_hi = _mm512_unpacklo_epi32(self.word2, v);
+                        let b_hi = _mm512_unpackhi_epi32(self.word2, v);
+                        self.a.he = xor16(self.a.he, _mm512_clmulepi64_epi128::<0x10>(a_hi, w));
+                        self.a.ho = xor16(self.a.ho, _mm512_clmulepi64_epi128::<0x11>(a_hi, w));
+                        self.b.he = xor16(self.b.he, _mm512_clmulepi64_epi128::<0x10>(b_hi, w));
+                        self.b.ho = xor16(self.b.ho, _mm512_clmulepi64_epi128::<0x11>(b_hi, w));
+                        let xa = xor16(a_lo, a_hi);
+                        let xb = xor16(b_lo, b_hi);
+                        let s = (*self.weights).sum[idx];
+                        self.a.me = xor16(self.a.me, _mm512_clmulepi64_epi128::<0x00>(xa, s));
+                        self.a.mo = xor16(self.a.mo, _mm512_clmulepi64_epi128::<0x01>(xa, s));
+                        self.b.me = xor16(self.b.me, _mm512_clmulepi64_epi128::<0x00>(xb, s));
+                        self.b.mo = xor16(self.b.mo, _mm512_clmulepi64_epi128::<0x01>(xb, s));
+                    } else {
+                        let w = (*self.weights).lohi[idx];
+                        let s = (*self.weights).sum[idx];
+                        self.a.add(
+                            _mm512_unpacklo_epi32(self.word0, self.word1),
+                            _mm512_unpacklo_epi32(self.word2, v),
+                            w,
+                            s,
+                        );
+                        self.b.add(
+                            _mm512_unpackhi_epi32(self.word0, self.word1),
+                            _mm512_unpackhi_epi32(self.word2, v),
+                            w,
+                            s,
+                        );
+                    }
                     if WORD == 255 {
                         self.a.save(self.partial);
                         self.b.save(self.partial.add(6));
                         self.a = Acc::zero();
                         self.b = Acc::zero();
+                        if NOSPILL {
+                            // Break LLVM cross-half CSE on `weights`: each weight
+                            // is read once per half from L1D-hot `FoldWeights`
+                            // instead of pre-spilling all 128 ZMMs onto a 10 KiB stack frame.
+                            self.weights = opaque_ptr(self.weights);
+                        }
                     }
                 }
             }
         }
     }
     #[inline(always)]
-    unsafe fn push<const USED: i32, const WIDTH: i32, const BACK: i32, const WORD: usize>(
+    unsafe fn push<
+        const USED: i32,
+        const WIDTH: i32,
+        const BACK: i32,
+        const WORD: usize,
+        const NOSPILL: bool,
+        const LOWSPILL: bool,
+    >(
         &mut self,
         v: V16,
     ) {
         unsafe {
             if USED == 0 {
                 if WIDTH == 32 {
-                    self.write_word::<WORD>(v);
+                    self.write_word::<WORD, NOSPILL, LOWSPILL>(v);
                     self.pending = dup16(0);
                 } else {
                     self.pending = shl16::<1>(v);
                 }
             } else {
-                self.write_word::<WORD>(_mm512_shldi_epi32::<USED>(v, self.pending));
+                self.write_word::<WORD, NOSPILL, LOWSPILL>(_mm512_shldi_epi32::<USED>(
+                    v,
+                    self.pending,
+                ));
                 self.pending = if WIDTH == 31 { shl16::<1>(v) } else { v };
             }
         }
@@ -189,97 +240,150 @@ impl<'a> FoldW16<'a> {
         }
     }
 }
+
+#[inline(always)]
+fn fused_fold_nospill_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED_FOLD_NOSPILL").is_none());
+    *ON
+}
+
+#[inline(always)]
+fn fused_fold_lowspill_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED_FOLD_LOWSPILL").is_none());
+    *ON
+}
+
+#[inline(always)]
 unsafe fn recompute_folded16(prepared: &Prepared16, weights: &FoldWeights, out: *mut V16) {
+    unsafe {
+        if fused_fold_nospill_enabled() {
+            if fused_fold_lowspill_enabled() {
+                recompute_folded16_impl::<true, true>(prepared, weights, out);
+            } else {
+                recompute_folded16_impl::<true, false>(prepared, weights, out);
+            }
+        } else {
+            recompute_folded16_impl::<false, false>(prepared, weights, out);
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn recompute_folded16_impl<const NOSPILL: bool, const LOWSPILL: bool>(
+    prepared: &Prepared16,
+    weights: &FoldWeights,
+    out: *mut V16,
+) {
     flock_core::realign_frame64!();
     unsafe {
         let mut partial = core::mem::MaybeUninit::<[V16; 12]>::uninit();
-        let cv_v = &prepared.cv;
-        let m = &prepared.message;
-        let tlo = prepared.counter_lo;
-        let thi = prepared.counter_hi;
-        let blen = prepared.block_len;
-        let flags = prepared.flags;
+        let p0: *const Prepared16 = prepared;
+        let cv_v = &(*p0).cv;
+        let m0 = &(*p0).message;
+        let tlo = (*p0).counter_lo;
+        let thi = (*p0).counter_hi;
+        let blen = (*p0).block_len;
+        let flags = (*p0).flags;
 
+        let mut wa = FoldW16::new(
+            weights as *const FoldWeights,
+            partial.as_mut_ptr().cast(),
+            initial16(shr16::<31>(flags)),
+        );
+        wa.write_word::<0, NOSPILL, LOWSPILL>(cv_v[0]);
+        wa.write_word::<1, NOSPILL, LOWSPILL>(cv_v[1]);
+        wa.write_word::<2, NOSPILL, LOWSPILL>(cv_v[2]);
+        wa.write_word::<3, NOSPILL, LOWSPILL>(cv_v[3]);
+        wa.write_word::<4, NOSPILL, LOWSPILL>(cv_v[4]);
+        wa.write_word::<5, NOSPILL, LOWSPILL>(cv_v[5]);
+        wa.write_word::<6, NOSPILL, LOWSPILL>(cv_v[6]);
+        wa.write_word::<7, NOSPILL, LOWSPILL>(cv_v[7]);
+        let one = dup16(1);
+        let chain: [V16; 20] = [
+            m0[0], m0[1], m0[2], m0[3], m0[4], m0[5], m0[6], m0[7], m0[8], m0[9], m0[10], m0[11],
+            m0[12], m0[13], m0[14], m0[15], tlo, thi, blen, flags,
+        ];
+        macro_rules! chain_word {
+            ($w:literal, $i:literal) => {{
+                let v = if NOSPILL {
+                    _mm512_shldi_epi32::<1>(chain[$i], chain[$i - 1])
+                } else {
+                    or16(shr16::<31>(chain[$i - 1]), shl16::<1>(chain[$i]))
+                };
+                wa.write_word::<$w, NOSPILL, LOWSPILL>(v);
+            }};
+        }
+        wa.write_word::<16, NOSPILL, LOWSPILL>(or16(one, shl16::<1>(chain[0])));
+        chain_word!(17, 1);
+        chain_word!(18, 2);
+        chain_word!(19, 3);
+        chain_word!(20, 4);
+        chain_word!(21, 5);
+        chain_word!(22, 6);
+        chain_word!(23, 7);
+        chain_word!(24, 8);
+        chain_word!(25, 9);
+        chain_word!(26, 10);
+        chain_word!(27, 11);
+        chain_word!(28, 12);
+        chain_word!(29, 13);
+        chain_word!(30, 14);
+        chain_word!(31, 15);
+        chain_word!(32, 16);
+        chain_word!(33, 17);
+        chain_word!(34, 18);
+        chain_word!(35, 19);
+
+        let p_st = if LOWSPILL { opaque_ptr(p0) } else { p0 };
+        let cv_st = &(*p_st).cv;
         let mut state: [V16; 16] = [
-            cv_v[0],
-            cv_v[1],
-            cv_v[2],
-            cv_v[3],
-            cv_v[4],
-            cv_v[5],
-            cv_v[6],
-            cv_v[7],
+            cv_st[0],
+            cv_st[1],
+            cv_st[2],
+            cv_st[3],
+            cv_st[4],
+            cv_st[5],
+            cv_st[6],
+            cv_st[7],
             dup16(BLAKE3_IV[0]),
             dup16(BLAKE3_IV[1]),
             dup16(BLAKE3_IV[2]),
             dup16(BLAKE3_IV[3]),
-            tlo,
-            thi,
-            blen,
-            flags,
+            (*p_st).counter_lo,
+            (*p_st).counter_hi,
+            (*p_st).block_len,
+            (*p_st).flags,
         ];
 
-        let mut wa = FoldW16::new(
-            weights,
-            partial.as_mut_ptr().cast(),
-            initial16(shr16::<31>(flags)),
-        );
-        wa.write_word::<0>(cv_v[0]);
-        wa.write_word::<1>(cv_v[1]);
-        wa.write_word::<2>(cv_v[2]);
-        wa.write_word::<3>(cv_v[3]);
-        wa.write_word::<4>(cv_v[4]);
-        wa.write_word::<5>(cv_v[5]);
-        wa.write_word::<6>(cv_v[6]);
-        wa.write_word::<7>(cv_v[7]);
-        let one = dup16(1);
-        let chain: [V16; 20] = [
-            m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13],
-            m[14], m[15], tlo, thi, blen, flags,
-        ];
-        wa.write_word::<16>(or16(one, shl16::<1>(chain[0])));
-        wa.write_word::<17>(or16(shr16::<31>(chain[0]), shl16::<1>(chain[1])));
-        wa.write_word::<18>(or16(shr16::<31>(chain[1]), shl16::<1>(chain[2])));
-        wa.write_word::<19>(or16(shr16::<31>(chain[2]), shl16::<1>(chain[3])));
-        wa.write_word::<20>(or16(shr16::<31>(chain[3]), shl16::<1>(chain[4])));
-        wa.write_word::<21>(or16(shr16::<31>(chain[4]), shl16::<1>(chain[5])));
-        wa.write_word::<22>(or16(shr16::<31>(chain[5]), shl16::<1>(chain[6])));
-        wa.write_word::<23>(or16(shr16::<31>(chain[6]), shl16::<1>(chain[7])));
-        wa.write_word::<24>(or16(shr16::<31>(chain[7]), shl16::<1>(chain[8])));
-        wa.write_word::<25>(or16(shr16::<31>(chain[8]), shl16::<1>(chain[9])));
-        wa.write_word::<26>(or16(shr16::<31>(chain[9]), shl16::<1>(chain[10])));
-        wa.write_word::<27>(or16(shr16::<31>(chain[10]), shl16::<1>(chain[11])));
-        wa.write_word::<28>(or16(shr16::<31>(chain[11]), shl16::<1>(chain[12])));
-        wa.write_word::<29>(or16(shr16::<31>(chain[12]), shl16::<1>(chain[13])));
-        wa.write_word::<30>(or16(shr16::<31>(chain[13]), shl16::<1>(chain[14])));
-        wa.write_word::<31>(or16(shr16::<31>(chain[14]), shl16::<1>(chain[15])));
-        wa.write_word::<32>(or16(shr16::<31>(chain[15]), shl16::<1>(chain[16])));
-        wa.write_word::<33>(or16(shr16::<31>(chain[16]), shl16::<1>(chain[17])));
-        wa.write_word::<34>(or16(shr16::<31>(chain[17]), shl16::<1>(chain[18])));
-        wa.write_word::<35>(or16(shr16::<31>(chain[18]), shl16::<1>(chain[19])));
-
+        macro_rules! pushf8_ns {
+            ($w:expr, $bit:expr, $width:expr, $v:expr) => {{
+                $w.push::<{ ($bit % 32) as i32 }, $width, { 32 - ($bit % 32) as i32 }, { $bit / 32 }, NOSPILL, LOWSPILL>($v);
+            }};
+        }
         macro_rules! g {
-            ($g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
+            ($m:expr, $g:expr, $la:literal, $lb:literal, $lc:literal, $ld:literal,
              $mx:literal, $my:literal) => {{
                 let (t0, p0) = add_root16(state[$la], state[$lb]);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C0, 31, p0);
-                let (a1, p1) = add_root16(t0, m[$mx]);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C1, 31, p1);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C0, 31, p0);
+                let (a1, p1) = add_root16(t0, $m[$mx]);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C1, 31, p1);
                 let d1 = xor_rotr16::<16, 16>(state[$ld], a1);
                 let (c1s, p2) = add_root16(state[$lc], d1);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C2, 31, p2);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C2, 31, p2);
                 let b1 = xor_rotr16::<12, 20>(state[$lb], c1s);
                 let (t1, p3) = add_root16(a1, b1);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C3, 31, p3);
-                let (a2, p4) = add_root16(t1, m[$my]);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C4, 31, p4);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C3, 31, p3);
+                let (a2, p4) = add_root16(t1, $m[$my]);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C4, 31, p4);
                 let d2 = xor_rotr16::<8, 24>(d1, a2);
                 let (c2s, p5) = add_root16(c1s, d2);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_C5, 31, p5);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_C5, 31, p5);
                 let bn = xor_rotr16::<7, 25>(b1, c2s);
 
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
-                pushf8!(wa, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_LIN0, 32, bn);
+                pushf8_ns!(wa, GS_BASE + G_STRIDE * $g + REC_LIN1, 32, d2);
                 state[$la] = a2;
                 state[$lb] = bn;
                 state[$lc] = c2s;
@@ -291,14 +395,22 @@ unsafe fn recompute_folded16(prepared: &Prepared16, weights: &FoldWeights, out: 
              $m4:literal, $m5:literal, $m6:literal, $m7:literal,
              $m8:literal, $m9:literal, $m10:literal, $m11:literal,
              $m12:literal, $m13:literal, $m14:literal, $m15:literal) => {{
-                g!($gb, 0, 4, 8, 12, $m0, $m1);
-                g!($gb + 1, 1, 5, 9, 13, $m2, $m3);
-                g!($gb + 2, 2, 6, 10, 14, $m4, $m5);
-                g!($gb + 3, 3, 7, 11, 15, $m6, $m7);
-                g!($gb + 4, 0, 5, 10, 15, $m8, $m9);
-                g!($gb + 5, 1, 6, 11, 12, $m10, $m11);
-                g!($gb + 6, 2, 7, 8, 13, $m12, $m13);
-                g!($gb + 7, 3, 4, 9, 14, $m14, $m15);
+                // Break cross-round CSE on `prepared.message[0..16]` so LLVM
+                // reads each message word once per round directly from L1D
+                // `(%rdi)` instead of copying 16 ZMMs onto the stack frame.
+                let pr = if NOSPILL { opaque_ptr(p0) } else { p0 };
+                if LOWSPILL {
+                    wa.weights = opaque_ptr(wa.weights);
+                }
+                let m = &(*pr).message;
+                g!(m, $gb, 0, 4, 8, 12, $m0, $m1);
+                g!(m, $gb + 1, 1, 5, 9, 13, $m2, $m3);
+                g!(m, $gb + 2, 2, 6, 10, 14, $m4, $m5);
+                g!(m, $gb + 3, 3, 7, 11, 15, $m6, $m7);
+                g!(m, $gb + 4, 0, 5, 10, 15, $m8, $m9);
+                g!(m, $gb + 5, 1, 6, 11, 12, $m10, $m11);
+                g!(m, $gb + 6, 2, 7, 8, 13, $m12, $m13);
+                g!(m, $gb + 7, 3, 4, 9, 14, $m14, $m15);
             }};
         }
         round!(0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -309,13 +421,18 @@ unsafe fn recompute_folded16(prepared: &Prepared16, weights: &FoldWeights, out: 
         round!(40, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7);
         round!(48, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13);
 
+        let cv_end = if NOSPILL {
+            &(*opaque_ptr(p0)).cv
+        } else {
+            cv_v
+        };
         macro_rules! oh {
             ($w:literal) => {{
-                pushf8!(
+                pushf8_ns!(
                     wa,
                     OUT_HI_BASE + 32 * $w,
                     32,
-                    xor16(state[$w + 8], cv_v[$w])
+                    xor16(state[$w + 8], cv_end[$w])
                 );
             }};
         }
@@ -327,14 +444,14 @@ unsafe fn recompute_folded16(prepared: &Prepared16, weights: &FoldWeights, out: 
         oh!(5);
         oh!(6);
         oh!(7);
-        wa.write_word::<481>(shr16::<15>(wa.pending));
-        wa.write_word::<482>(dup16(0));
-        wa.write_word::<483>(dup16(0));
+        wa.write_word::<481, NOSPILL, LOWSPILL>(shr16::<15>(wa.pending));
+        wa.write_word::<482, NOSPILL, LOWSPILL>(dup16(0));
+        wa.write_word::<483, NOSPILL, LOWSPILL>(dup16(0));
         wa.finish_half(1, out);
         wa.restore_partial();
         macro_rules! ol {
             ($w:literal) => {{
-                wa.write_word::<{ 8 + $w }>(xor16(state[$w], state[$w + 8]));
+                wa.write_word::<{ 8 + $w }, NOSPILL, LOWSPILL>(xor16(state[$w], state[$w + 8]));
             }};
         }
         ol!(0);
@@ -478,6 +595,18 @@ fn fused_fold_matches_scalar() {
                     0xff,
                     "suffix guard"
                 );
+                let physical = tile * 64 + pair * 16;
+                let base = physical / 256 + ((physical % 256) / 8) * 2048;
+                let input = prepare16(init, base);
+                let mut ref_out = Box::new(Out([dup16(0); 8]));
+                recompute_folded16_impl::<false, false>(&input, &weights, ref_out.0.as_mut_ptr());
+                for z in 0..8 {
+                    assert_eq!(
+                        _mm512_cmpeq_epi64_mask(out.0[1 + z], ref_out.0[z]),
+                        0xff,
+                        "lowspill vs legacy z={z}"
+                    );
+                }
             }
             let physical = tile * 64 + pair * 16;
             let base = physical / 256 + ((physical % 256) / 8) * 2048;

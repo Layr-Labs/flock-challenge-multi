@@ -455,6 +455,9 @@ impl RootTileCache {
             }
         }
         let dummy_eq8 = |_: usize| [F128::ZERO; 8];
+        static USE_SPLIT_FILL: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LC_FILL_SPLIT").is_none());
+        let use_split_fill = *USE_SPLIT_FILL;
         self.fold_impl_inner::<true>(
             &dummy_eq8,
             Some(&|tile, count, matrices: &mut [[u64; 128]]| {
@@ -467,32 +470,64 @@ impl RootTileCache {
                     target_feature = "vpclmulqdq"
                 ))]
                 unsafe {
-                    use crate::field::gf2_128::x86_64::ghash_mul_x4;
+                    use crate::field::gf2_128::x86_64::{
+                        ghash_mul_x4, ghash_mul_x4_split, ghash_shift64_x4,
+                    };
                     let mut cur_group = usize::MAX;
                     let mut g_v = _mm512_setzero_si512();
-                    for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
-                        let t_idx = tile + slot;
-                        let group = t_idx >> 2;
-                        if group != cur_group {
-                            cur_group = group;
-                            let gv = *eq_group.get_unchecked(group);
-                            g_v = _mm512_broadcast_i32x4(_mm_set_epi64x(
-                                gv.hi as i64,
-                                gv.lo as i64,
-                            ));
+                    let mut g_v64 = _mm512_setzero_si512();
+                    if use_split_fill {
+                        for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
+                            let t_idx = tile + slot;
+                            let group = t_idx >> 2;
+                            if group != cur_group {
+                                cur_group = group;
+                                let gv = *eq_group.get_unchecked(group);
+                                g_v = _mm512_broadcast_i32x4(_mm_set_epi64x(
+                                    gv.hi as i64,
+                                    gv.lo as i64,
+                                ));
+                                g_v64 = ghash_shift64_x4(g_v);
+                            }
+                            let kpair_base = (t_idx & 3) << 3;
+                            for t in 0..DIRECT_FOLD_TILE_STRIPES {
+                                let p = eq_kl.0.as_ptr().add(kpair_base + t).cast::<__m512i>();
+                                let kl0 = _mm512_load_si512(p);
+                                let kl1 = _mm512_load_si512(p.add(1));
+                                let p0 = ghash_mul_x4_split(kl0, g_v, g_v64);
+                                let p1 = ghash_mul_x4_split(kl1, g_v, g_v64);
+                                crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
+                                    p0,
+                                    p1,
+                                    matrix.as_mut_ptr().add(t * 16),
+                                );
+                            }
                         }
-                        let kpair_base = (t_idx & 3) << 3;
-                        for t in 0..DIRECT_FOLD_TILE_STRIPES {
-                            let p = eq_kl.0.as_ptr().add(kpair_base + t).cast::<__m512i>();
-                            let kl0 = _mm512_load_si512(p);
-                            let kl1 = _mm512_load_si512(p.add(1));
-                            let p0 = ghash_mul_x4(g_v, kl0);
-                            let p1 = ghash_mul_x4(g_v, kl1);
-                            crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
-                                p0,
-                                p1,
-                                matrix.as_mut_ptr().add(t * 16),
-                            );
+                    } else {
+                        for (slot, matrix) in matrices[..count].iter_mut().enumerate() {
+                            let t_idx = tile + slot;
+                            let group = t_idx >> 2;
+                            if group != cur_group {
+                                cur_group = group;
+                                let gv = *eq_group.get_unchecked(group);
+                                g_v = _mm512_broadcast_i32x4(_mm_set_epi64x(
+                                    gv.hi as i64,
+                                    gv.lo as i64,
+                                ));
+                            }
+                            let kpair_base = (t_idx & 3) << 3;
+                            for t in 0..DIRECT_FOLD_TILE_STRIPES {
+                                let p = eq_kl.0.as_ptr().add(kpair_base + t).cast::<__m512i>();
+                                let kl0 = _mm512_load_si512(p);
+                                let kl1 = _mm512_load_si512(p.add(1));
+                                let p0 = ghash_mul_x4(g_v, kl0);
+                                let p1 = ghash_mul_x4(g_v, kl1);
+                                crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
+                                    p0,
+                                    p1,
+                                    matrix.as_mut_ptr().add(t * 16),
+                                );
+                            }
                         }
                     }
                 }
@@ -535,10 +570,17 @@ impl RootTileCache {
             Some(std::env::var("FLOCK_SL1_TAIL1_MULT").ok().and_then(|v| v.parse().ok()).unwrap_or(2))
         });
         let threads = rayon::current_num_threads().max(1);
-        let tail2 = TAIL1.map_or(0, |m| (m * 2 * threads).min(self.tiles));
-        let tail1 = TAIL1.map_or(0, |m| (m * threads).min(self.tiles));
+        let dynamic = dynamic_tiles_enabled();
         let tiles_per_worker = self.tiles.div_ceil(threads);
         let workers = self.tiles.div_ceil(tiles_per_worker);
+        let assist_helpers = if dynamic {
+            crate::r1_owner_awake::c_assist_max_helpers()
+        } else {
+            0
+        };
+        let total_slots = workers + assist_helpers;
+        let tail2 = TAIL1.map_or(0, |m| (m * 2 * total_slots).min(self.tiles));
+        let tail1 = TAIL1.map_or(0, |m| (m * total_slots).min(self.tiles));
         let shift_free = self.fold_generator.is_some();
         let (fold_blocks, fold_gen) = match (self.fold_generator, self.generator) {
             (Some(g), Some((seed, _))) => (SHIFT_FREE_BLOCKS, Some((seed, g))),
@@ -546,7 +588,7 @@ impl RootTileCache {
         };
         let stride = fold_blocks * 1024;
         #[cfg(not(test))]
-        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride);
+        let mut planes = crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(total_slots * stride);
         // The ranked prover's global recycler aligns allocations >=32 KiB to
         // 64 bytes. Core-only test binaries use System instead, so emulate that
         // alignment for the complete-reader premise rather than timing extra
@@ -554,22 +596,21 @@ impl RootTileCache {
         // separately exercises unaligned raw buffers.
         #[cfg(test)]
         let mut plane_storage =
-            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(workers * stride + 63);
+            crate::alloc_uninit_vec::<core::mem::MaybeUninit<u8>>(total_slots * stride + 63);
         #[cfg(test)]
         let plane_offset = plane_storage.as_ptr().align_offset(64);
         #[cfg(test)]
-        let mut planes = &mut plane_storage[plane_offset..plane_offset + workers * stride];
+        let planes = &mut plane_storage[plane_offset..plane_offset + total_slots * stride];
         let mut active_arr = [0u8; 64];
         let mut active_vec = Vec::new();
-        let active: &mut [u8] = if workers <= 64 {
-            &mut active_arr[..workers]
+        let active: &mut [u8] = if total_slots <= 64 {
+            &mut active_arr[..total_slots]
         } else {
-            active_vec.resize(workers, 0);
+            active_vec.resize(total_slots, 0);
             &mut active_vec
         };
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let dynamic = dynamic_tiles_enabled();
-        crate::rstrace::ev("rf:par0", workers as u32);
+        crate::rstrace::ev("rf:par0", total_slots as u32);
         let run_worker = |worker: usize, dst: &mut [core::mem::MaybeUninit<u8>], active: &mut u8| {
                 crate::rstrace::evd("rf:w0", worker as u32);
                 // Reuse a thread-local aligned 370 KiB buffer instead of
@@ -581,8 +622,10 @@ impl RootTileCache {
                         })
                     })
                 });
+                #[repr(C, align(64))]
+                struct AlignedBatchMats([[u64; 128]; 4]);
                 let mut mats = [0u64; 128];
-                let mut batch_mats = BATCH_WORD_TILES.then(|| [[0u64; 128]; 4]);
+                let mut batch_mats = BATCH_WORD_TILES.then(|| AlignedBatchMats([[0u64; 128]; 4]));
                 let mut first = true;
                 let (mut lo, mut hi) = if dynamic {
                     (0, 0)
@@ -628,7 +671,7 @@ impl RootTileCache {
                             unsafe { self.storage.0.as_ptr().add(self.offset).cast::<u8>()
                                 .add(tile * self.blocks * 512) }
                         };
-                        let matrices = batch_mats.as_mut().expect("selected-word batch matrices");
+                        let matrices = &mut batch_mats.as_mut().expect("selected-word batch matrices").0;
                         if let Some(fill) = batch_filler {
                             fill(tile, count, matrices);
                         } else {
@@ -753,7 +796,45 @@ impl RootTileCache {
         };
         static C4_FOLD_TEAM: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
-        if *C4_FOLD_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+        if assist_helpers > 0 {
+            let (worker_planes, helper_planes) = planes.split_at_mut(workers * stride);
+            let (worker_active, helper_active) = active.split_at_mut(workers);
+            let assist_next = std::sync::atomic::AtomicUsize::new(0);
+            let h_planes_addr = helper_planes.as_mut_ptr() as usize;
+            let h_active_addr = helper_active.as_mut_ptr() as usize;
+            let assist_body = || {
+                let slot = assist_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if slot >= assist_helpers {
+                    return;
+                }
+                // SAFETY: `slot` is unique in `0..assist_helpers`; helper slices
+                // are disjoint from worker slices and outlive `_assist_guard`.
+                let (dst, act) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(
+                            (h_planes_addr as *mut core::mem::MaybeUninit<u8>)
+                                .add(slot * stride),
+                            stride,
+                        ),
+                        &mut *(h_active_addr as *mut u8).add(slot),
+                    )
+                };
+                run_worker(workers + slot, dst, act);
+            };
+            let assist_ref: &(dyn Fn() + Sync) = &assist_body;
+            // SAFETY: `assist_ref` and all captured locals remain live until
+            // `_assist_guard` drops and drains every active helper.
+            let _assist_guard = unsafe { crate::r1_owner_awake::CAssistGuard::install(&assist_ref) };
+            worker_planes
+                .par_chunks_mut(stride)
+                .zip(worker_active.par_iter_mut())
+                .enumerate()
+                .for_each(|(worker, (dst, act))| run_worker(worker, dst, act));
+            drop(_assist_guard);
+        } else if *C4_FOLD_TEAM
+            && crate::flat_par::team_enabled()
+            && crate::flat_par::team_ready()
+        {
             let planes_addr = planes.as_mut_ptr() as usize;
             let active_addr = active.as_mut_ptr() as usize;
             crate::flat_par::team_map_reduce(
@@ -1341,5 +1422,55 @@ mod indexed_weight_tests {
         }
         assert_eq!(weight_cases,108);assert_eq!(reader_equalities,16);assert_eq!(mutants,8);
         println!("INDEXED_ROOT_WEIGHTS labels=262144 arithmetic_octa_cases={weight_cases} full_reader_equalities={reader_equalities} wrong_weight_mutants_detected={mutants} original_expansions_per_reader=2048 indexed_expansions_per_reader=256 threads=7,9 reader_modes=2 bases=2 actual_production_consumer=true x4_enabled={}",super::super::lc_eq8_x4_enabled());
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn lc_fill_split_matches_legacy() {
+        use crate::field::gf2_128::x86_64::{ghash_mul_x4, ghash_mul_x4_split, ghash_shift64_x4};
+        let mut s = 0x94d0_49bb_1331_11ebu64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        #[repr(C, align(64))]
+        struct AlignedKl([[F128; 8]; 32]);
+        let eq_kl = AlignedKl(core::array::from_fn(|_| {
+            core::array::from_fn(|_| F128::new(next(), next()))
+        }));
+        for _ in 0..8 {
+            let gv = F128::new(next(), next());
+            let mut want = [0u64; 128];
+            let mut got = [0u64; 128];
+            unsafe {
+                let g_v = _mm512_broadcast_i32x4(_mm_set_epi64x(gv.hi as i64, gv.lo as i64));
+                let g_v64 = ghash_shift64_x4(g_v);
+                for t in 0..DIRECT_FOLD_TILE_STRIPES {
+                    let p = eq_kl.0.as_ptr().add(t).cast::<__m512i>();
+                    let kl0 = _mm512_load_si512(p);
+                    let kl1 = _mm512_load_si512(p.add(1));
+                    crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
+                        ghash_mul_x4(g_v, kl0),
+                        ghash_mul_x4(g_v, kl1),
+                        want.as_mut_ptr().add(t * 16),
+                    );
+                    crate::bits::transpose_8_f128_to_16_mats_swapped_gfni_regs(
+                        ghash_mul_x4_split(kl0, g_v, g_v64),
+                        ghash_mul_x4_split(kl1, g_v, g_v64),
+                        got.as_mut_ptr().add(t * 16),
+                    );
+                }
+            }
+            assert_eq!(got, want, "lc_fill_split mismatch");
+        }
     }
 }

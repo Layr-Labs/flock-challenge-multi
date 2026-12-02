@@ -622,6 +622,50 @@ unsafe fn butterfly_fused_2layer_publish_nt_cold<
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("pub2_block.S"));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_seed_top_publish2_block_aligned(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_aligned(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe {
+        flock_seed_top_publish2_block_aligned(region, tw2_block.as_ptr(), dst0, lanes2);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,vpclmulqdq")]

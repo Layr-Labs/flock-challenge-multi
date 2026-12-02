@@ -766,25 +766,30 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         let cfold8 = &cfold8;
         let b_kappa8 = kernels::x86_64::OctaBC8Kappa::new(cfold8);
         let b_kappa8 = &*b_kappa8;
-        let leaf8 = |g: usize| -> R345Sums {
+        let leaf8_span = |g: usize, q: Option<usize>| -> R345Sums {
+            let (q_off, span_lo, span_cpc, span_a, span_b, record_aff) = match q {
+                None => (0usize, lo_size, cpc, chunk_a, chunk_b, true),
+                Some(qi) => (qi, lo_size / 4, cpc / 4, chunk_a / 4, chunk_b / 4, qi == 0),
+            };
             let (kpair, t) = (g / per_k, g % per_k);
-            let stream = kpair * 1024 + t * cpc;
+            let stream = kpair * 1024 + t * cpc + q_off * span_cpc;
             let c0 = 2048 * kpair + t * cpc;
             let x_hi: [usize; 8] =
                 core::array::from_fn(|lane| (c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc);
-            if rec {
+            if rec && record_aff {
                 let th = rayon::current_thread_index().map_or(u8::MAX, |t| t.min(250) as u8);
                 for x in x_hi {
                     crate::flat_par::SL1_OWN[x].store(th, core::sync::atomic::Ordering::Relaxed);
                 }
             }
             // SAFETY: the eight chunks of a leaf are distinct incumbent
-            // chunks and every incumbent chunk belongs to exactly one leaf,
-            // so all writes are disjoint; both tables outlive the join.
+            // chunks and every incumbent chunk belongs to exactly one leaf;
+            // quarter spans partition each chunk into four 64B-aligned
+            // disjoint sub-ranges, and both tables outlive the join.
             let outs: [(*mut F128, *mut F128); 8] = core::array::from_fn(|lane| unsafe {
                 (
-                    (ao as *mut F128).add(x_hi[lane] * chunk_a),
-                    (bo as *mut F128).add(x_hi[lane] * chunk_b),
+                    (ao as *mut F128).add(x_hi[lane] * chunk_a + q_off * span_a),
+                    (bo as *mut F128).add(x_hi[lane] * chunk_b + q_off * span_b),
                 )
             });
             let (ap, bp) = unsafe {
@@ -793,12 +798,13 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                     ob.as_ptr().add(stream * crate::zerocheck::octa_layout::B_OCTA_BYTES),
                 )
             };
+            let wt_span = &wt_casc[q_off * span_lo..(q_off + 1) * span_lo];
             let eq_h: [F128; 8] = core::array::from_fn(|lane| eq_hi[x_hi[lane]]);
             macro_rules! octa {
                 ($nt:literal, $b7:literal, $a31:literal) => {
                     unsafe {
                         kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
-                            ap, bp, &outs, &eq_h, lo_size, cfold8, b_kappa8, wt_casc, bc, kappa6,
+                            ap, bp, &outs, &eq_h, span_lo, cfold8, b_kappa8, wt_span, bc, kappa6,
                         )
                     }
                 };
@@ -813,10 +819,19 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
             };
             (out[0], out[1], [out[2], out[3], out[4], out[5], out[6], out[7]], la7)
         };
-        if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
-            crate::flat_par::team_map_reduce(groups, leaf8, id, op)
+        if r345_tail_quarter_enabled()
+            && groups >= 64
+            && lo_size.is_multiple_of(256)
+            && cpc.is_multiple_of(4)
+            && chunk_a.is_multiple_of(16)
+            && chunk_b.is_multiple_of(16)
+        {
+            let tail_groups = 24usize.min(groups / 2);
+            dispatch_r345_octa_groups(groups, tail_groups, leaf8_span, id, op)
+        } else if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            crate::flat_par::team_map_reduce(groups, |g| leaf8_span(g, None), id, op)
         } else {
-            (0..groups).into_par_iter().map(leaf8).reduce(id, op)
+            (0..groups).into_par_iter().map(|g| leaf8_span(g, None)).reduce(id, op)
         }
     });
     #[cfg(not(all(
@@ -857,4 +872,288 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         Round4Lookahead::from_flat(&la7_acc).scaled((r_next5[1] * r_next5[2]).inv())
     });
     (r_next5[0] * sum1, sum_inf, la, la7)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+fn r345_tail_quarter_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R345_TAIL_QUARTER").is_none());
+    *ON
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    )
+))]
+fn dispatch_r345_octa_groups<T, F, I, Op>(
+    groups: usize,
+    tail_groups: usize,
+    run_span: F,
+    id: I,
+    op: Op,
+) -> T
+where
+    T: Send,
+    F: Fn(usize, Option<usize>) -> T + Sync,
+    I: Fn() -> T + Sync + Send,
+    Op: Fn(T, T) -> T + Sync + Send,
+{
+    #[repr(align(64))]
+    struct PadAtomic(core::sync::atomic::AtomicUsize);
+    let bulk = groups.saturating_sub(tail_groups);
+    let bulk_q = 4 * bulk;
+    let total_q = 4 * groups;
+    let workers = rayon::current_num_threads().max(1);
+    let next = PadAtomic(core::sync::atomic::AtomicUsize::new(0));
+    let worker = |_: usize| -> T {
+        let mut acc = id();
+        let mut cur = next.0.load(core::sync::atomic::Ordering::Relaxed);
+        while cur < bulk_q {
+            let avail_groups = (bulk_q - cur) / 4;
+            let rem_groups = (total_q - cur) / 4;
+            let take_groups = (rem_groups / (2 * workers)).max(1).min(avail_groups);
+            let next_q = cur + 4 * take_groups;
+            match next.0.compare_exchange_weak(
+                cur,
+                next_q,
+                core::sync::atomic::Ordering::Relaxed,
+                core::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let g0 = cur / 4;
+                    for g in g0..g0 + take_groups {
+                        acc = op(acc, run_span(g, None));
+                    }
+                    cur = next.0.load(core::sync::atomic::Ordering::Relaxed);
+                }
+                Err(now) => cur = now,
+            }
+        }
+        loop {
+            let idx = next.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if idx >= total_q {
+                break;
+            }
+            let off = idx - bulk_q;
+            acc = op(acc, run_span(bulk + off / 4, Some(off % 4)));
+        }
+        acc
+    };
+    if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+        crate::flat_par::team_map_reduce(workers, worker, &id, &op)
+    } else {
+        use rayon::prelude::*;
+        (0..workers).into_par_iter().map(worker).reduce(&id, &op)
+    }
+}
+
+#[cfg(test)]
+mod r345_tail_quarter_tests {
+    use super::*;
+
+    #[test]
+    fn r345_tail_quarter_scheduler_partitions_all_groups() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let groups = 1024usize;
+        let tail = 24usize;
+        let bulk = groups - tail;
+        let full_hits: Vec<AtomicUsize> = (0..groups).map(|_| AtomicUsize::new(0)).collect();
+        let q_hits: Vec<AtomicUsize> = (0..groups * 4).map(|_| AtomicUsize::new(0)).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        let got = pool.install(|| {
+            dispatch_r345_octa_groups(
+                groups,
+                tail,
+                |g, q| match q {
+                    None => {
+                        full_hits[g].fetch_add(1, Ordering::Relaxed);
+                        ((g as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    }
+                    Some(qi) => {
+                        q_hits[g * 4 + qi].fetch_add(1, Ordering::Relaxed);
+                        (((g * 4 + qi) as u64) + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    }
+                },
+                || 0u64,
+                |a, b| a ^ b,
+            )
+        });
+        let mut want = 0u64;
+        for g in 0..bulk {
+            assert_eq!(full_hits[g].load(Ordering::Relaxed), 1, "bulk g={g}");
+            for qi in 0..4 {
+                assert_eq!(q_hits[g * 4 + qi].load(Ordering::Relaxed), 0, "bulk q g={g} qi={qi}");
+            }
+            want ^= ((g as u64) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        for g in bulk..groups {
+            assert_eq!(full_hits[g].load(Ordering::Relaxed), 0, "tail full g={g}");
+            for qi in 0..4 {
+                assert_eq!(q_hits[g * 4 + qi].load(Ordering::Relaxed), 1, "tail q g={g} qi={qi}");
+                want ^= (((g * 4 + qi) as u64) + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            }
+        }
+        assert_eq!(got, want);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "vpclmulqdq",
+        target_feature = "gfni"
+    ))]
+    #[test]
+    fn r345_quarter_span_matches_full_octa_leaf() {
+        use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES};
+        #[repr(C, align(64))]
+        #[derive(Clone, Copy)]
+        struct Align64([F128; 4]);
+        fn next(s: &mut u64) -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        }
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        let mut table_data = vec![F128::ZERO; 8 * 256];
+        for v in &mut table_data {
+            *v = F128::new(next(&mut s), next(&mut s));
+        }
+        let rho = [
+            F128::new(next(&mut s), next(&mut s)),
+            F128::new(next(&mut s), next(&mut s)),
+            F128::new(next(&mut s), next(&mut s)),
+        ];
+        let one = F128::ONE;
+        let (r1, r2, r3) = (rho[0], rho[1], rho[2]);
+        let cfold8 = kernels::x86_64::build_cfold_mats8(
+            &table_data,
+            [(one + r1) * (one + r2), r1 * (one + r2), (one + r1) * r2, r1 * r2],
+            r3,
+        );
+        let b_kappa8 = kernels::x86_64::OctaBC8Kappa::new(&cfold8);
+        let bc: [F128; 4] = std::array::from_fn(|_| F128::new(next(&mut s), next(&mut s)));
+        let kappa6 = F128::new(next(&mut s), next(&mut s));
+        let eq_hi: [F128; 8] = std::array::from_fn(|_| F128::new(next(&mut s), next(&mut s)));
+
+        for &lo_size in &[256usize, 512usize] {
+            let cpc = lo_size / 16;
+            let mut oa = vec![0u8; cpc * A_OCTA_BYTES];
+            let mut ob = vec![0u8; cpc * B_OCTA_BYTES];
+            for b in &mut oa {
+                *b = next(&mut s) as u8;
+            }
+            for b in &mut ob {
+                *b = next(&mut s) as u8;
+            }
+            let eq_lo: Vec<F128> =
+                (0..lo_size).map(|_| F128::new(next(&mut s), next(&mut s))).collect();
+            let wt_casc = build_w_pair_table_casc(&eq_lo);
+            for &(nt, b7, a31) in &[
+                (false, true, true),
+                (true, true, true),
+                (false, true, false),
+                (false, false, false),
+            ] {
+                let chunk_a = if a31 { 31 * (2 * lo_size) / 32 } else { 2 * lo_size };
+                let chunk_b = if b7 { 7 * (2 * lo_size) / 8 } else { 2 * lo_size };
+                assert!(chunk_a.is_multiple_of(16) && chunk_b.is_multiple_of(16));
+                let mut want_a = vec![Align64([F128::ZERO; 4]); 8 * (chunk_a / 4)];
+                let mut want_b = vec![Align64([F128::ZERO; 4]); 8 * (chunk_b / 4)];
+                let mut got_a = vec![Align64([F128::ZERO; 4]); 8 * (chunk_a / 4)];
+                let mut got_b = vec![Align64([F128::ZERO; 4]); 8 * (chunk_b / 4)];
+                let run = |ap: *const u8,
+                           bp: *const u8,
+                           outs: &[(*mut F128, *mut F128); 8],
+                           span_lo: usize,
+                           wt: &[F128]| {
+                    macro_rules! call {
+                        ($nt:literal, $b7:literal, $a31:literal) => {
+                            unsafe {
+                                kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
+                                    ap, bp, outs, &eq_hi, span_lo, &cfold8, &b_kappa8, wt, &bc,
+                                    kappa6,
+                                )
+                            }
+                        };
+                    }
+                    match (nt, b7, a31) {
+                        (true, true, true) => call!(true, true, true),
+                        (false, true, true) => call!(false, true, true),
+                        (false, true, false) => call!(false, true, false),
+                        _ => call!(false, false, false),
+                    }
+                };
+                let want_outs: [(*mut F128, *mut F128); 8] = std::array::from_fn(|lane| unsafe {
+                    (
+                        (want_a.as_mut_ptr() as *mut F128).add(lane * chunk_a),
+                        (want_b.as_mut_ptr() as *mut F128).add(lane * chunk_b),
+                    )
+                });
+                let (want_out, want_la7) =
+                    run(oa.as_ptr(), ob.as_ptr(), &want_outs, lo_size, &wt_casc);
+
+                let (span_lo, span_cpc, span_a, span_b) =
+                    (lo_size / 4, cpc / 4, chunk_a / 4, chunk_b / 4);
+                let mut got_out = [F128::ZERO; 8];
+                let mut got_la7 = [F128::ZERO; 18];
+                for q in 0..4usize {
+                    let q_outs: [(*mut F128, *mut F128); 8] = std::array::from_fn(|lane| unsafe {
+                        (
+                            (got_a.as_mut_ptr() as *mut F128).add(lane * chunk_a + q * span_a),
+                            (got_b.as_mut_ptr() as *mut F128).add(lane * chunk_b + q * span_b),
+                        )
+                    });
+                    let (q_out, q_la7) = run(
+                        unsafe { oa.as_ptr().add(q * span_cpc * A_OCTA_BYTES) },
+                        unsafe { ob.as_ptr().add(q * span_cpc * B_OCTA_BYTES) },
+                        &q_outs,
+                        span_lo,
+                        &wt_casc[q * span_lo..(q + 1) * span_lo],
+                    );
+                    for k in 0..8 {
+                        got_out[k] += q_out[k];
+                    }
+                    for k in 0..18 {
+                        got_la7[k] += q_la7[k];
+                    }
+                }
+                assert_eq!(got_out, want_out, "out lo={lo_size} nt={nt} b7={b7} a31={a31}");
+                assert_eq!(got_la7, want_la7, "la7 lo={lo_size} nt={nt} b7={b7} a31={a31}");
+                let want_a_f: &[F128] = unsafe {
+                    core::slice::from_raw_parts(want_a.as_ptr() as *const F128, 8 * chunk_a)
+                };
+                let got_a_f: &[F128] = unsafe {
+                    core::slice::from_raw_parts(got_a.as_ptr() as *const F128, 8 * chunk_a)
+                };
+                let want_b_f: &[F128] = unsafe {
+                    core::slice::from_raw_parts(want_b.as_ptr() as *const F128, 8 * chunk_b)
+                };
+                let got_b_f: &[F128] = unsafe {
+                    core::slice::from_raw_parts(got_b.as_ptr() as *const F128, 8 * chunk_b)
+                };
+                assert_eq!(got_a_f, want_a_f, "a_out lo={lo_size} nt={nt} b7={b7} a31={a31}");
+                assert_eq!(got_b_f, want_b_f, "b_out lo={lo_size} nt={nt} b7={b7} a31={a31}");
+            }
+        }
+    }
 }

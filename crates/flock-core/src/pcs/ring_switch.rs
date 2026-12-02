@@ -3240,6 +3240,63 @@ fn sl2_wpar_enabled() -> bool {
     *ON
 }
 
+/// `FLOCK_NO_RS_TAIL_OPT=1` disables the `O(1)` `x^bit_lo` jump in
+/// `direct_fold8_w_rows`, zero-clone `sl2_colpar` reduction, and deferring
+/// `eq128` / `s_hat_v` transpose / `inner_product` into the parallel claim tail.
+fn rs_tail_opt_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_TAIL_OPT").is_none());
+    *ON
+}
+
+/// Fill a 128-entry `eq(r_dprime, ·)` table directly on the stack (`r.len() == 7`)
+/// using the exact same LSB-first doubling-in-half formula as
+/// `crate::lincheck::build_eq_table`.
+#[inline]
+fn build_eq128_stack(point: &[F128], out: &mut [F128; 1usize << LOG_PACKING]) {
+    debug_assert_eq!(point.len(), LOG_PACKING);
+    out[0] = F128::ONE;
+    for (j, &r_j) in point.iter().enumerate() {
+        let len = 1usize << j;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        let start = if len >= 4 {
+            unsafe {
+                use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split};
+                use core::arch::x86_64::*;
+                let (m, m_x64) = ghash_broadcast_split(r_j);
+                let mut i = 0usize;
+                while i < len {
+                    let old = _mm512_loadu_si512(out.as_ptr().add(i).cast());
+                    let high = ghash_mul_x4_split(old, m, m_x64);
+                    let low = _mm512_xor_si512(old, high);
+                    _mm512_storeu_si512(out.as_mut_ptr().add(i + len).cast(), high);
+                    _mm512_storeu_si512(out.as_mut_ptr().add(i).cast(), low);
+                    i += 4;
+                }
+                len
+            }
+        } else {
+            0
+        };
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        let start = 0usize;
+        for i in start..len {
+            let v = out[i];
+            let hi = v * r_j;
+            out[i + len] = hi;
+            out[i] = v + hi;
+        }
+    }
+}
+
 /// Rows `bit_lo..bit_hi` of the W state (row `bit` = 64 F128 at `bit * 64`).
 #[cfg(all(
     target_arch = "x86_64",
@@ -3257,6 +3314,7 @@ unsafe fn direct_fold8_w_rows(
     bit_lo: usize,
     bit_hi: usize,
 ) {
+    use crate::field::gf2_128::x86_64::{ghash_broadcast_split, ghash_mul_x4_split};
     use crate::zerocheck::multilinear::kernels::x86_64::gfni_fold64_two_maps;
     use core::arch::x86_64::*;
 
@@ -3265,15 +3323,44 @@ unsafe fn direct_fold8_w_rows(
     let mut high_rows = core::mem::MaybeUninit::<[u64; 64]>::uninit();
     let low_ptr = low_rows.as_mut_ptr().cast::<u64>();
     let high_ptr = high_rows.as_mut_ptr().cast::<u64>();
-    for lane in 0..64 {
+    let start_bit = if bit_lo > 0 && bit_lo < n_packed && rs_tail_opt_enabled() {
+        // Jump straight to `low_eq[lane] * x^bit_lo` in 16 AVX-512 GHASH
+        // multiplies instead of stepping `mul_by_x` `bit_lo` times from 0.
+        let x_pow = if bit_lo < 64 {
+            F128::new(1u64 << bit_lo, 0)
+        } else {
+            F128::new(0, 1u64 << (bit_lo - 64))
+        };
         unsafe {
-            low_ptr.add(lane).write(low_eq[lane].lo);
-            high_ptr.add(lane).write(low_eq[lane].hi);
+            let (m, m_x64) = ghash_broadcast_split(x_pow);
+            let mut shifted = core::mem::MaybeUninit::<[F128; 64]>::uninit();
+            let sp = shifted.as_mut_ptr().cast::<F128>();
+            let mut g = 0usize;
+            while g < 64 {
+                let v = _mm512_loadu_si512(low_eq.as_ptr().add(g).cast());
+                let p = ghash_mul_x4_split(v, m, m_x64);
+                _mm512_storeu_si512(sp.add(g).cast(), p);
+                g += 4;
+            }
+            let shifted_ref = shifted.assume_init_ref();
+            for lane in 0..64 {
+                low_ptr.add(lane).write(shifted_ref[lane].lo);
+                high_ptr.add(lane).write(shifted_ref[lane].hi);
+            }
         }
-    }
+        bit_lo
+    } else {
+        for lane in 0..64 {
+            unsafe {
+                low_ptr.add(lane).write(low_eq[lane].lo);
+                high_ptr.add(lane).write(low_eq[lane].hi);
+            }
+        }
+        0
+    };
     let poly = _mm512_set1_epi64(0x87);
     let zero = _mm512_setzero_si512();
-    for bit in 0..bit_hi {
+    for bit in start_bit..bit_hi {
         // SAFETY: both input rows hold 64 initialized words, the destination
         // row covers 64 F128s, and the enclosing cfg supplies every feature.
         unsafe {
@@ -4196,14 +4283,33 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
             })
             .collect();
         crate::rstrace::ev("cp:col", 0);
-        for c in 0..2 {
-            let mut acc = parts[4 * c].clone();
-            for q in 1..4 {
-                for (x, y) in acc.iter_mut().zip(&parts[4 * c + q]) {
-                    *x += *y;
+        if rs_tail_opt_enabled() {
+            let mut it = parts.into_iter();
+            for dst in dense_s_hat_v.iter_mut().take(2) {
+                let mut acc = it.next().unwrap();
+                let p1 = it.next().unwrap();
+                let p2 = it.next().unwrap();
+                let p3 = it.next().unwrap();
+                for (((x, &a), &b), &c) in acc
+                    .iter_mut()
+                    .zip(p1.iter())
+                    .zip(p2.iter())
+                    .zip(p3.iter())
+                {
+                    *x = *x + a + b + c;
                 }
+                *dst = acc;
             }
-            dense_s_hat_v[c] = acc;
+        } else {
+            for c in 0..2 {
+                let mut acc = parts[4 * c].clone();
+                for q in 1..4 {
+                    for (x, y) in acc.iter_mut().zip(&parts[4 * c + q]) {
+                        *x += *y;
+                    }
+                }
+                dense_s_hat_v[c] = acc;
+            }
         }
     }
     for d in 0..dense_suffixes.len() {
@@ -4321,11 +4427,13 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
         s_hat_v_quad: Option<Vec<F128>>,
         s_hat_v_fold4: Option<Vec<F128>>,
         s_hat_v_fold8: Option<Vec<F128>>,
+        r_dprime: [F128; LOG_PACKING],
         sumcheck_claim: F128,
-        eq_r_dprime: Vec<F128>,
+        eq_r_dprime: Option<Vec<F128>>,
     }
     let mut work: Vec<ClaimWork> = Vec::with_capacity(n);
     let f8late = sl2_f8late_enabled();
+    let defer_eq_tail = rs_tail_opt_enabled();
     for i in 0..n {
         challenger.observe_label(b"flock-ring-switch-v0");
         let s_hat_v: Vec<F128> = match kinds[i] {
@@ -4358,21 +4466,32 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
         };
         crate::rstrace::ev("rs:pre", i as u32);
         challenger.observe_f128_slice(&s_hat_v);
-        let r_dprime = challenger.sample_f128_vec(LOG_PACKING);
+        let r_dprime_vec = challenger.sample_f128_vec(LOG_PACKING);
+        let r_dprime: [F128; LOG_PACKING] = r_dprime_vec
+            .try_into()
+            .expect("r_dprime has LOG_PACKING elements");
         crate::rstrace::ev("rs:smp", i as u32);
-        let eq_r_dprime = crate::lincheck::build_eq_table(&r_dprime);
-        crate::rstrace::ev("rs:eqt", i as u32);
 
-        let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
-        tensor_algebra_transpose_into(&s_hat_v, &mut s_hat_u);
-        let sumcheck_claim = inner_product(&s_hat_u, &eq_r_dprime);
-        crate::rstrace::ev("rs:ip", i as u32);
+        let (sumcheck_claim, eq_r_dprime) = if defer_eq_tail {
+            // Deferred to the parallel claim tail: neither `eq_r_dprime` nor
+            // `sumcheck_claim` touches the Fiat-Shamir challenger.
+            (F128::ZERO, None)
+        } else {
+            let eq = crate::lincheck::build_eq_table(&r_dprime);
+            crate::rstrace::ev("rs:eqt", i as u32);
+            let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
+            tensor_algebra_transpose_into(&s_hat_v, &mut s_hat_u);
+            let claim = inner_product(&s_hat_u, &eq);
+            crate::rstrace::ev("rs:ip", i as u32);
+            (claim, Some(eq))
+        };
 
         work.push(ClaimWork {
             s_hat_v,
             s_hat_v_quad,
             s_hat_v_fold4,
             s_hat_v_fold8,
+            r_dprime,
             sumcheck_claim,
             eq_r_dprime,
         });
@@ -4406,8 +4525,19 @@ pub fn prove_batched_padded_with_precomputed_elidable<Ch: Challenger>(
     let claim_output =
         |i: usize, mut w: ClaimWork, g: F128| -> (RingSwitchProof, RingSwitchBatchOutput) {
             crate::rstrace::ev("rs:c0", i as u32);
-            let mut scaled_eq_r_dprime = crate::alloc_uninit_vec::<F128>(w.eq_r_dprime.len());
-            crate::field::f128_slice::scale_slice(&mut scaled_eq_r_dprime, &w.eq_r_dprime, g);
+            let mut scaled_eq_r_dprime = [F128::ZERO; 1usize << LOG_PACKING];
+            if let Some(eq_vec) = w.eq_r_dprime.as_deref() {
+                crate::field::f128_slice::scale_slice(&mut scaled_eq_r_dprime, eq_vec, g);
+            } else {
+                let mut eq_stack = [F128::ZERO; 1usize << LOG_PACKING];
+                build_eq128_stack(&w.r_dprime, &mut eq_stack);
+                crate::rstrace::ev("rs:eqt", i as u32);
+                let mut s_hat_u = [F128::ZERO; 1usize << LOG_PACKING];
+                tensor_algebra_transpose_into(&w.s_hat_v, &mut s_hat_u);
+                w.sumcheck_claim = inner_product(&s_hat_u, &eq_stack);
+                crate::rstrace::ev("rs:ip", i as u32);
+                crate::field::f128_slice::scale_slice(&mut scaled_eq_r_dprime, &eq_stack, g);
+            }
             let wants_direct = !elide_basis
                 && (w.s_hat_v_quad.is_some() || (retain_direct_c && i == 1));
             #[cfg(all(
@@ -6400,6 +6530,47 @@ mod tests {
             let r: Vec<F128> = (0..n).map(|_| rng.f128()).collect();
             assert_eq!(build_eq_parallel(&r), two_mul(&r), "n={n}");
             assert_eq!(build_eq_parallel(&r), build_eq(&r), "vs sequential n={n}");
+        }
+    }
+
+    #[test]
+    fn rs_tail_opt_eq128_and_w_rows_jump_match_reference() {
+        let mut rng = Rng::new(0x5A11_0E07_128u64);
+        for trial in 0..8 {
+            let r: [F128; LOG_PACKING] = core::array::from_fn(|_| rng.f128());
+            let mut stack_eq = [F128::ZERO; 1usize << LOG_PACKING];
+            build_eq128_stack(&r, &mut stack_eq);
+            let ref_eq = crate::lincheck::build_eq_table(&r);
+            assert_eq!(&stack_eq[..], &ref_eq[..], "eq128 mismatch trial={trial}");
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512vbmi",
+            target_feature = "vpclmulqdq",
+            target_feature = "gfni"
+        ))]
+        {
+            let n_packed = 1usize << LOG_PACKING;
+            let low_eq: [F128; 64] = core::array::from_fn(|_| rng.f128());
+            let generators: Vec<F128> = (0..n_packed).map(|_| rng.f128()).collect();
+            let table = build_direct_fold8_table_from_generators(&generators);
+            let fold8: Vec<F128> = (0..64 * n_packed).map(|_| rng.f128()).collect();
+            let (_a_ref, w_ref, _) = direct_fold8_states_seq(&fold8, &low_eq, &table);
+            let map = build_gfni_direct_fold_map_from_generators(&generators);
+            let mut w_got = vec![F128::ZERO; 64 * n_packed];
+            for k in 0..8usize {
+                unsafe {
+                    direct_fold8_w_rows(
+                        &low_eq,
+                        &map,
+                        w_got.as_mut_ptr(),
+                        k * n_packed / 8,
+                        (k + 1) * n_packed / 8,
+                    );
+                }
+            }
+            assert_eq!(w_got, w_ref, "direct_fold8_w_rows x^bit_lo jump mismatch");
         }
     }
 }

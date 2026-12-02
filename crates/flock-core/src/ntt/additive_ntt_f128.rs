@@ -170,10 +170,22 @@ fn cached_standard_twiddles(dim: usize, evals: &[Vec<F128>]) -> Option<Arc<[F128
     Some(
         tables[dim]
             .get_or_init(|| {
-                Arc::from(
+                let table: Arc<[F128]> = Arc::from(
                     precompute_twiddles(evals)
                         .expect("standard production domain should fit twiddle cache"),
-                )
+                );
+                // Collapse the process-lifetime multi-MiB twiddle tables (16 MiB
+                // at L0 dim=20, 4 MiB at L1 dim=18) onto 2 MiB huge pages once
+                // during warmup so all 16 threads read them without 4K dTLB misses.
+                // `FLOCK_NO_TWIDDLE_THP=1` disables this hint.
+                static TWIDDLE_THP: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+                    std::env::var_os("FLOCK_NO_TWIDDLE_THP").is_none()
+                });
+                let bytes = table.len() * core::mem::size_of::<F128>();
+                if *TWIDDLE_THP && bytes >= (2 << 20) {
+                    let _ = crate::collapse_hugepages(table.as_ptr() as *mut u8, bytes);
+                }
+                table
             })
             .clone(),
     )
@@ -224,8 +236,18 @@ fn ntt_lone_top_bump_disabled() -> bool {
 
 fn od_commit_team(n_subs: usize) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    static MAX_SUBS: OnceLock<usize> = OnceLock::new();
+    let max_subs = *MAX_SUBS.get_or_init(|| {
+        if std::env::var_os("FLOCK_NO_OPEN_TEAM_CAPS").is_some()
+            || std::env::var_os("FLOCK_NO_OPEN_COMMIT_TEAM256").is_some()
+        {
+            64
+        } else {
+            256
+        }
+    });
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_OD_CTEAM").is_none())
-        && (2..=64).contains(&n_subs)
+        && (2..=max_subs).contains(&n_subs)
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
 }
@@ -354,6 +376,29 @@ fn deep_block_fuse_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_DEEP_BLOCK_FUSE").is_none())
 }
+
+/// `FLOCK_NO_FUSED_L1_NTT_MERKLE=1` restores full-subgroup sweeps on recursive
+/// Ligerito commits (`num_ntts == 8`, L1/L2/L3); by default the final 6/7/8
+/// layers fuse per 128-row (`16 KiB`) L1D-resident tile straight into the
+/// Merkle leaf-hash callback (`16 KiB` tile + `3 KiB` scratch <= `24 KiB`
+/// SMT-2 L1D budget).
+#[inline]
+fn fused_l1_ntt_merkle_enabled() -> bool {
+    #[cfg(test)]
+    if FUSED_L1_NTT_MERKLE_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FLOCK_NO_FUSED_L1_NTT_MERKLE").is_none())
+}
+
+#[cfg(test)]
+pub(crate) static FUSED_L1_NTT_MERKLE_TEST_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static FUSED_L1_NTT_MERKLE_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Decode exactly two distinct, ordered sibling CPUs. Linux cpu lists may
 /// spell adjacent IDs as a range; all affinity/pool coverage checks remain in
@@ -4111,6 +4156,51 @@ impl AdditiveNttF128 {
         tw2_block: &[[[F128; 2]; 3]; 16],
         blocked: bool,
     ) {
+        #[cfg(all(target_os = "linux", target_feature = "avx512bw"))]
+        if ALIGNED_ZMM
+            && blocked
+            && stage_perm
+            && row_len == 64
+            && block_size == (1 << 17)
+            && sub_stride == (1 << 11)
+            && kernels::pub2_block_fast_active()
+        {
+            unsafe {
+                let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
+                kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+            }
+            return;
+        }
+        unsafe {
+            self.seed_top_publish2_block_fallback::<ALIGNED_ZMM>(
+                region, base, block, row_len, block_size, sub_stride, r, lanes2, stage_perm,
+                tw2_block, blocked,
+            );
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    unsafe fn seed_top_publish2_block_fallback<const ALIGNED_ZMM: bool>(
+        &self,
+        region: *mut F128,
+        base: *mut F128,
+        block: usize,
+        row_len: usize,
+        block_size: usize,
+        sub_stride: usize,
+        r: usize,
+        lanes2: usize,
+        stage_perm: bool,
+        tw2_block: &[[[F128; 2]; 3]; 16],
+        blocked: bool,
+    ) {
         if !kernels::publish_nt_hot_enabled() {
             unsafe {
                 self.seed_top_publish2_block_rec::<ALIGNED_ZMM>(
@@ -5110,6 +5200,11 @@ impl AdditiveNttF128 {
             && deep_block_fuse_enabled();
 
         let rs_f33 = force_n_top.is_some() && rs_f33_enabled();
+        let fused_l1_merkle = num_ntts == 8
+            && odd_tail == 0
+            && sub_size_positions >= 1024
+            && !ntt_fused3_disabled()
+            && fused_l1_ntt_merkle_enabled();
         let deep_sub = |sub_idx: usize,
                         sub_data: &mut [F128],
                         block_cb: Option<&(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync)>,
@@ -5181,6 +5276,23 @@ impl AdditiveNttF128 {
                 let mut layer = n_top.max(start_layer);
                 while layer < log_d {
                     crate::rstrace::evd("dl", layer as u32);
+                    if fused_l1_merkle
+                        && let Some(cb) = block_cb
+                        && self.deep_sub_fused_l1_merkle(
+                            sub_idx,
+                            sub_data,
+                            cb,
+                            n_top,
+                            layer,
+                            log_d,
+                            num_ntts,
+                            sub_size_positions,
+                            rs_f33,
+                            hint,
+                        )
+                    {
+                        return true;
+                    }
                     let layer_in_sub = layer - n_top;
                     let num_blocks_in_sub = 1usize << layer_in_sub;
                     let block_size = 1usize << (log_d - layer);
@@ -6844,6 +6956,208 @@ impl AdditiveNttF128 {
             );
         }
         true
+    }
+
+    /// L1D-resident recursive commit tail fusion (`num_ntts == 8`, 128 B leaves):
+    /// fuses the final 6 (L1 `rs_f33`), 7 (L2), or 8 (L3) deep layers per
+    /// 128-row (`16 KiB`) tile straight into the Merkle leaf-hash callback so
+    /// each tile stays L1D-hot across the final NTT sweeps and leaf hashing
+    /// (`16 KiB` tile + `3 KiB` Merkle scratch <= `24 KiB` SMT-2 L1D budget).
+    /// Returns `true` when it consumed the remainder of `sub_data` and invoked
+    /// `cb` for every 128-row tile in ascending order.
+    #[cfg(any(
+        all(target_arch = "aarch64", target_feature = "aes"),
+        all(target_arch = "x86_64", target_feature = "pclmulqdq"),
+    ))]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn deep_sub_fused_l1_merkle(
+        &self,
+        sub_idx: usize,
+        sub_data: &mut [F128],
+        cb: &(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync),
+        n_top: usize,
+        layer: usize,
+        log_d: usize,
+        num_ntts: usize,
+        sub_size_positions: usize,
+        rs_f33: bool,
+        hint: u8,
+    ) -> bool {
+        let rem = log_d - layer;
+        let num_blocks_in_sub = 1usize << (layer - n_top);
+        if rem == 6 && rs_f33 {
+            // L1 (seed6 deep pass, log_d=18, layer=12): pair adjacent 64-row
+            // blocks into 128-row (16 KiB) tiles so layers 12..15 + 15..18 +
+            // Merkle leaf hash execute inside L1D without subgroup re-reads.
+            let block_bytes = 64 * num_ntts;
+            let tile_elems = 128 * num_ntts;
+            let num_tiles = num_blocks_in_sub >> 1;
+            let nn8 = num_ntts * 8;
+            let layer3 = layer + 3;
+            #[cfg(test)]
+            {
+                FUSED3_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FUSED_L1_NTT_MERKLE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for tile in 0..num_tiles {
+                let tile_start = tile * tile_elems;
+                let tile_slice = &mut sub_data[tile_start..tile_start + tile_elems];
+                for half in 0..2usize {
+                    let b64 = tile * 2 + half;
+                    let global_b64 = sub_idx * num_blocks_in_sub + b64;
+                    let mut tw = [F128 { lo: 0, hi: 0 }; 7];
+                    tw[0] = self.twiddle(layer, global_b64);
+                    for s in 0..2 {
+                        tw[1 + s] = self.twiddle(layer + 1, 2 * global_b64 + s);
+                    }
+                    for s in 0..4 {
+                        tw[3 + s] = self.twiddle(layer + 2, 4 * global_b64 + s);
+                    }
+                    let blk64 = &mut tile_slice[half * block_bytes..(half + 1) * block_bytes];
+                    // SAFETY: eight consecutive super-rows of `nn8` lanes owned
+                    // exclusively by this sub-group task.
+                    unsafe {
+                        kernels::butterfly_fused_3layer_rows(
+                            blk64.as_mut_ptr(),
+                            nn8,
+                            nn8,
+                            &tw,
+                        );
+                    }
+                    for s8 in 0..8usize {
+                        let global_b8 = global_b64 * 8 + s8;
+                        let mut tw3 = [F128 { lo: 0, hi: 0 }; 7];
+                        tw3[0] = self.twiddle(layer3, global_b8);
+                        for s in 0..2 {
+                            tw3[1 + s] = self.twiddle(layer3 + 1, 2 * global_b8 + s);
+                        }
+                        for s in 0..4 {
+                            tw3[3 + s] = self.twiddle(layer3 + 2, 4 * global_b8 + s);
+                        }
+                        let eight = &mut blk64[s8 * 8 * num_ntts..(s8 + 1) * 8 * num_ntts];
+                        // SAFETY: eight consecutive rows of `num_ntts` lanes
+                        // inside `blk64`, owned exclusively by this task.
+                        unsafe {
+                            kernels::butterfly_fused_3layer_rows(
+                                eight.as_mut_ptr(),
+                                num_ntts,
+                                num_ntts,
+                                &tw3,
+                            );
+                        }
+                    }
+                }
+                let lo = sub_idx * sub_size_positions + tile * 128;
+                cb(lo..lo + 128, tile_slice);
+            }
+            return true;
+        }
+        if rem == 7 {
+            // L2 (log_d=16, layer=9): each 128-row (16 KiB) block runs
+            // fused-4 (layers 9..13) + fused-3 (layers 13..16) + Merkle hash
+            // in L1D.
+            let tile_elems = 128 * num_ntts;
+            let layer3 = layer + 4;
+            #[cfg(test)]
+            {
+                FUSED3_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                FUSED_L1_NTT_MERKLE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for tile in 0..num_blocks_in_sub {
+                let global_b128 = sub_idx * num_blocks_in_sub + tile;
+                let mut tw4 = [F128 { lo: 0, hi: 0 }; 15];
+                tw4[0] = self.twiddle(layer, global_b128);
+                for s in 0..2 {
+                    tw4[1 + s] = self.twiddle(layer + 1, 2 * global_b128 + s);
+                }
+                for s in 0..4 {
+                    tw4[3 + s] = self.twiddle(layer + 2, 4 * global_b128 + s);
+                }
+                for s in 0..8 {
+                    tw4[7 + s] = self.twiddle(layer + 3, 8 * global_b128 + s);
+                }
+                let tile_start = tile * tile_elems;
+                let blk = &mut sub_data[tile_start..tile_start + tile_elems];
+                butterfly_interleaved_fused_4layer_rows(blk, &tw4, 8, num_ntts, 0, hint);
+                for s8 in 0..16usize {
+                    let global_b8 = global_b128 * 16 + s8;
+                    let mut tw3 = [F128 { lo: 0, hi: 0 }; 7];
+                    tw3[0] = self.twiddle(layer3, global_b8);
+                    for s in 0..2 {
+                        tw3[1 + s] = self.twiddle(layer3 + 1, 2 * global_b8 + s);
+                    }
+                    for s in 0..4 {
+                        tw3[3 + s] = self.twiddle(layer3 + 2, 4 * global_b8 + s);
+                    }
+                    let eight = &mut blk[s8 * 8 * num_ntts..(s8 + 1) * 8 * num_ntts];
+                    // SAFETY: eight consecutive rows of `num_ntts` lanes
+                    // inside `blk`, owned exclusively by this task.
+                    unsafe {
+                        kernels::butterfly_fused_3layer_rows(
+                            eight.as_mut_ptr(),
+                            num_ntts,
+                            num_ntts,
+                            &tw3,
+                        );
+                    }
+                }
+                let lo = sub_idx * sub_size_positions + tile * 128;
+                cb(lo..lo + 128, blk);
+            }
+            return true;
+        }
+        if rem == 8 {
+            // L3 (log_d=14, layer=6): per 256-row block run fused-4 (layers
+            // 6..10), then per 128-row (16 KiB) half run fused-4 (layers
+            // 10..14) + Merkle leaf hash while L1D-hot.
+            let block_bytes = 256 * num_ntts;
+            let half_elems = 128 * num_ntts;
+            let b16_elems = 16 * num_ntts;
+            let layer2 = layer + 4;
+            #[cfg(test)]
+            FUSED_L1_NTT_MERKLE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for b256 in 0..num_blocks_in_sub {
+                let global_b256 = sub_idx * num_blocks_in_sub + b256;
+                let mut tw4_a = [F128 { lo: 0, hi: 0 }; 15];
+                tw4_a[0] = self.twiddle(layer, global_b256);
+                for s in 0..2 {
+                    tw4_a[1 + s] = self.twiddle(layer + 1, 2 * global_b256 + s);
+                }
+                for s in 0..4 {
+                    tw4_a[3 + s] = self.twiddle(layer + 2, 4 * global_b256 + s);
+                }
+                for s in 0..8 {
+                    tw4_a[7 + s] = self.twiddle(layer + 3, 8 * global_b256 + s);
+                }
+                let b256_start = b256 * block_bytes;
+                let blk256 = &mut sub_data[b256_start..b256_start + block_bytes];
+                butterfly_interleaved_fused_4layer_rows(blk256, &tw4_a, 16, num_ntts, 0, hint);
+                for h in 0..2usize {
+                    let half_blk = &mut blk256[h * half_elems..(h + 1) * half_elems];
+                    for s16 in 0..8usize {
+                        let global_b16 = global_b256 * 16 + h * 8 + s16;
+                        let mut tw4_b = [F128 { lo: 0, hi: 0 }; 15];
+                        tw4_b[0] = self.twiddle(layer2, global_b16);
+                        for s in 0..2 {
+                            tw4_b[1 + s] = self.twiddle(layer2 + 1, 2 * global_b16 + s);
+                        }
+                        for s in 0..4 {
+                            tw4_b[3 + s] = self.twiddle(layer2 + 2, 4 * global_b16 + s);
+                        }
+                        for s in 0..8 {
+                            tw4_b[7 + s] = self.twiddle(layer2 + 3, 8 * global_b16 + s);
+                        }
+                        let blk16 = &mut half_blk[s16 * b16_elems..(s16 + 1) * b16_elems];
+                        butterfly_interleaved_fused_4layer_rows(blk16, &tw4_b, 1, num_ntts, 0, hint);
+                    }
+                    let lo = sub_idx * sub_size_positions + (b256 * 2 + h) * 128;
+                    cb(lo..lo + 128, half_blk);
+                }
+            }
+            return true;
+        }
+        false
     }
 }
 
@@ -10630,6 +10944,134 @@ mod st2_tests {
                         .find(|&j| (0..16).any(|t| j * g4_base + t * g4_stride == row))
                         .unwrap();
                     assert_eq!(j < 2, kpair % 2 == 0, "perm={perm} kpair={kpair} kbit={kbit}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn pub2_block_aligned_matches_incumbent() {
+        for block in 0..8usize {
+            for r in 0..2048usize {
+                let mut dst_row = ranked_blocked_row(block * (1 << 17) + r);
+                for m in 0..16usize {
+                    for q in 0..4usize {
+                        let p = block * (1 << 17) + r + (4 * m + q) * (1 << 11);
+                        assert_eq!(dst_row + q * 128, ranked_blocked_row(p));
+                    }
+                    dst_row += if (m & 3) == 3 {
+                        (1 << 15) - 12 * 128
+                    } else {
+                        4 * 128
+                    };
+                }
+            }
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let x64 = F128 { lo: 0, hi: 1 };
+        let poison = F128 {
+            lo: 0x5a5a_5a5a_5a5a_5a5a,
+            hi: 0xa5a5_a5a5_a5a5_a5a5,
+        };
+        const SPAN_ROWS: usize = 3 * (1 << 15) + 16 * 128;
+        let mut region = vec![F128::ZERO; 64 * 64];
+        for v in &mut region {
+            *v = F128::new(next(), next());
+        }
+        let mut tw2: [[[F128; 2]; 3]; 16] = core::array::from_fn(|m| {
+            let mut mk = |idx: usize| -> F128 {
+                if m == 0 && idx == 0 {
+                    F128::ZERO
+                } else if m == 1 && idx == 1 {
+                    F128::new(next(), 0)
+                } else if m == 2 {
+                    F128::new(next(), 0)
+                } else {
+                    F128::new(next(), next())
+                }
+            };
+            let t0 = mk(0);
+            let t1 = mk(1);
+            let t2 = mk(2);
+            [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
+        });
+        tw2[15][0][0] = F128::new(next() | 1, next() | 1);
+        tw2[15][0][1] = tw2[15][0][0] * x64;
+
+        let mut got_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let mut exp_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let align64 = |v: &mut Vec<F128>| -> usize {
+            let p = v.as_mut_ptr() as usize;
+            let rem = p % 64;
+            if rem == 0 { 0 } else { (64 - rem) / core::mem::size_of::<F128>() }
+        };
+        let goff = align64(&mut got_raw);
+        let eoff = align64(&mut exp_raw);
+
+        for lanes2 in [
+            64usize,
+            60,
+            60 | kernels::ZT_SKIP,
+            60 | kernels::ZT_SKIP | kernels::ZT_POISON,
+        ] {
+            for m in 0..16usize {
+                let g = m >> 2;
+                let base_row = g * (1 << 15) + (m & 3) * 4 * 128;
+                for q in 0..4usize {
+                    let row = base_row + q * 128;
+                    for lane in 0..64 {
+                        got_raw[goff + row * 64 + lane] = poison;
+                        exp_raw[eoff + row * 64 + lane] = poison;
+                    }
+                    let guard = row + 1;
+                    got_raw[goff + guard * 64] = poison;
+                    exp_raw[eoff + guard * 64] = poison;
+                }
+            }
+            unsafe {
+                let got_dst0 = got_raw.as_mut_ptr().add(goff);
+                let exp_dst0 = exp_raw.as_mut_ptr().add(eoff);
+                kernels::publish2_block_aligned(region.as_ptr(), &tw2, got_dst0, lanes2);
+                for (m, tw_pairs) in tw2.iter().enumerate() {
+                    let p = region.as_ptr().add(seed_top_stage_row(4 * m, true) * 64);
+                    let g = m >> 2;
+                    let base_row = g * (1 << 15) + (m & 3) * 4 * 128;
+                    kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                        p,
+                        16 * 64,
+                        exp_dst0.add(base_row * 64),
+                        exp_dst0.add((base_row + 128) * 64),
+                        exp_dst0.add((base_row + 256) * 64),
+                        exp_dst0.add((base_row + 384) * 64),
+                        lanes2,
+                        tw_pairs,
+                    );
+                }
+                core::arch::x86_64::_mm_sfence();
+            }
+            for m in 0..16usize {
+                let g = m >> 2;
+                let base_row = g * (1 << 15) + (m & 3) * 4 * 128;
+                for q in 0..4usize {
+                    let row = base_row + q * 128;
+                    let g_slice = &got_raw[goff + row * 64..goff + (row + 1) * 64];
+                    let e_slice = &exp_raw[eoff + row * 64..eoff + (row + 1) * 64];
+                    assert_eq!(g_slice, e_slice, "pub2_block mismatch lanes2={lanes2:#x} m={m} q={q}");
+                    assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
                 }
             }
         }

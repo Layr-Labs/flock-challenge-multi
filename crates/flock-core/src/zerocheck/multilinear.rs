@@ -2684,8 +2684,26 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
             }
         },
     );
+    static R2_TEAM_IDLE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_TEAM_IDLE").is_none());
     let (mut sum1_even, mut sum_inf_even, mut agg, mut r4_flat, vsum) =
-        if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
+        if *R2_TEAM_IDLE && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
+            if *GL1_DIDLE && canon_elided.is_some() {
+                let rows = canon_elided.unwrap();
+                crate::flat_par::team_map_reduce_idle(hi_size, leaf, id, op, || {
+                    early_d = Some(round2_canonical_window_deltas(table, mlv_challenges, rows));
+                    if r4_fast {
+                        early_d4 = Some(three_var::round4_canonical_window_deltas(
+                            table,
+                            mlv_challenges,
+                            rows,
+                        ));
+                    }
+                })
+            } else {
+                crate::flat_par::team_map_reduce(hi_size, leaf, id, op)
+            }
+        } else if crate::flat_par::enabled() && rayon::current_thread_index().is_some() {
             if *GL1_DIDLE && canon_elided.is_some() {
                 let rows = canon_elided.unwrap();
                 crate::flat_par::map_reduce_idle(hi_size, leaf, id, op, || {

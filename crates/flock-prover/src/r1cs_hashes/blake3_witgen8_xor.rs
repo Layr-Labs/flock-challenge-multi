@@ -5,8 +5,21 @@
 //! eliminating accumulator field multiplies. Setup is once per shared invocation.
 use super::*;
 use flock_core::zerocheck::univariate_skip_optimized::round1_ranked_bcomplement_mode as mode;
+const BANK_STRIDE: usize = rank21::SLOTS * 8;
+const PARTIAL_SLOTS: usize = 49;
+const PARTIAL_FWD_U64: usize = 128 + 8 * BANK_STRIDE;
+const PARTIAL_REV_U64: usize = PARTIAL_FWD_U64 + PARTIAL_SLOTS * 8;
+const TABLES_U64: usize = PARTIAL_REV_U64 + PARTIAL_SLOTS * 8;
+const PARTIAL_MASKS: [u8; PARTIAL_SLOTS] = [
+    0x0f, 0x03, 0xff, 0x50, 0x0c, 0x02, 0x0a, 0x80, 0xf0, 0x30, 0xa5, 0x96,
+    0x55, 0x33, 0x60, 0x90, 0x04, 0x40, 0xc0, 0x08, 0x8b, 0x12, 0x3c, 0x45,
+    0x39, 0x5a, 0x7d, 0xc3, 0x36, 0x21, 0x28, 0x2d, 0x17, 0xaa, 0x14, 0x69,
+    0xe7, 0x06, 0x65, 0x09, 0xb0, 0xa0, 0xac, 0x70, 0x18, 0x31, 0x20, 0x10,
+    0x01,
+];
+
 #[repr(align(64))]
-pub(super) struct Tables([u64; 128 + 8 * 152]);
+pub(super) struct Tables([u64; TABLES_U64]);
 impl Tables {
     /// Lane v2: [`Self::new`] is a pure function of the inverse-NTT table,
     /// which the ranked path shares process-wide; derive it once (in the
@@ -57,14 +70,30 @@ impl Tables {
                 }
             }
         }
-        // B retains the raw coefficients for sparse modes. Dense B shares
-        // the nineteen unweighted rank21 forms of A bank zero.
-        let mut out = [0u64; 128 + 8 * 152];
+        // B retains raw + superset bank zero for fallback/tests. Dense B shares
+        // the 18 unweighted rank21 forms of A bank zero. Partial modes 2..=7 and
+        // 9..=14 share deduplicated forward and bit-reversed partial-B tables.
+        let mut out = [0u64; TABLES_U64];
         out[..128].copy_from_slice(&m[..128]);
         for bank in 0..8 {
-            let prepared = unsafe { rank21::prepare_network(m.as_ptr().add(bank*128)) };
+            let prepared = unsafe { rank21::prepare_network(m.as_ptr().add(bank * 128)) };
             for i in 0..rank21::SLOTS {
-                out[128+bank*152+i*8..128+bank*152+(i+1)*8].copy_from_slice(&prepared[i]);
+                out[128 + bank * BANK_STRIDE + i * 8..128 + bank * BANK_STRIDE + (i + 1) * 8]
+                    .copy_from_slice(&prepared[i]);
+            }
+        }
+        for (slot, &mask) in PARTIAL_MASKS.iter().enumerate() {
+            for c in 0..8 {
+                let mut vf = 0u64;
+                let mut vr = 0u64;
+                for t in 0..8 {
+                    if (mask >> t) & 1 != 0 {
+                        vf ^= m[t * 8 + c];
+                        vr ^= m[(t ^ 7) * 8 + c];
+                    }
+                }
+                out[PARTIAL_FWD_U64 + slot * 8 + c] = vf;
+                out[PARTIAL_REV_U64 + slot * 8 + c] = vr;
             }
         }
         Self(out)
@@ -744,6 +773,42 @@ const PR_INDEX: [u8; 64] = [
 ];
 const TC_INDEX: [u8; 64] = tc_permute_bytes(PR_INDEX);
 
+const fn rev_qwords(src: [u8; 64]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut q = 0;
+    while q < 8 {
+        let mut b = 0;
+        while b < 8 {
+            out[q * 8 + b] = src[(7 - q) * 8 + b];
+            b += 1;
+        }
+        q += 1;
+    }
+    out
+}
+const PR_INDEX_REV: [u8; 64] = rev_qwords(PR_INDEX);
+const TC_INDEX_REV: [u8; 64] = rev_qwords(TC_INDEX);
+
+#[inline(always)]
+const fn partial_prep_mode(md: u8) -> bool {
+    matches!(md, 2 | 3 | 4 | 5 | 9 | 10 | 11 | 12)
+}
+
+#[inline(always)]
+const fn partial_subsets(md: u8) -> u64 {
+    match md {
+        2 => 0x311c0f331a0c303fu64,
+        9 => 0x8c38f0cc58300cfcu64,
+        3 => 0x19061a0c0a1c141fu64,
+        10 => 0x98605830503828f8u64,
+        4 => 0x0f030509060a0c08u64,
+        11 => 0xf0c0a09060503010u64,
+        5 => 0x0000070501060204u64,
+        12 => 0x0000e0a080604020u64,
+        _ => 0,
+    }
+}
+
 /// True when every ranked deferred projection writes the tc layout. The
 /// producer brands ab_inner with it only when all windows 2..=29 of every
 /// octa take that projection (cross-quarter, deferred, pruned, aligned).
@@ -771,15 +836,37 @@ unsafe fn ring_prepared_pack<const RANK21: bool, const TC: bool>(v:__m512i)->__m
  _mm512_permutexvar_epi8(_mm512_loadu_si512(column.cast()),prepared)
 }
 
+// Complemented prepared pack for partial modes 2..=5 and 9..=12: setting imm=0xff
+// on the bit-transpose GFNI complements every byte for free, and `SUBSETS` directly
+// materializes up to 8 linear combinations of the unknown bytes (incorporating
+// bit-reversal for modes 9..=12 so they share the exact same kernels as 2..=5).
+#[inline(always)]
+unsafe fn ring_prepared_pack_partial<const TC: bool>(v: __m512i, subsets_u64: u64) -> __m512i {
+    unsafe {
+        const ROW: [u8; 64] = [
+            0, 1, 2, 3, 32, 33, 34, 35, 4, 5, 6, 7, 36, 37, 38, 39, 8, 9, 10, 11, 40, 41, 42, 43,
+            12, 13, 14, 15, 44, 45, 46, 47, 16, 17, 18, 19, 48, 49, 50, 51, 20, 21, 22, 23, 52, 53,
+            54, 55, 24, 25, 26, 27, 56, 57, 58, 59, 28, 29, 30, 31, 60, 61, 62, 63,
+        ];
+        let row = _mm512_permutexvar_epi8(_mm512_loadu_si512(ROW.as_ptr().cast()), v);
+        let basis = _mm512_set1_epi64(0x0102040810204080u64 as i64);
+        let transpose = _mm512_gf2p8affine_epi64_epi8::<0xff>(basis, row);
+        let subsets = _mm512_set1_epi64(subsets_u64 as i64);
+        let prepared = _mm512_gf2p8affine_epi64_epi8::<0>(subsets, transpose);
+        let column = if TC { TC_COLUMN.as_ptr() } else { PP_COLUMN.as_ptr() };
+        _mm512_permutexvar_epi8(_mm512_loadu_si512(column.cast()), prepared)
+    }
+}
+
 // The near-dense modes use the same prepared basis and full linear map.
 #[inline(always)]
 const fn dense_b_mode(mode: u8) -> bool { matches!(mode, 0 | 1 | 8) }
 
 #[inline(always)]
-unsafe fn pretranspose_ring<const BLK: usize, const PREPARE_A: bool, const TC: bool>(ring: *const V8, rw: usize) -> [u64; 64] {
+unsafe fn pretranspose_ring<const BLK: usize, const PREPARE_A: bool, const TC: bool, const PRUNE: bool>(ring: *const V8, rw: usize) -> [u64; 64] {
     unsafe {
         let mut out = core::mem::MaybeUninit::<[u64; 64]>::uninit();
-        pretranspose_ring_into::<BLK, PREPARE_A, TC>(ring, rw, out.as_mut_ptr().cast::<u64>());
+        pretranspose_ring_into::<BLK, PREPARE_A, TC, PRUNE, false>(ring, rw, out.as_mut_ptr().cast::<u64>());
         out.assume_init()
     }
 }
@@ -797,82 +884,54 @@ unsafe fn pretranspose_ring<const BLK: usize, const PREPARE_A: bool, const TC: b
 struct Slots64([u64; 64]);
 
 #[inline(always)]
-unsafe fn pretranspose_ring_aligned<const BLK: usize, const PREPARE_A: bool, const TC: bool>(ring: *const V8, rw: usize) -> Slots64 {
+unsafe fn pretranspose_ring_aligned<const BLK: usize, const PREPARE_A: bool, const TC: bool, const PRUNE: bool>(ring: *const V8, rw: usize) -> Slots64 {
     unsafe {
         let mut out = core::mem::MaybeUninit::<Slots64>::uninit();
-        pretranspose_ring_into::<BLK, PREPARE_A, TC>(ring, rw, out.as_mut_ptr().cast::<u64>());
+        pretranspose_ring_into::<BLK, PREPARE_A, TC, PRUNE, false>(ring, rw, out.as_mut_ptr().cast::<u64>());
         out.assume_init()
     }
 }
 
 #[inline(always)]
-unsafe fn pretranspose_ring_into<const BLK: usize, const PREPARE_A: bool, const TC: bool>(ring: *const V8, rw: usize, p: *mut u64) {
+const fn row_mode(prepare_a: bool, blk: usize, j: usize) -> u8 {
+    if prepare_a { 0 } else { mode(blk, j) }
+}
+
+#[inline(always)]
+unsafe fn pretranspose_ring_into<const BLK: usize, const PREPARE_A: bool, const TC: bool, const PRUNE: bool, const SKIP_DEAD: bool>(ring: *const V8, rw: usize, p: *mut u64) {
     unsafe {
-        // Two adjacent ring vectors hold the two 32-bit words for all eight rows.
-        // One fixed byte permutation packs each of their eight byte positions across
-        // rows directly, avoiding canonical-row -> qword -> byte retransposition.
-        const INDEX: [u8; 64] = [
-            0, 4, 8, 12, 16, 20, 24, 28, 1, 5, 9, 13, 17, 21, 25, 29, 2, 6, 10, 14, 18, 22, 26, 30,
-            3, 7, 11, 15, 19, 23, 27, 31, 32, 36, 40, 44, 48, 52, 56, 60, 33, 37, 41, 45, 49, 53,
-            57, 61, 34, 38, 42, 46, 50, 54, 58, 62, 35, 39, 43, 47, 51, 55, 59, 63,
-        ];
-        let ix = _mm512_loadu_si512(if TC { TC_INDEX.as_ptr() } else { INDEX.as_ptr() }.cast());
-        let v = _mm512_loadu_si512(ring.add(rw + 0).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 0)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(0).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 2).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 1)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(8).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 4).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 2)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(16).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 6).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 3)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(24).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 8).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 4)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(32).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 10).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 5)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(40).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 12).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 6)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(48).cast(), v);
-        let v = _mm512_loadu_si512(ring.add(rw + 14).cast());
-        let v = if PREPARE_A || dense_b_mode(mode(BLK, 7)) {
-            ring_prepared_pack::<true, TC>(v)
-        } else {
-            _mm512_permutexvar_epi8(ix, v)
-        };
-        _mm512_storeu_si512(p.add(56).cast(), v);
+        macro_rules! pack_row {
+            ($j:expr) => {
+                if const { !SKIP_DEAD || PREPARE_A || residual_row_live(BLK, $j) } {
+                    let v = _mm512_loadu_si512(ring.add(rw + 2 * $j).cast());
+                    let v = if const { PREPARE_A || dense_b_mode(row_mode(PREPARE_A, BLK, $j)) } {
+                        ring_prepared_pack::<true, TC>(v)
+                    } else if const { cfg!(target_os = "linux") && PRUNE && partial_prep_mode(row_mode(PREPARE_A, BLK, $j)) } {
+                        ring_prepared_pack_partial::<TC>(v, const { partial_subsets(row_mode(PREPARE_A, BLK, $j)) })
+                    } else if const { cfg!(target_os = "linux") && PRUNE && (row_mode(PREPARE_A, BLK, $j) == 6 || row_mode(PREPARE_A, BLK, $j) == 7) } {
+                        let ix = _mm512_loadu_si512(if TC { TC_INDEX.as_ptr() } else { PR_INDEX.as_ptr() }.cast());
+                        let p0 = _mm512_permutexvar_epi8(ix, v);
+                        _mm512_ternarylogic_epi64::<0x55>(p0, p0, p0)
+                    } else if const { cfg!(target_os = "linux") && PRUNE && (row_mode(PREPARE_A, BLK, $j) == 13 || row_mode(PREPARE_A, BLK, $j) == 14) } {
+                        let ix = _mm512_loadu_si512(if TC { TC_INDEX_REV.as_ptr() } else { PR_INDEX_REV.as_ptr() }.cast());
+                        let p0 = _mm512_permutexvar_epi8(ix, v);
+                        _mm512_ternarylogic_epi64::<0x55>(p0, p0, p0)
+                    } else {
+                        let ix = _mm512_loadu_si512(if TC { TC_INDEX.as_ptr() } else { PR_INDEX.as_ptr() }.cast());
+                        _mm512_permutexvar_epi8(ix, v)
+                    };
+                    _mm512_storeu_si512(p.add(8 * $j).cast(), v);
+                }
+            };
+        }
+        pack_row!(0);
+        pack_row!(1);
+        pack_row!(2);
+        pack_row!(3);
+        pack_row!(4);
+        pack_row!(5);
+        pack_row!(6);
+        pack_row!(7);
     }
 }
 
@@ -890,63 +949,17 @@ unsafe fn row_product<const MODE: u8, const FIRST: bool, const PRUNE: bool>(
             return;
         }
         #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 7 } {
-            *acc = partial7_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 14 } {
-            *acc = partial14_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 2 } {
-            *acc = partial2_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 4 } {
-            *acc = partial4_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 5 } {
-            *acc = partial5_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 6 } {
-            *acc = partial6_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 9 } {
-            *acc = partial9_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 11 } {
-            *acc = partial11_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 12 } {
-            *acc = partial12_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 13 } {
-            *acc = partial13_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 3 } {
-            *acc = partial3_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if const { PRUNE && MODE == 10 } {
-            *acc = partial10_registers::run::<FIRST>(ap, bp, ma, mb, *acc);
+        if const { PRUNE && ((MODE >= 2 && MODE <= 7) || (MODE >= 9 && MODE <= 14)) } {
+            let pmb = if const { MODE >= 9 } { mb.add(PARTIAL_REV_U64) } else { mb.add(PARTIAL_FWD_U64) };
+            *acc = match const { if MODE >= 9 { MODE - 7 } else { MODE } } {
+                2 => partial2_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                3 => partial3_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                4 => partial4_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                5 => partial5_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                6 => partial6_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                7 => partial7_registers::run::<FIRST>(ap, bp, ma, pmb, *acc),
+                _ => unreachable!(),
+            };
             return;
         }
         let acc0 = if FIRST { _mm512_setzero_si512() } else { acc[0] };
@@ -1003,14 +1016,22 @@ unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPAC
     m: *const u64,
 ) {
     unsafe {
-        let bp_aligned;
-        let bp_plain;
-        let bp: &[u64; 64] = if ALIGN {
-            bp_aligned = pretranspose_ring_aligned::<BLK, false, TC>(br, rw);
-            &bp_aligned.0
+        let mut bp_aligned = core::mem::MaybeUninit::<Slots64>::uninit();
+        let mut bp_plain = core::mem::MaybeUninit::<[u64; 64]>::uninit();
+        let bp: *const u64 = if ALIGN {
+            pretranspose_ring_into::<BLK, false, TC, PRUNE, true>(
+                br,
+                rw,
+                bp_aligned.as_mut_ptr().cast::<u64>(),
+            );
+            bp_aligned.as_ptr().cast::<u64>()
         } else {
-            bp_plain = pretranspose_ring::<BLK, false, TC>(br, rw);
-            &bp_plain
+            pretranspose_ring_into::<BLK, false, TC, PRUNE, true>(
+                br,
+                rw,
+                bp_plain.as_mut_ptr().cast::<u64>(),
+            );
+            bp_plain.as_ptr().cast::<u64>()
         };
         // a4aa6fa2: start uninitialised unless FLOCK_NO_WITGEN_UNINIT=1 asks for
         // the zero fill; the first live row is a FIRST product either way.
@@ -1020,28 +1041,33 @@ unsafe fn project_const<const BLK: usize, const CROSS_QUARTER: bool,const COMPAC
         }
         let acc = &mut *acc_slot.as_mut_ptr();
         let pend_live = DEFER && (*proj.ab_pend).live;
+        macro_rules! dispatch_row {
+            ($k:expr, $first:expr) => {
+                match mode(BLK, $k) {
+                    0 => row_product::<0, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    1 => row_product::<1, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    2 => row_product::<2, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    3 => row_product::<3, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    4 => row_product::<4, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    5 => row_product::<5, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    6 => row_product::<6, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    7 => row_product::<7, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    8 => row_product::<8, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    9 => row_product::<9, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    10 => row_product::<10, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    11 => row_product::<11, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    12 => row_product::<12, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    13 => row_product::<13, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    14 => row_product::<14, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    15 => row_product::<15, $first, PRUNE>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    _ => unreachable!(),
+                }
+            };
+        }
         if OCTA { rows.publish_octa_dense::<BLK>(0, a[0], super::octa_block_vec(ar, rw, 0), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(0, a[0], b[0]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 0); }
         if residual_row_live(BLK, 7) {
-        match mode(BLK, 7) {
-0 => row_product::<0, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-1 => row_product::<1, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-2 => row_product::<2, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-3 => row_product::<3, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-4 => row_product::<4, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-5 => row_product::<5, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-6 => row_product::<6, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-7 => row_product::<7, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-8 => row_product::<8, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-9 => row_product::<9, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-10 => row_product::<10, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-11 => row_product::<11, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-12 => row_product::<12, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-13 => row_product::<13, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-14 => row_product::<14, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-15 => row_product::<15, true, PRUNE>(ap.as_ptr().add(7 * 8), bp.as_ptr().add(7 * 8), m.add(7 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(7, true);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands. This boundary
@@ -1051,25 +1077,7 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(1, a[1], super::octa_block_vec(ar, rw, 1), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(1, a[1], b[1]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 1); }
         if residual_row_live(BLK, 6) {
-        match mode(BLK, 6) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(6 * 8), bp.as_ptr().add(6 * 8), m.add(6 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(6, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1078,25 +1086,7 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(2, a[2], super::octa_block_vec(ar, rw, 2), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(2, a[2], b[2]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 2); }
         if residual_row_live(BLK, 5) {
-        match mode(BLK, 5) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(5 * 8), bp.as_ptr().add(5 * 8), m.add(5 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(5, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1105,25 +1095,7 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(3, a[3], super::octa_block_vec(ar, rw, 3), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(3, a[3], b[3]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 3); }
         if residual_row_live(BLK, 4) {
-        match mode(BLK, 4) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(4 * 8), bp.as_ptr().add(4 * 8), m.add(4 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(4, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1132,45 +1104,9 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(4, a[4], super::octa_block_vec(ar, rw, 4), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(4, a[4], b[4]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 4); }
         if BLK == 29 {
-        match mode(BLK, 3) {
-0 => row_product::<0, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-1 => row_product::<1, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-2 => row_product::<2, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-3 => row_product::<3, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-4 => row_product::<4, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-5 => row_product::<5, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-6 => row_product::<6, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-7 => row_product::<7, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-8 => row_product::<8, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-9 => row_product::<9, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-10 => row_product::<10, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-11 => row_product::<11, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-12 => row_product::<12, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-13 => row_product::<13, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-14 => row_product::<14, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-15 => row_product::<15, true, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(3, true);
         } else {
-        match mode(BLK, 3) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(3 * 8), bp.as_ptr().add(3 * 8), m.add(3 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(3, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1179,25 +1115,7 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(5, a[5], super::octa_block_vec(ar, rw, 5), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(5, a[5], b[5]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 5); }
         if residual_row_live(BLK, 2) {
-        match mode(BLK, 2) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(2 * 8), bp.as_ptr().add(2 * 8), m.add(2 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(2, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1206,25 +1124,7 @@ _ => unreachable!(),
         if OCTA { rows.publish_octa_dense::<BLK>(6, a[6], super::octa_block_vec(ar, rw, 6), br, rw, proj.octa_b_stage); } else { rows.publish_dense_values(6, a[6], b[6]); }
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 6); }
         if residual_row_live(BLK, 1) {
-        match mode(BLK, 1) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(1 * 8), bp.as_ptr().add(1 * 8), m.add(1 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(1, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1234,25 +1134,7 @@ _ => unreachable!(),
         if pend_live { ab_pend_one::<TC2>(proj.ab_pend, 7); }
         if pend_live { (*proj.ab_pend).live = false; }
         if residual_row_live(BLK, 0) {
-        match mode(BLK, 0) {
-0 => row_product::<0, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-1 => row_product::<1, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-2 => row_product::<2, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-3 => row_product::<3, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-4 => row_product::<4, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-5 => row_product::<5, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-6 => row_product::<6, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-7 => row_product::<7, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-8 => row_product::<8, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-9 => row_product::<9, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-10 => row_product::<10, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-11 => row_product::<11, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-12 => row_product::<12, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-13 => row_product::<13, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-14 => row_product::<14, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-15 => row_product::<15, false, PRUNE>(ap.as_ptr().add(0 * 8), bp.as_ptr().add(0 * 8), m.add(0 * 152), m, acc),
-_ => unreachable!(),
-}
+            dispatch_row!(0, false);
         }
         // Keep this row's NT stores before the next row's publication without
         // forcing accumulator vectors through asm register operands.
@@ -1452,10 +1334,10 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
         let ap_aligned;
         let ap_plain;
         let ap: &[u64; 64] = if ALIGN {
-            ap_aligned = pretranspose_ring_aligned::<0, true, TC>(ar, rw);
+            ap_aligned = pretranspose_ring_aligned::<0, true, TC, PRUNE>(ar, rw);
             &ap_aligned.0
         } else {
-            ap_plain = pretranspose_ring::<0, true, TC>(ar, rw);
+            ap_plain = pretranspose_ring::<0, true, TC, PRUNE>(ar, rw);
             &ap_plain
         };
         // Octa-major: `a` carries the canonical z lines (a & b) and `b` is unused;
@@ -1491,7 +1373,569 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
             27 => project_const::<27, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
             28 => project_const::<28, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
             29 => project_const::<29, CROSS_QUARTER, COMPACT_COLS, PRUNE, DEFER, ALIGN, TC, TC2, OCTA>(proj, rows, a, b, ap, ar, br, rw, t.0.as_ptr()),
+        _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
+        }
+    }
+}
+
+/// Single cached gate for the zero-spill octa+TC2 pure-uop fast path (`FLOCK_NO_PROJ_UOP=1` disables).
+pub(super) fn octa_tc2_uop_active() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        *RPPRUNE_ON
+            && *PROJ_PIPE_ON
+            && *TC_ON
+            && *TC2_ON
+            && std::env::var_os("FLOCK_NO_PROJ_UOP").is_none()
+    });
+    *ON
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_const_octa_tc2_uop<const BLK: usize>(
+    proj: &StreamProj<'_>,
+    a_dst: *mut u32,
+    b_dst: *mut u32,
+    ap: &[u64; 64],
+    ar: *const V8,
+    br: *const V8,
+    rw: usize,
+    m: *const u64,
+    zero_init: bool,
+) {
+    unsafe {
+        let mut bp_aligned = core::mem::MaybeUninit::<Slots64>::uninit();
+        pretranspose_ring_into::<BLK, false, true, true, true>(
+            br,
+            rw,
+            bp_aligned.as_mut_ptr().cast::<u64>(),
+        );
+        let bp = bp_aligned.as_ptr().cast::<u64>();
+        let mut acc_slot = core::mem::MaybeUninit::<[__m512i; 8]>::uninit();
+        if zero_init {
+            acc_slot.write([_mm512_setzero_si512(); 8]);
+        }
+        let acc = &mut *acc_slot.as_mut_ptr();
+        let p = proj.ab_pend;
+        let pend_live = (*p).live;
+        let pend_base = (*p).base;
+        let pend_s_lo = (*p).stride << 11;
+        let pend_s_hi = pend_s_lo << 5;
+        macro_rules! dispatch_row {
+            ($k:expr, $first:expr) => {
+                match mode(BLK, $k) {
+                    0 => row_product::<0, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    1 => row_product::<1, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    2 => row_product::<2, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    3 => row_product::<3, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    4 => row_product::<4, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    5 => row_product::<5, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    6 => row_product::<6, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    7 => row_product::<7, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    8 => row_product::<8, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    9 => row_product::<9, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    10 => row_product::<10, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    11 => row_product::<11, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    12 => row_product::<12, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    13 => row_product::<13, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    14 => row_product::<14, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    15 => row_product::<15, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    _ => unreachable!(),
+                }
+            };
+        }
+        macro_rules! step_row {
+            ($j:literal, $k:literal, $first:literal, $clear_pend:expr) => {{
+                RankedRows::<8>::publish_octa_dense_ab_only::<BLK>(
+                    a_dst,
+                    b_dst,
+                    $j,
+                    super::octa_block_vec(ar, rw, $j),
+                    br,
+                    rw,
+                    proj.octa_b_stage,
+                );
+                if pend_live {
+                    ab_pend_one_tc2_cached(p, pend_base, pend_s_lo, pend_s_hi, $j);
+                    if $clear_pend {
+                        (*p).live = false;
+                    }
+                }
+                if residual_row_live(BLK, $k) {
+                    dispatch_row!($k, $first);
+                }
+                core::arch::asm!(
+                    "/* Horner NT publication boundary */",
+                    options(readonly, nostack, preserves_flags)
+                );
+            }};
+            ($j:literal, $k:literal, blk29_first, $clear_pend:expr) => {{
+                RankedRows::<8>::publish_octa_dense_ab_only::<BLK>(
+                    a_dst,
+                    b_dst,
+                    $j,
+                    super::octa_block_vec(ar, rw, $j),
+                    br,
+                    rw,
+                    proj.octa_b_stage,
+                );
+                if pend_live {
+                    ab_pend_one_tc2_cached(p, pend_base, pend_s_lo, pend_s_hi, $j);
+                    if $clear_pend {
+                        (*p).live = false;
+                    }
+                }
+                if BLK == 29 {
+                    dispatch_row!($k, true);
+                } else {
+                    dispatch_row!($k, false);
+                }
+                core::arch::asm!(
+                    "/* Horner NT publication boundary */",
+                    options(readonly, nostack, preserves_flags)
+                );
+            }};
+        }
+        step_row!(0, 7, true, false);
+        step_row!(1, 6, false, false);
+        step_row!(2, 5, false, false);
+        step_row!(3, 4, false, false);
+        step_row!(4, 3, blk29_first, false);
+        step_row!(5, 2, false, false);
+        step_row!(6, 1, false, false);
+        step_row!(7, 0, false, true);
+
+        let out = *acc;
+        let base = (*p).tc2_base.add(BLK * 64 - proj.out_bias);
+        if BLK < 29 {
+            for c in 0..8 {
+                _mm512_store_si512((*p).v.as_mut_ptr().add(c).cast(), out[c]);
+            }
+            (*p).base = base;
+            (*p).stride = proj.out_stride;
+            (*p).cq = true;
+            (*p).tc2 = true;
+            (*p).live = true;
+        } else {
+            let s_lo = proj.out_stride << 11;
+            let s_hi = s_lo << 5;
+            for c in 0..8 {
+                let off = (c & 1) * s_lo + (c >> 1) * s_hi;
+                _mm512_stream_si512(base.add(off).cast(), out[c]);
+            }
+        }
+    }
+}
+
+/// Zero-spill octa+TC2 projection fast path:
+/// - Writes all 8 `compact_z` lines directly after `tr8x16_and_zmm` (0 ZMM stack spills, -512 B frame).
+/// - Eliminates all `imulq` and repeated `(*ab_pend).base`/`.stride` reloads via pre-shifted `s_lo`/`s_hi`.
+/// - Hoists `*WITGEN_UNINIT` once per block and fixes LLVM's `vpermb(ix, ~v)` double-permute.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn project_octa_tc2_uop(
+    proj: &StreamProj<'_>,
+    blk: usize,
+    a_dst: *mut u32,
+    b_dst: *mut u32,
+    compact_z: *mut u32,
+    ar: *const V8,
+    br: *const V8,
+    rw: usize,
+    t: &Tables,
+) {
+    unsafe {
+        let ap_aligned = pretranspose_ring_aligned::<0, true, true, true>(ar, rw);
+        let ap = &ap_aligned.0;
+        let z = super::tr8x16_and_zmm(ar, br, rw);
+        let z_stride = proj.compact_z_tile_words;
+        for j in 0..8 {
+            _mm512_storeu_si512(compact_z.add(j * z_stride).cast::<__m512i>(), z[j]);
+        }
+        let zero_init = !*WITGEN_UNINIT;
+        let m = t.0.as_ptr();
+        match blk {
+            2 => project_const_octa_tc2_uop::<2>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            3 => project_const_octa_tc2_uop::<3>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            4 => project_const_octa_tc2_uop::<4>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            5 => project_const_octa_tc2_uop::<5>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            6 => project_const_octa_tc2_uop::<6>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            7 => project_const_octa_tc2_uop::<7>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            8 => project_const_octa_tc2_uop::<8>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            9 => project_const_octa_tc2_uop::<9>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            10 => project_const_octa_tc2_uop::<10>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            11 => project_const_octa_tc2_uop::<11>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            12 => project_const_octa_tc2_uop::<12>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            13 => project_const_octa_tc2_uop::<13>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            14 => project_const_octa_tc2_uop::<14>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            15 => project_const_octa_tc2_uop::<15>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            16 => project_const_octa_tc2_uop::<16>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            17 => project_const_octa_tc2_uop::<17>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            18 => project_const_octa_tc2_uop::<18>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            19 => project_const_octa_tc2_uop::<19>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            20 => project_const_octa_tc2_uop::<20>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            21 => project_const_octa_tc2_uop::<21>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            22 => project_const_octa_tc2_uop::<22>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            23 => project_const_octa_tc2_uop::<23>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            24 => project_const_octa_tc2_uop::<24>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            25 => project_const_octa_tc2_uop::<25>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            26 => project_const_octa_tc2_uop::<26>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            27 => project_const_octa_tc2_uop::<27>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            28 => project_const_octa_tc2_uop::<28>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
+            29 => project_const_octa_tc2_uop::<29>(proj, a_dst, b_dst, ap, ar, br, rw, m, zero_init),
             _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
+        }
+    }
+}
+
+const TC_INDEX_ROW: [u8; 64] = super::map_v8pair_index_to_row(TC_INDEX);
+const TC_INDEX_REV_ROW: [u8; 64] = super::map_v8pair_index_to_row(TC_INDEX_REV);
+
+/// Row-interleaved prepared pack: input `v` is ALREADY `[L0_w0,L0_w1,...,L7_w0,L7_w1]`,
+/// eliminating the leading `vpermb(ROW)` completely (`-414` `p5`-only cyc/octa!).
+#[inline(always)]
+unsafe fn ring_prepared_pack_row<const RANK21: bool, const TC: bool>(v: __m512i) -> __m512i {
+    unsafe {
+        let basis = _mm512_set1_epi64(0x0102040810204080u64 as i64);
+        let transpose = _mm512_gf2p8affine_epi64_epi8::<0>(basis, v);
+        let subsets = _mm512_set1_epi64(
+            (if RANK21 { 0x1f8b41829622aaccu64 } else { 0x0103050f113355ffu64 }) as i64,
+        );
+        let prepared = _mm512_gf2p8affine_epi64_epi8::<0>(subsets, transpose);
+        let column = if TC { TC_COLUMN.as_ptr() } else { PP_COLUMN.as_ptr() };
+        _mm512_permutexvar_epi8(_mm512_loadu_si512(column.cast()), prepared)
+    }
+}
+
+#[inline(always)]
+unsafe fn ring_prepared_pack_partial_row<const TC: bool>(v: __m512i, subsets_u64: u64) -> __m512i {
+    unsafe {
+        let basis = _mm512_set1_epi64(0x0102040810204080u64 as i64);
+        let transpose = _mm512_gf2p8affine_epi64_epi8::<0xff>(basis, v);
+        let subsets = _mm512_set1_epi64(subsets_u64 as i64);
+        let prepared = _mm512_gf2p8affine_epi64_epi8::<0>(subsets, transpose);
+        let column = if TC { TC_COLUMN.as_ptr() } else { PP_COLUMN.as_ptr() };
+        _mm512_permutexvar_epi8(_mm512_loadu_si512(column.cast()), prepared)
+    }
+}
+
+#[inline(always)]
+unsafe fn pretranspose_ring_row_into<const BLK: usize, const PREPARE_A: bool, const SKIP_DEAD: bool>(
+    ring: *const __m512i,
+    p: *mut u64,
+) {
+    unsafe {
+        macro_rules! pack_row {
+            ($j:expr) => {
+                if const { !SKIP_DEAD || PREPARE_A || residual_row_live(BLK, $j) } {
+                    let v = _mm512_load_si512(ring.add($j));
+                    let v = if const { PREPARE_A || dense_b_mode(row_mode(PREPARE_A, BLK, $j)) } {
+                        ring_prepared_pack_row::<true, true>(v)
+                    } else if const { cfg!(target_os = "linux") && partial_prep_mode(row_mode(PREPARE_A, BLK, $j)) } {
+                        ring_prepared_pack_partial_row::<true>(v, const { partial_subsets(row_mode(PREPARE_A, BLK, $j)) })
+                    } else if const { cfg!(target_os = "linux") && (row_mode(PREPARE_A, BLK, $j) == 6 || row_mode(PREPARE_A, BLK, $j) == 7) } {
+                        let ix = _mm512_loadu_si512(TC_INDEX_ROW.as_ptr().cast());
+                        let p0 = _mm512_permutexvar_epi8(ix, v);
+                        _mm512_ternarylogic_epi64::<0x55>(p0, p0, p0)
+                    } else if const { cfg!(target_os = "linux") && (row_mode(PREPARE_A, BLK, $j) == 13 || row_mode(PREPARE_A, BLK, $j) == 14) } {
+                        let ix = _mm512_loadu_si512(TC_INDEX_REV_ROW.as_ptr().cast());
+                        let p0 = _mm512_permutexvar_epi8(ix, v);
+                        _mm512_ternarylogic_epi64::<0x55>(p0, p0, p0)
+                    } else {
+                        let ix = _mm512_loadu_si512(TC_INDEX_ROW.as_ptr().cast());
+                        _mm512_permutexvar_epi8(ix, v)
+                    };
+                    _mm512_store_si512(p.add($j * 8).cast(), v);
+                }
+            };
+        }
+        pack_row!(0);
+        pack_row!(1);
+        pack_row!(2);
+        pack_row!(3);
+        pack_row!(4);
+        pack_row!(5);
+        pack_row!(6);
+        pack_row!(7);
+    }
+}
+
+#[inline(always)]
+unsafe fn pretranspose_ring_row_aligned(ring: *const __m512i) -> Slots64 {
+    unsafe {
+        let mut out = core::mem::MaybeUninit::<Slots64>::uninit();
+        pretranspose_ring_row_into::<0, true, false>(ring, out.as_mut_ptr().cast::<u64>());
+        out.assume_init()
+    }
+}
+
+/// Slim row-interleaved octa+TC2 block projection:
+/// - Zero `vpermb(ROW)` on A and B (consumes row-interleaved `ar_row`/`br_row` directly).
+/// - Compile-time `PEND_LIVE` eliminates all 224 per-step `test/je` branches in the hot path.
+/// - Stepping `p_base += p_s_hi` / `[p_base + p_s_lo]` eliminates ~920 scalar `shl`/`add`/reloads/octa.
+/// - Returns `[__m512i; 8]` so all 27 `blk < 29` arms share ONE single `ab_pend` epilogue (-1.8 KiB L1I).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_const_octa_tc2_uop_row<const BLK: usize, const PEND_LIVE: bool>(
+    proj: &StreamProj<'_>,
+    a_dst: *mut u32,
+    b_dst: *mut u32,
+    ap: &[u64; 64],
+    ar_row: *const __m512i,
+    br_row: *const __m512i,
+    m: *const u64,
+    zero_init: bool,
+) -> [__m512i; 8] {
+    unsafe {
+        let mut bp_aligned = core::mem::MaybeUninit::<Slots64>::uninit();
+        pretranspose_ring_row_into::<BLK, false, true>(
+            br_row,
+            bp_aligned.as_mut_ptr().cast::<u64>(),
+        );
+        let bp = bp_aligned.as_ptr().cast::<u64>();
+        let mut acc_slot = core::mem::MaybeUninit::<[__m512i; 8]>::uninit();
+        if zero_init {
+            acc_slot.write([_mm512_setzero_si512(); 8]);
+        }
+        let acc = &mut *acc_slot.as_mut_ptr();
+        let p = proj.ab_pend;
+        let mut p_base = if PEND_LIVE { (*p).base } else { core::ptr::null_mut() };
+        let p_s_lo = if PEND_LIVE { (*p).stride << 11 } else { 0 };
+        let p_s_hi = if PEND_LIVE { p_s_lo << 5 } else { 0 };
+
+        macro_rules! dispatch_row {
+            ($k:expr, $first:expr) => {
+                match mode(BLK, $k) {
+                    0 => row_product::<0, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    1 => row_product::<1, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    2 => row_product::<2, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    3 => row_product::<3, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    4 => row_product::<4, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    5 => row_product::<5, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    6 => row_product::<6, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    7 => row_product::<7, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    8 => row_product::<8, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    9 => row_product::<9, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    10 => row_product::<10, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    11 => row_product::<11, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    12 => row_product::<12, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    13 => row_product::<13, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    14 => row_product::<14, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    15 => row_product::<15, $first, true>(ap.as_ptr().add($k * 8), bp.add($k * 8), m.add($k * BANK_STRIDE), m, acc),
+                    _ => unreachable!(),
+                }
+            };
+        }
+        macro_rules! emit_pend {
+            ($j:literal) => {
+                if PEND_LIVE {
+                    if $j > 0 && ($j & 1) == 0 {
+                        p_base = p_base.add(p_s_hi);
+                    }
+                    let dst = if ($j & 1) == 0 { p_base } else { p_base.add(p_s_lo) };
+                    let v = _mm512_load_si512((*p).v.as_ptr().add($j).cast());
+                    _mm512_stream_si512(dst.cast(), v);
+                    if $j == 7 {
+                        (*p).live = false;
+                    }
+                }
+            };
+        }
+        macro_rules! step_row {
+            ($j:literal, $k:literal, $first:literal) => {{
+                RankedRows::<8>::publish_octa_dense_ab_only_row::<BLK>(
+                    a_dst,
+                    b_dst,
+                    $j,
+                    super::octa_block_vec_row(ar_row, $j),
+                    br_row,
+                    0,
+                    proj.octa_b_stage,
+                );
+                emit_pend!($j);
+                if residual_row_live(BLK, $k) {
+                    dispatch_row!($k, $first);
+                }
+                core::arch::asm!(
+                    "/* Horner NT publication boundary */",
+                    options(readonly, nostack, preserves_flags)
+                );
+            }};
+            ($j:literal, $k:literal, blk29_first) => {{
+                RankedRows::<8>::publish_octa_dense_ab_only_row::<BLK>(
+                    a_dst,
+                    b_dst,
+                    $j,
+                    super::octa_block_vec_row(ar_row, $j),
+                    br_row,
+                    0,
+                    proj.octa_b_stage,
+                );
+                emit_pend!($j);
+                if BLK == 29 {
+                    dispatch_row!($k, true);
+                } else {
+                    dispatch_row!($k, false);
+                }
+                core::arch::asm!(
+                    "/* Horner NT publication boundary */",
+                    options(readonly, nostack, preserves_flags)
+                );
+            }};
+        }
+        step_row!(0, 7, true);
+        step_row!(1, 6, false);
+        step_row!(2, 5, false);
+        step_row!(3, 4, false);
+        step_row!(4, 3, blk29_first);
+        step_row!(5, 2, false);
+        step_row!(6, 1, false);
+        step_row!(7, 0, false);
+        *acc
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn project_octa_tc2_uop_row_cold(
+    proj: &StreamProj<'_>,
+    blk: usize,
+    a_dst: *mut u32,
+    b_dst: *mut u32,
+    ap: &[u64; 64],
+    ar_row: *const __m512i,
+    br_row: *const __m512i,
+    m: *const u64,
+    zero_init: bool,
+) {
+    unsafe {
+        let p = proj.ab_pend;
+        let pend_live = (*p).live;
+        macro_rules! run_dyn {
+            ($b:literal) => {
+                if pend_live {
+                    project_const_octa_tc2_uop_row::<$b, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init)
+                } else {
+                    project_const_octa_tc2_uop_row::<$b, false>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init)
+                }
+            };
+        }
+        let out = match blk {
+            2 => run_dyn!(2), 3 => run_dyn!(3), 4 => run_dyn!(4), 5 => run_dyn!(5),
+            6 => run_dyn!(6), 7 => run_dyn!(7), 8 => run_dyn!(8), 9 => run_dyn!(9),
+            10 => run_dyn!(10), 11 => run_dyn!(11), 12 => run_dyn!(12), 13 => run_dyn!(13),
+            14 => run_dyn!(14), 15 => run_dyn!(15), 16 => run_dyn!(16), 17 => run_dyn!(17),
+            18 => run_dyn!(18), 19 => run_dyn!(19), 20 => run_dyn!(20), 21 => run_dyn!(21),
+            22 => run_dyn!(22), 23 => run_dyn!(23), 24 => run_dyn!(24), 25 => run_dyn!(25),
+            26 => run_dyn!(26), 27 => run_dyn!(27), 28 => run_dyn!(28), 29 => run_dyn!(29),
+            _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
+        };
+        let base = (*p).tc2_base.add(blk * 64 - proj.out_bias);
+        if blk < 29 {
+            for c in 0..8 {
+                _mm512_store_si512((*p).v.as_mut_ptr().add(c).cast(), out[c]);
+            }
+            (*p).base = base;
+            (*p).stride = proj.out_stride;
+            (*p).cq = true;
+            (*p).tc2 = true;
+            (*p).live = true;
+        } else {
+            let mut pb = base;
+            let s_lo = proj.out_stride << 11;
+            let s_hi = s_lo << 5;
+            for c in 0..8 {
+                if c > 0 && (c & 1) == 0 {
+                    pb = pb.add(s_hi);
+                }
+                let dst = if (c & 1) == 0 { pb } else { pb.add(s_lo) };
+                _mm512_stream_si512(dst.cast(), out[c]);
+            }
+        }
+    }
+}
+
+/// Row-interleaved + slimmed octa+TC2 projection fast path (Slice 11).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn project_octa_tc2_uop_row(
+    proj: &StreamProj<'_>,
+    blk: usize,
+    a_dst: *mut u32,
+    b_dst: *mut u32,
+    compact_z: *mut u32,
+    ar_row: *const __m512i,
+    br_row: *const __m512i,
+    t: &Tables,
+) {
+    unsafe {
+        let ap_aligned = pretranspose_ring_row_aligned(ar_row);
+        let ap = &ap_aligned.0;
+        let z = super::tr8x16_and_row_zmm(ar_row, br_row, 0);
+        let z_stride = proj.compact_z_tile_words;
+        for j in 0..8 {
+            _mm512_storeu_si512(compact_z.add(j * z_stride).cast::<__m512i>(), z[j]);
+        }
+        let zero_init = !*WITGEN_UNINIT;
+        let m = t.0.as_ptr();
+        let p = proj.ab_pend;
+        if (blk >= 3) != (*p).live {
+            project_octa_tc2_uop_row_cold(proj, blk, a_dst, b_dst, ap, ar_row, br_row, m, zero_init);
+            return;
+        }
+        let out = match blk {
+                2 => project_const_octa_tc2_uop_row::<2, false>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                3 => project_const_octa_tc2_uop_row::<3, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                4 => project_const_octa_tc2_uop_row::<4, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                5 => project_const_octa_tc2_uop_row::<5, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                6 => project_const_octa_tc2_uop_row::<6, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                7 => project_const_octa_tc2_uop_row::<7, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                8 => project_const_octa_tc2_uop_row::<8, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                9 => project_const_octa_tc2_uop_row::<9, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                10 => project_const_octa_tc2_uop_row::<10, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                11 => project_const_octa_tc2_uop_row::<11, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                12 => project_const_octa_tc2_uop_row::<12, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                13 => project_const_octa_tc2_uop_row::<13, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                14 => project_const_octa_tc2_uop_row::<14, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                15 => project_const_octa_tc2_uop_row::<15, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                16 => project_const_octa_tc2_uop_row::<16, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                17 => project_const_octa_tc2_uop_row::<17, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                18 => project_const_octa_tc2_uop_row::<18, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                19 => project_const_octa_tc2_uop_row::<19, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                20 => project_const_octa_tc2_uop_row::<20, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                21 => project_const_octa_tc2_uop_row::<21, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                22 => project_const_octa_tc2_uop_row::<22, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                23 => project_const_octa_tc2_uop_row::<23, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                24 => project_const_octa_tc2_uop_row::<24, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                25 => project_const_octa_tc2_uop_row::<25, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                26 => project_const_octa_tc2_uop_row::<26, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                27 => project_const_octa_tc2_uop_row::<27, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                28 => project_const_octa_tc2_uop_row::<28, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                29 => project_const_octa_tc2_uop_row::<29, true>(proj, a_dst, b_dst, ap, ar_row, br_row, m, zero_init),
+                _ => unreachable!("only ranked mixed windows 2 through 29 reach XOR projection"),
+        };
+        let base = (*p).tc2_base.add(blk * 64 - proj.out_bias);
+        if blk < 29 {
+            for c in 0..8 {
+                _mm512_store_si512((*p).v.as_mut_ptr().add(c).cast(), out[c]);
+            }
+            (*p).base = base;
+            (*p).stride = proj.out_stride;
+            (*p).cq = true;
+            (*p).tc2 = true;
+            (*p).live = true;
+        } else {
+            let mut pb = base;
+            let s_lo = proj.out_stride << 11;
+            let s_hi = s_lo << 5;
+            for c in 0..8 {
+                if c > 0 && (c & 1) == 0 {
+                    pb = pb.add(s_hi);
+                }
+                let dst = if (c & 1) == 0 { pb } else { pb.add(s_lo) };
+                _mm512_stream_si512(dst.cast(), out[c]);
+            }
         }
     }
 }
@@ -1539,7 +1983,7 @@ mod tests {
             let mut actual = [0u8; 64];
             unsafe {
                 let value = _mm512_loadu_si512(input.as_ptr().cast());
-                _mm512_storeu_si512(actual.as_mut_ptr().cast(), ring_prepared_pack::<false>(value));
+                _mm512_storeu_si512(actual.as_mut_ptr().cast(), ring_prepared_pack::<false, false>(value));
             }
             assert_eq!(actual, expected, "prepared input case {case}");
         }
@@ -1561,15 +2005,15 @@ mod tests {
             for rw in [0, 16] {
                 macro_rules! check_b {
                     ($($blk:literal)*) => {$(
-                        let s = pretranspose_ring_aligned::<$blk, false>(p, rw);
+                        let s = pretranspose_ring_aligned::<$blk, false, false, true>(p, rw);
                         assert_eq!(s.0.as_ptr() as usize % 64, 0);
-                        assert_eq!(s.0, pretranspose_ring::<$blk, false>(p, rw), "B blk={} rw={rw}", $blk);
+                        assert_eq!(s.0, pretranspose_ring::<$blk, false, false, true>(p, rw), "B blk={} rw={rw}", $blk);
                     )*};
                 }
                 check_b!(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29);
-                let s = pretranspose_ring_aligned::<0, true>(p, rw);
+                let s = pretranspose_ring_aligned::<0, true, false, true>(p, rw);
                 assert_eq!(s.0.as_ptr() as usize % 64, 0);
-                assert_eq!(s.0, pretranspose_ring::<0, true>(p, rw), "A rw={rw}");
+                assert_eq!(s.0, pretranspose_ring::<0, true, false, true>(p, rw), "A rw={rw}");
             }
         }
     }
@@ -1729,6 +2173,155 @@ mod tests {
             );
         }
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proj_octa_tc2_uop_matches_incumbent() {
+        use flock_core::{field::F8, zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES}};
+        let ns = AdditiveNttGf8::new(6, F8::ZERO);
+        let nl = AdditiveNttGf8::new(6, F8(64));
+        let table = InvNttTableByteSingleGf8::new(&ns, &nl);
+        let tables = Tables::new(&table);
+        let plan_bytes = [0u8; 8 * 16 * 16];
+        let plan = flock_core::zerocheck::univariate_skip_optimized::prepare_round1_ab_window_plan(
+            &table, &plan_bytes, true,
+        );
+        const COLS: usize = 8;
+        const STRIDE: usize = 192; // non-power-of-two multiple of 64; 2048 * 192 >> 28 * 64
+        let tc2_len = (tc2_lane_offset(7) + 1) * STRIDE + 28 * 64;
+        let mut rng = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        #[repr(align(64))]
+        struct AlignedRing([[u32; 8]; 32]);
+        let mut ar = AlignedRing([[0; 8]; 32]);
+        let mut br = AlignedRing([[0; 8]; 32]);
+
+        // Allocate aligned buffers for incumbent vs uop fast path.
+        let mut a_exp = vec![0xA5u8; A_OCTA_BYTES + 64];
+        let mut a_got = vec![0xA5u8; A_OCTA_BYTES + 64];
+        let mut b_exp = vec![0x5Au8; B_OCTA_BYTES + 64];
+        let mut b_got = vec![0x5Au8; B_OCTA_BYTES + 64];
+        let mut cz_exp = vec![0xCCu32; 8 * COLS * 4];
+        let mut cz_got = vec![0xCCu32; 8 * COLS * 4];
+        let mut tc2_exp = vec![0x33u8; tc2_len + 64];
+        let mut tc2_got = vec![0x33u8; tc2_len + 64];
+
+        let align_u8 = |v: &mut Vec<u8>| -> usize {
+            let rem = (v.as_mut_ptr() as usize) % 64;
+            if rem == 0 { 0 } else { 64 - rem }
+        };
+        let ao_e = align_u8(&mut a_exp);
+        let ao_g = align_u8(&mut a_got);
+        let bo_e = align_u8(&mut b_exp);
+        let bo_g = align_u8(&mut b_got);
+        let to_e = align_u8(&mut tc2_exp);
+        let to_g = align_u8(&mut tc2_got);
+
+        let mut pend_exp = AbPend::new();
+        let mut pend_got = AbPend::new();
+        pend_exp.tc2_base = unsafe { tc2_exp.as_mut_ptr().add(to_e) };
+        pend_got.tc2_base = unsafe { tc2_got.as_mut_ptr().add(to_g) };
+
+        #[repr(align(64))]
+        struct AlignedStage([u8; 576]);
+        let mut st_exp = AlignedStage([0u8; 576]);
+        let mut st_got = AlignedStage([0u8; 576]);
+        let mut dummy_stage = [0u32; 16 * 8 * 2];
+        let mut dummy_z = [0u32; 8 * U32_PER_BLOCK];
+
+        let proj_exp = StreamProj {
+            octa_ab: true,
+            octa_b_stage: st_exp.0.as_mut_ptr(),
+            compact_z_tile_words: COLS * 4,
+            seed_window: None,
+            stage: dummy_stage.as_mut_ptr(),
+            out: pend_exp.tc2_base,
+            out_stride: STRIDE,
+            cross_quarter: true,
+            compact_z: cz_exp.as_mut_ptr(),
+            elide_z: true,
+            out_bias: 2 * 64,
+            ab_pend: &mut pend_exp,
+            inv_table: &table,
+            plan,
+            one_rows_elided: true,
+            w30_elided: true,
+        };
+        let proj_got = StreamProj {
+            octa_ab: true,
+            octa_b_stage: st_got.0.as_mut_ptr(),
+            compact_z_tile_words: COLS * 4,
+            seed_window: None,
+            stage: dummy_stage.as_mut_ptr(),
+            out: pend_got.tc2_base,
+            out_stride: STRIDE,
+            cross_quarter: true,
+            compact_z: cz_got.as_mut_ptr(),
+            elide_z: true,
+            out_bias: 2 * 64,
+            ab_pend: &mut pend_got,
+            inv_table: &table,
+            plan,
+            one_rows_elided: true,
+            w30_elided: true,
+        };
+
+        unsafe {
+            for blk in 2..=29usize {
+                let rw = if blk & 1 == 0 { 0 } else { STEP_WORDS };
+                for w in rw..rw + STEP_WORDS {
+                    for lane in 0..8 {
+                        ar.0[w][lane] = next() as u32;
+                        br.0[w][lane] = next() as u32;
+                    }
+                }
+                let word = blk * STEP_WORDS;
+                let rows_exp = RankedRows::<COLS>::new(
+                    dummy_z.as_mut_ptr().add(word),
+                    a_exp.as_mut_ptr().add(ao_e).cast::<u32>().add(8 * word),
+                    b_exp.as_mut_ptr().add(bo_e).cast::<u32>(),
+                )
+                .with_cached_z(false)
+                .with_cross_quarter(true)
+                .with_compact_z(cz_exp.as_mut_ptr(), word, COLS * 4)
+                .with_elide_z(true)
+                .with_octa(true);
+
+                project_policy::<false, true, COLS, true, true, true, true, true, true>(
+                    &proj_exp,
+                    blk,
+                    rows_exp,
+                    ar.0.as_ptr().cast(),
+                    br.0.as_ptr().cast(),
+                    rw,
+                    &tables,
+                );
+                project_octa_tc2_uop(
+                    &proj_got,
+                    blk,
+                    a_got.as_mut_ptr().add(ao_g).cast::<u32>().add(8 * word),
+                    b_got.as_mut_ptr().add(bo_g).cast::<u32>(),
+                    cz_got.as_mut_ptr().add(word & (COLS * 4 - 1)),
+                    ar.0.as_ptr().cast(),
+                    br.0.as_ptr().cast(),
+                    rw,
+                    &tables,
+                );
+                _mm_sfence();
+                assert_eq!(cz_got, cz_exp, "compact_z mismatch at blk={blk}");
+            }
+        }
+        assert_eq!(&a_got[ao_g..ao_g + A_OCTA_BYTES], &a_exp[ao_e..ao_e + A_OCTA_BYTES], "a_octa mismatch");
+        assert_eq!(&b_got[bo_g..bo_g + B_OCTA_BYTES], &b_exp[bo_e..bo_e + B_OCTA_BYTES], "b_octa mismatch");
+        assert_eq!(&tc2_got[to_g..to_g + tc2_len], &tc2_exp[to_e..to_e + tc2_len], "tc2_ab mismatch");
+        assert_eq!(pend_got.live, pend_exp.live);
+    }
 }
 
 #[path="blake3_witgen8_xor_cse.rs"]
@@ -1749,16 +2342,12 @@ mod defer_tests;
 mod dense_registers;
 
 #[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial7.rs"]
-mod partial7_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial14.rs"]
-mod partial14_registers;
-
-#[cfg(target_os = "linux")]
 #[path="blake3_witgen8_xor_partial2.rs"]
 mod partial2_registers;
+
+#[cfg(target_os = "linux")]
+#[path="blake3_witgen8_xor_partial3.rs"]
+mod partial3_registers;
 
 #[cfg(target_os = "linux")]
 #[path="blake3_witgen8_xor_partial4.rs"]
@@ -1773,25 +2362,5 @@ mod partial5_registers;
 mod partial6_registers;
 
 #[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial9.rs"]
-mod partial9_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial11.rs"]
-mod partial11_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial12.rs"]
-mod partial12_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial13.rs"]
-mod partial13_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial3.rs"]
-mod partial3_registers;
-
-#[cfg(target_os = "linux")]
-#[path="blake3_witgen8_xor_partial10.rs"]
-mod partial10_registers;
+#[path="blake3_witgen8_xor_partial7.rs"]
+mod partial7_registers;

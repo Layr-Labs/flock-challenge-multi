@@ -672,6 +672,108 @@ pub(crate) static OCTA_PACK_INDEX_ROT: [[u8; 64]; 8] = {
     t
 };
 
+/// Map a V8-pair byte index (`[w0_L0..7, w1_L0..7]`) into the row-interleaved ZMM
+/// byte index (`[L0_w0, L0_w1, ..., L7_w0, L7_w1]`).
+pub(crate) const fn map_v8pair_index_to_row(src: [u8; 64]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let k = src[i];
+        out[i] = if k < 32 {
+            (k / 4) * 8 + (k % 4)
+        } else {
+            ((k - 32) / 4) * 8 + 4 + ((k - 32) % 4)
+        };
+        i += 1;
+    }
+    out
+}
+
+pub(crate) const OCTA_PACK_INDEX_ROW: [u8; 64] = map_v8pair_index_to_row(OCTA_PACK_INDEX);
+
+pub(crate) static OCTA_PACK_INDEX_ROT_ROW: [[u8; 64]; 8] = {
+    let mut t = [[0u8; 64]; 8];
+    let mut r = 0;
+    while r < 8 {
+        t[r] = map_v8pair_index_to_row(OCTA_PACK_INDEX_ROT[r]);
+        r += 1;
+    }
+    t
+};
+
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+#[inline(always)]
+pub(crate) unsafe fn octa_block_vec_row(ring: *const __m512i, g_slot: usize) -> __m512i {
+    unsafe {
+        _mm512_permutexvar_epi8(
+            _mm512_loadu_si512(OCTA_PACK_INDEX_ROW.as_ptr().cast::<__m512i>()),
+            _mm512_load_si512(ring.add(g_slot)),
+        )
+    }
+}
+
+/// 8x8 qword transpose on row-interleaved ring slots `ring[g_base..g_base+8]`:
+/// `8` 1-cyc `vpunpcklqdq/hqdq` + `16` `vshufi64x2` (0 `.rodata` index loads, 0 `vpermt2d`).
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+unsafe fn tr8x8_qword_zmm(r: [__m512i; 8]) -> [__m512i; 8] {
+    unsafe {
+        let a0 = _mm512_unpacklo_epi64(r[0], r[1]);
+        let a1 = _mm512_unpackhi_epi64(r[0], r[1]);
+        let a2 = _mm512_unpacklo_epi64(r[2], r[3]);
+        let a3 = _mm512_unpackhi_epi64(r[2], r[3]);
+        let a4 = _mm512_unpacklo_epi64(r[4], r[5]);
+        let a5 = _mm512_unpackhi_epi64(r[4], r[5]);
+        let a6 = _mm512_unpacklo_epi64(r[6], r[7]);
+        let a7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+        let b0 = _mm512_shuffle_i64x2::<0x44>(a0, a2);
+        let b1 = _mm512_shuffle_i64x2::<0xee>(a0, a2);
+        let b2 = _mm512_shuffle_i64x2::<0x44>(a4, a6);
+        let b3 = _mm512_shuffle_i64x2::<0xee>(a4, a6);
+
+        let b4 = _mm512_shuffle_i64x2::<0x44>(a1, a3);
+        let b5 = _mm512_shuffle_i64x2::<0xee>(a1, a3);
+        let b6 = _mm512_shuffle_i64x2::<0x44>(a5, a7);
+        let b7 = _mm512_shuffle_i64x2::<0xee>(a5, a7);
+
+        [
+            _mm512_shuffle_i64x2::<0x88>(b0, b2),
+            _mm512_shuffle_i64x2::<0x88>(b4, b6),
+            _mm512_shuffle_i64x2::<0xdd>(b0, b2),
+            _mm512_shuffle_i64x2::<0xdd>(b4, b6),
+            _mm512_shuffle_i64x2::<0x88>(b1, b3),
+            _mm512_shuffle_i64x2::<0x88>(b5, b7),
+            _mm512_shuffle_i64x2::<0xdd>(b1, b3),
+            _mm512_shuffle_i64x2::<0xdd>(b5, b7),
+        ]
+    }
+}
+
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+pub(crate) unsafe fn tr8x16_row_zmm(ring: *const __m512i, g_base: usize) -> [__m512i; 8] {
+    unsafe {
+        let r = core::array::from_fn(|g| _mm512_load_si512(ring.add(g_base + g)));
+        tr8x8_qword_zmm(r)
+    }
+}
+
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+pub(crate) unsafe fn tr8x16_and_row_zmm(
+    ar: *const __m512i,
+    br: *const __m512i,
+    g_base: usize,
+) -> [__m512i; 8] {
+    unsafe {
+        let r = core::array::from_fn(|g| {
+            _mm512_and_si512(_mm512_load_si512(ar.add(g_base + g)), _mm512_load_si512(br.add(g_base + g)))
+        });
+        tr8x8_qword_zmm(r)
+    }
+}
+
 /// Diagnostic only (`FLOCK_OCTA_B_CHECK=1`): keep the packed rows canonical
 /// and assert after every pass that each B byte the octa-major stream omits
 /// (`flock_core::zerocheck::octa_layout::B_KNOWN_ONES`) is `0xff` in every
@@ -2235,6 +2337,17 @@ pub(crate) unsafe fn ab_pend_one<const TC2: bool>(p: *mut AbPend, j: usize) {
         _mm512_stream_si512((*p).base.add(rows * (*p).stride).cast(), v);
     }
 }
+/// Stream one pending TC2 ab_inner line `j` using pre-shifted `s_lo = stride << 11` and `s_hi = stride << 16`
+/// (zero `imulq`, zero repeated reloads of `(*p).base` / `(*p).stride`).
+#[cfg(target_feature = "avx512f")]
+#[inline(always)]
+pub(crate) unsafe fn ab_pend_one_tc2_cached(p: *mut AbPend, base: *mut u8, s_lo: usize, s_hi: usize, j: usize) {
+    unsafe {
+        let v = _mm512_load_si512((*p).v.as_ptr().add(j).cast());
+        let off = (j & 1) * s_lo + (j >> 1) * s_hi;
+        _mm512_stream_si512(base.add(off).cast(), v);
+    }
+}
 /// Stream every pending line (end of an octa); a no-op when nothing is pending.
 #[cfg(target_feature = "avx512f")]
 pub(crate) unsafe fn flush_ab_pend(p: *mut AbPend) {
@@ -2591,6 +2704,94 @@ impl<const COMPACT_COLS:usize> RankedRows<COMPACT_COLS> {
         }
     }
 
+    /// Octa-major dense window A/B publish without `publish_z` (caller already stored
+    /// all 8 canonical `compact_z` lines directly from registers before dispatching).
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    pub(crate) unsafe fn publish_octa_dense_ab_only<const BLK: usize>(
+        a_dst: *mut u32,
+        b_dst: *mut u32,
+        j: usize,
+        av: __m512i,
+        br: *const V8,
+        rw: usize,
+        stage: *mut u8,
+    ) {
+        use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
+        unsafe {
+            stream_ranked_line(a_dst.add(16 * j), av);
+            let win = BLK.wrapping_sub(2) % 28;
+            let d = B_GROUPS[win][j];
+            let win_off = B_WIN_OFF[win];
+            let head = win_off % 64;
+            if d.n != 0 {
+                let bv = _mm512_permutexvar_epi8(
+                    _mm512_loadu_si512(OCTA_PACK_INDEX_ROT[d.j0 as usize].as_ptr().cast::<__m512i>()),
+                    _mm512_loadu_si512(br.add(rw + 2 * j).cast::<__m512i>()),
+                );
+                _mm512_storeu_si512(stage.add(head + 8 * d.slot as usize).cast::<__m512i>(), bv);
+            }
+            if j == 7 {
+                let first = win_off / 64;
+                let end = if win == 27 { B_OCTA_BYTES } else { B_WIN_OFF[win + 1] };
+                let lines = end / 64 - first;
+                for l in 0..lines {
+                    _mm512_stream_si512(
+                        b_dst.cast::<u8>().add(64 * (first + l)).cast::<__m512i>(),
+                        _mm512_load_si512(stage.add(64 * l).cast::<__m512i>()),
+                    );
+                }
+                if end % 64 != 0 {
+                    _mm512_store_si512(stage.cast::<__m512i>(), _mm512_load_si512(stage.add(64 * lines).cast::<__m512i>()));
+                }
+            }
+        }
+    }
+
+    /// Row-interleaved twin of [`Self::publish_octa_dense_ab_only`]: reads 64B-aligned
+    /// `br_row[g_base + j]` using `OCTA_PACK_INDEX_ROT_ROW`.
+    #[cfg(all(target_feature = "avx512f", target_feature = "avx512vbmi"))]
+    #[inline(always)]
+    pub(crate) unsafe fn publish_octa_dense_ab_only_row<const BLK: usize>(
+        a_dst: *mut u32,
+        b_dst: *mut u32,
+        j: usize,
+        av: __m512i,
+        br_row: *const __m512i,
+        g_base: usize,
+        stage: *mut u8,
+    ) {
+        use flock_core::zerocheck::octa_layout::{B_GROUPS, B_OCTA_BYTES, B_WIN_OFF};
+        unsafe {
+            stream_ranked_line(a_dst.add(16 * j), av);
+            let win = BLK.wrapping_sub(2) % 28;
+            let d = B_GROUPS[win][j];
+            let win_off = B_WIN_OFF[win];
+            let head = win_off % 64;
+            if d.n != 0 {
+                let bv = _mm512_permutexvar_epi8(
+                    _mm512_loadu_si512(OCTA_PACK_INDEX_ROT_ROW[d.j0 as usize].as_ptr().cast::<__m512i>()),
+                    _mm512_load_si512(br_row.add(g_base + j)),
+                );
+                _mm512_storeu_si512(stage.add(head + 8 * d.slot as usize).cast::<__m512i>(), bv);
+            }
+            if j == 7 {
+                let first = win_off / 64;
+                let end = if win == 27 { B_OCTA_BYTES } else { B_WIN_OFF[win + 1] };
+                let lines = end / 64 - first;
+                for l in 0..lines {
+                    _mm512_stream_si512(
+                        b_dst.cast::<u8>().add(64 * (first + l)).cast::<__m512i>(),
+                        _mm512_load_si512(stage.add(64 * l).cast::<__m512i>()),
+                    );
+                }
+                if end % 64 != 0 {
+                    _mm512_store_si512(stage.cast::<__m512i>(), _mm512_load_si512(stage.add(64 * lines).cast::<__m512i>()));
+                }
+            }
+        }
+    }
+
     /// Octa-major static-B window (0/1) or sparse window 30 row-group 0:
     /// canonical z line of lane `j` plus block vector `j` of a; b has no block there.
     #[cfg(target_feature = "avx512f")]
@@ -2706,7 +2907,7 @@ impl Drain8<'_> {
         unsafe {
             if WINDOW_COLS!=0 {
                 self.drain_window_rows::<WINDOW_COLS>(base_word);
-                self.proj.seed_window.unwrap_unchecked().apply::<WINDOW_COLS>(base_word/4,words/4);
+                apply_seed_window::<WINDOW_COLS>(self.proj.seed_window,self.proj.compact_z,base_word/4,words/4);
                 return;
             }
             #[cfg(all(
@@ -5183,6 +5384,292 @@ mod cross_quarter_witness_tests {
         assert_eq!(stripe_mask.load(Ordering::Relaxed),255);
         println!("COMPACT_COPY_WITNESS cases=512 compressions=4096 seeds=2 groups=8 roles=2 global_z_streamed=true compact_z_cached=true compact_z_bytes_compared=8388608 root_stripes=8 full_zab_bytes=25165824 compact_ab_live_bytes=7340032 root_bytes=5767168 scalar_inputs=true global_output_addresses=true adjacent_root_stripes_unchanged=true");
     }
+
+    #[cfg(all(target_feature = "avx512vbmi2", target_feature = "avx512vl"))]
+    #[test]
+    fn witgen_zmm2g_matches_incumbent_ranked_window() {
+        use flock_core::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES};
+        let short = flock_core::ntt::AdditiveNttGf8::new(super::super::K_SKIP, flock_core::field::F8::ZERO);
+        let long = flock_core::ntt::AdditiveNttGf8::new(super::super::K_SKIP, flock_core::field::F8(1 << super::super::K_SKIP));
+        let inv_table = flock_core::ntt::InvNttTableByteSingleGf8::new(&short, &long);
+        let dummy = Box::new(Ab([0; 8 * 32 * 64]));
+        let plan = flock_core::zerocheck::univariate_skip_optimized::prepare_round1_ab_window_plan(&inv_table, &dummy.0, true);
+        let preps = super::super::SharedRankedClosedWindowPreps::new(&inv_table, plan, (false, 0));
+        let preps_ref = shared_preps(&preps);
+        assert!(window_seed_projection_eligible(preps_ref));
+
+        #[repr(C, align(64))]
+        struct OctaA([u8; A_OCTA_BYTES]);
+        #[repr(C, align(64))]
+        struct OctaB([u8; B_OCTA_BYTES]);
+        #[repr(C, align(64))]
+        struct OctaBStage([u8; 576]);
+
+        const TC2_STRIDE: usize = 64;
+        const FLAT_STRIDE: usize = 29 * 64;
+        let tc2_bytes = (tc2_lane_offset(7) + 1) * TC2_STRIDE + 28 * 64;
+        let tc2_exp = Arena::new(tc2_bytes);
+        let tc2_got = Arena::new(tc2_bytes);
+        let flat_a_exp = Arena::new((1 << 18) * U32_PER_BLOCK * 4);
+        let flat_a_got = Arena::new((1 << 18) * U32_PER_BLOCK * 4);
+        let flat_b_exp = Arena::new((1 << 18) * U32_PER_BLOCK * 4);
+        let flat_b_got = Arena::new((1 << 18) * U32_PER_BLOCK * 4);
+        let flat_ab_exp = Arena::new((1 << 18) * FLAT_STRIDE);
+        let flat_ab_got = Arena::new((1 << 18) * FLAT_STRIDE);
+        let mut dummy_z = Box::new(Words([0x33u32; 8 * U32_PER_BLOCK]));
+
+        let mut run_case = |init: u64, base: usize, octa_ab: bool, cols: usize| {
+            let mut a_exp = Box::new(OctaA([0xA5; A_OCTA_BYTES]));
+            let mut a_got = Box::new(OctaA([0xA5; A_OCTA_BYTES]));
+            let mut b_exp = Box::new(OctaB([0x5A; B_OCTA_BYTES]));
+            let mut b_got = Box::new(OctaB([0x5A; B_OCTA_BYTES]));
+            let mut st_exp = Box::new(OctaBStage([0; 576]));
+            let mut st_got = Box::new(OctaBStage([0; 576]));
+            let mut stage_exp = Box::new(Stage([0; STREAM_STAGE_WORDS]));
+            let mut stage_got = Box::new(Stage([0; STREAM_STAGE_WORDS]));
+            let mut cz_exp = vec![0xCCu32; 8 * cols * 4];
+            let mut cz_got = vec![0xCCu32; 8 * cols * 4];
+            let mut pend_exp = AbPend::new();
+            let mut pend_got = AbPend::new();
+            let labels = core::array::from_fn::<_, 8, _>(|lane| {
+                base + (lane % 2) * (1 << 10) + (lane / 2) * (1 << 16)
+            });
+
+            unsafe {
+                if octa_ab {
+                    for j in 0..8usize {
+                        let off = tc2_lane_offset(j) * TC2_STRIDE;
+                        core::ptr::write_bytes(tc2_exp.address.add(off), 0x33, 28 * 64);
+                        core::ptr::write_bytes(tc2_got.address.add(off), 0x33, 28 * 64);
+                    }
+                    pend_exp.tc2_base = tc2_exp.address;
+                    pend_got.tc2_base = tc2_got.address;
+                } else {
+                    for &logical in &labels {
+                        core::ptr::write_bytes(flat_a_exp.address.add(logical * U32_PER_BLOCK * 4), 0xA5, U32_PER_BLOCK * 4);
+                        core::ptr::write_bytes(flat_a_got.address.add(logical * U32_PER_BLOCK * 4), 0xA5, U32_PER_BLOCK * 4);
+                        core::ptr::write_bytes(flat_b_exp.address.add(logical * U32_PER_BLOCK * 4), 0x5A, U32_PER_BLOCK * 4);
+                        core::ptr::write_bytes(flat_b_got.address.add(logical * U32_PER_BLOCK * 4), 0x5A, U32_PER_BLOCK * 4);
+                        core::ptr::write_bytes(flat_ab_exp.address.add(logical * FLAT_STRIDE), 0x33, FLAT_STRIDE);
+                        core::ptr::write_bytes(flat_ab_got.address.add(logical * FLAT_STRIDE), 0x33, FLAT_STRIDE);
+                    }
+                }
+
+                let make_proj = |st_ptr, stage_ptr, cz_ptr, out_ptr, out_stride, pend_ptr| StreamProj {
+                    octa_ab,
+                    octa_b_stage: st_ptr,
+                    compact_z_tile_words: cols * 4,
+                    seed_window: None,
+                    stage: stage_ptr,
+                    out: out_ptr,
+                    out_stride,
+                    cross_quarter: true,
+                    compact_z: cz_ptr,
+                    elide_z: true,
+                    out_bias: 2 * 64,
+                    ab_pend: pend_ptr,
+                    inv_table: &inv_table,
+                    plan,
+                    one_rows_elided: true,
+                    w30_elided: true,
+                };
+
+                let (a_e, b_e, out_e, stride_e, p_e) = if octa_ab {
+                    (a_exp.0.as_mut_ptr().cast::<u32>(), b_exp.0.as_mut_ptr().cast::<u32>(), tc2_exp.address, TC2_STRIDE, &mut pend_exp as *mut AbPend)
+                } else {
+                    (flat_a_exp.address.cast::<u32>().add(base * U32_PER_BLOCK), flat_b_exp.address.cast::<u32>().add(base * U32_PER_BLOCK), flat_ab_exp.address.add(base * FLAT_STRIDE), FLAT_STRIDE, core::ptr::null_mut())
+                };
+                let (a_g, b_g, out_g, stride_g, p_g) = if octa_ab {
+                    (a_got.0.as_mut_ptr().cast::<u32>(), b_got.0.as_mut_ptr().cast::<u32>(), tc2_got.address, TC2_STRIDE, &mut pend_got as *mut AbPend)
+                } else {
+                    (flat_a_got.address.cast::<u32>().add(base * U32_PER_BLOCK), flat_b_got.address.cast::<u32>().add(base * U32_PER_BLOCK), flat_ab_got.address.add(base * FLAT_STRIDE), FLAT_STRIDE, core::ptr::null_mut())
+                };
+
+                let proj_exp = make_proj(st_exp.0.as_mut_ptr(), stage_exp.0.as_mut_ptr(), cz_exp.as_mut_ptr(), out_e, stride_e, p_e);
+                let proj_got = make_proj(st_got.0.as_mut_ptr(), stage_got.0.as_mut_ptr(), cz_got.as_mut_ptr(), out_g, stride_g, p_g);
+
+                TEST_WINDOW_TAP.with(|c| *c.borrow_mut() = Some(Vec::with_capacity(17)));
+                match cols {
+                    8 => build_octa_witness_ab_stream_ranked_window_incumbent::<8>(init, base, dummy_z.0.as_mut_ptr(), a_e, b_e, proj_exp, preps_ref),
+                    16 => build_octa_witness_ab_stream_ranked_window_incumbent::<16>(init, base, dummy_z.0.as_mut_ptr(), a_e, b_e, proj_exp, preps_ref),
+                    32 => build_octa_witness_ab_stream_ranked_window_incumbent::<32>(init, base, dummy_z.0.as_mut_ptr(), a_e, b_e, proj_exp, preps_ref),
+                    _ => unreachable!(),
+                }
+                if octa_ab { flush_ab_pend(&mut pend_exp); }
+                _mm_sfence();
+                let log_exp = TEST_WINDOW_TAP.with(|c| c.borrow_mut().take().unwrap());
+
+                TEST_WINDOW_TAP.with(|c| *c.borrow_mut() = Some(Vec::with_capacity(17)));
+                match cols {
+                    8 => build_octa_witness_ab_stream_ranked_window_2g::<8>(init, base, dummy_z.0.as_mut_ptr(), a_g, b_g, proj_got, preps_ref),
+                    16 => build_octa_witness_ab_stream_ranked_window_2g::<16>(init, base, dummy_z.0.as_mut_ptr(), a_g, b_g, proj_got, preps_ref),
+                    32 => build_octa_witness_ab_stream_ranked_window_2g::<32>(init, base, dummy_z.0.as_mut_ptr(), a_g, b_g, proj_got, preps_ref),
+                    _ => unreachable!(),
+                }
+                if octa_ab { flush_ab_pend(&mut pend_got); }
+                _mm_sfence();
+                let log_got = TEST_WINDOW_TAP.with(|c| c.borrow_mut().take().unwrap());
+
+                assert_eq!(log_got.len(), 17, "window callback count cols={cols}");
+                assert_eq!(log_got.len(), log_exp.len());
+                for (i, ((fe, ce, we), (fg, cg, wg))) in log_exp.iter().zip(log_got.iter()).enumerate() {
+                    assert_eq!((fg, cg), (fe, ce), "callback header mismatch idx={i} cols={cols} base={base}");
+                    assert_eq!(wg, we, "compact_z mismatch idx={i} first={fe} count={ce} cols={cols} base={base} octa_ab={octa_ab}");
+                }
+                if octa_ab {
+                    assert_eq!(a_got.0, a_exp.0, "a_octa mismatch cols={cols} base={base}");
+                    assert_eq!(b_got.0, b_exp.0, "b_octa mismatch cols={cols} base={base}");
+                    for j in 0..8usize {
+                        let off = tc2_lane_offset(j) * TC2_STRIDE;
+                        let s_exp = core::slice::from_raw_parts(tc2_exp.address.add(off), 28 * 64);
+                        let s_got = core::slice::from_raw_parts(tc2_got.address.add(off), 28 * 64);
+                        assert_eq!(s_got, s_exp, "ab_tc2 mismatch lane={j} cols={cols} base={base}");
+                    }
+                } else {
+                    for (lane, &logical) in labels.iter().enumerate() {
+                        let ae = core::slice::from_raw_parts(flat_a_exp.address.add(logical * U32_PER_BLOCK * 4), U32_PER_BLOCK * 4);
+                        let ag = core::slice::from_raw_parts(flat_a_got.address.add(logical * U32_PER_BLOCK * 4), U32_PER_BLOCK * 4);
+                        assert_eq!(ag, ae, "flat a mismatch lane={lane} cols={cols} base={base}");
+                        let be = core::slice::from_raw_parts(flat_b_exp.address.add(logical * U32_PER_BLOCK * 4), U32_PER_BLOCK * 4);
+                        let bg = core::slice::from_raw_parts(flat_b_got.address.add(logical * U32_PER_BLOCK * 4), U32_PER_BLOCK * 4);
+                        assert_eq!(bg, be, "flat b mismatch lane={lane} cols={cols} base={base}");
+                        let abe = core::slice::from_raw_parts(flat_ab_exp.address.add(logical * FLAT_STRIDE), FLAT_STRIDE);
+                        let abg = core::slice::from_raw_parts(flat_ab_got.address.add(logical * FLAT_STRIDE), FLAT_STRIDE);
+                        assert_eq!(abg, abe, "flat ab mismatch lane={lane} cols={cols} base={base}");
+                    }
+                }
+            }
+        };
+
+        for seed in [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321u64] {
+            let crate::seed_pipe::BlockSource::Closed { init, .. } = crate::seed_pipe::BlockSource::closed(18, seed) else { unreachable!() };
+            for &(group, kpair) in &[(0usize, 0usize), (1, 1), (255, 17), (1023, 31)] {
+                let base = group + 2 * kpair * 1024;
+                for &cols in &[8usize, 16, 32] {
+                    run_case(init, base, true, cols);
+                }
+                run_case(init, base, false, 16);
+            }
+        }
+    }
+
+    #[cfg(all(target_feature = "avx512vbmi2", target_feature = "avx512vl"))]
+    #[test]
+    fn witgen_row_ring_matches_incumbent_ranked_window() {
+        use flock_core::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES};
+        let short = flock_core::ntt::AdditiveNttGf8::new(super::super::K_SKIP, flock_core::field::F8::ZERO);
+        let long = flock_core::ntt::AdditiveNttGf8::new(super::super::K_SKIP, flock_core::field::F8(1 << super::super::K_SKIP));
+        let inv_table = flock_core::ntt::InvNttTableByteSingleGf8::new(&short, &long);
+        let dummy = Box::new(Ab([0; 8 * 32 * 64]));
+        let plan = flock_core::zerocheck::univariate_skip_optimized::prepare_round1_ab_window_plan(&inv_table, &dummy.0, true);
+        let preps = super::super::SharedRankedClosedWindowPreps::new(&inv_table, plan, (false, 0));
+        let preps_ref = shared_preps(&preps);
+        assert!(window_seed_projection_eligible(preps_ref));
+
+        #[repr(C, align(64))]
+        struct OctaA([u8; A_OCTA_BYTES]);
+        #[repr(C, align(64))]
+        struct OctaB([u8; B_OCTA_BYTES]);
+        #[repr(C, align(64))]
+        struct OctaBStage([u8; 576]);
+
+        const TC2_STRIDE: usize = 64;
+        let tc2_bytes = (tc2_lane_offset(7) + 1) * TC2_STRIDE + 28 * 64;
+        let tc2_exp = Arena::new(tc2_bytes);
+        let tc2_got = Arena::new(tc2_bytes);
+        let mut dummy_z = Box::new(Words([0x33u32; 8 * U32_PER_BLOCK]));
+
+        let mut run_case = |init: u64, base: usize, cols: usize| {
+            let mut a_exp = Box::new(OctaA([0xA5; A_OCTA_BYTES]));
+            let mut a_got = Box::new(OctaA([0xA5; A_OCTA_BYTES]));
+            let mut b_exp = Box::new(OctaB([0x5A; B_OCTA_BYTES]));
+            let mut b_got = Box::new(OctaB([0x5A; B_OCTA_BYTES]));
+            let mut st_exp = Box::new(OctaBStage([0; 576]));
+            let mut st_got = Box::new(OctaBStage([0; 576]));
+            let mut stage_exp = Box::new(Stage([0; STREAM_STAGE_WORDS]));
+            let mut stage_got = Box::new(Stage([0; STREAM_STAGE_WORDS]));
+            let mut cz_exp = vec![0xCCu32; 8 * cols * 4];
+            let mut cz_got = vec![0xCCu32; 8 * cols * 4];
+            let mut pend_exp = AbPend::new();
+            let mut pend_got = AbPend::new();
+            unsafe {
+                for j in 0..8usize {
+                    let off = tc2_lane_offset(j) * TC2_STRIDE;
+                    core::ptr::write_bytes(tc2_exp.address.add(off), 0x33, 28 * 64);
+                    core::ptr::write_bytes(tc2_got.address.add(off), 0x33, 28 * 64);
+                }
+                pend_exp.tc2_base = tc2_exp.address;
+                pend_got.tc2_base = tc2_got.address;
+                let make_proj = |st_ptr, stage_ptr, cz_ptr, out_ptr, pend_ptr| StreamProj {
+                    octa_ab: true,
+                    octa_b_stage: st_ptr,
+                    compact_z_tile_words: cols * 4,
+                    seed_window: None,
+                    stage: stage_ptr,
+                    out: out_ptr,
+                    out_stride: TC2_STRIDE,
+                    cross_quarter: true,
+                    compact_z: cz_ptr,
+                    elide_z: true,
+                    out_bias: 2 * 64,
+                    ab_pend: pend_ptr,
+                    inv_table: &inv_table,
+                    plan,
+                    one_rows_elided: true,
+                    w30_elided: true,
+                };
+                let proj_exp = make_proj(st_exp.0.as_mut_ptr(), stage_exp.0.as_mut_ptr(), cz_exp.as_mut_ptr(), tc2_exp.address, &mut pend_exp as *mut AbPend);
+                let proj_got = make_proj(st_got.0.as_mut_ptr(), stage_got.0.as_mut_ptr(), cz_got.as_mut_ptr(), tc2_got.address, &mut pend_got as *mut AbPend);
+
+                TEST_WINDOW_TAP.with(|c| *c.borrow_mut() = Some(Vec::with_capacity(17)));
+                match cols {
+                    8 => build_octa_witness_ab_stream_ranked_window_incumbent::<8>(init, base, dummy_z.0.as_mut_ptr(), a_exp.0.as_mut_ptr().cast(), b_exp.0.as_mut_ptr().cast(), proj_exp, preps_ref),
+                    16 => build_octa_witness_ab_stream_ranked_window_incumbent::<16>(init, base, dummy_z.0.as_mut_ptr(), a_exp.0.as_mut_ptr().cast(), b_exp.0.as_mut_ptr().cast(), proj_exp, preps_ref),
+                    32 => build_octa_witness_ab_stream_ranked_window_incumbent::<32>(init, base, dummy_z.0.as_mut_ptr(), a_exp.0.as_mut_ptr().cast(), b_exp.0.as_mut_ptr().cast(), proj_exp, preps_ref),
+                    _ => unreachable!(),
+                }
+                flush_ab_pend(&mut pend_exp);
+                _mm_sfence();
+                let log_exp = TEST_WINDOW_TAP.with(|c| c.borrow_mut().take().unwrap());
+
+                TEST_WINDOW_TAP.with(|c| *c.borrow_mut() = Some(Vec::with_capacity(17)));
+                match cols {
+                    8 => build_octa_witness_ab_stream_ranked_window_2g_row::<8>(init, base, dummy_z.0.as_mut_ptr(), a_got.0.as_mut_ptr().cast(), b_got.0.as_mut_ptr().cast(), proj_got, preps_ref),
+                    16 => build_octa_witness_ab_stream_ranked_window_2g_row::<16>(init, base, dummy_z.0.as_mut_ptr(), a_got.0.as_mut_ptr().cast(), b_got.0.as_mut_ptr().cast(), proj_got, preps_ref),
+                    32 => build_octa_witness_ab_stream_ranked_window_2g_row::<32>(init, base, dummy_z.0.as_mut_ptr(), a_got.0.as_mut_ptr().cast(), b_got.0.as_mut_ptr().cast(), proj_got, preps_ref),
+                    _ => unreachable!(),
+                }
+                flush_ab_pend(&mut pend_got);
+                _mm_sfence();
+                let log_got = TEST_WINDOW_TAP.with(|c| c.borrow_mut().take().unwrap());
+
+                assert_eq!(log_got.len(), 17);
+                assert_eq!(log_got.len(), log_exp.len());
+                for (i, ((fe, ce, we), (fg, cg, wg))) in log_exp.iter().zip(log_got.iter()).enumerate() {
+                    assert_eq!((fg, cg), (fe, ce), "row-ring callback mismatch idx={i} cols={cols} base={base}");
+                    assert_eq!(wg, we, "row-ring compact_z mismatch idx={i} first={fe} count={ce} cols={cols} base={base}");
+                }
+                assert_eq!(a_got.0, a_exp.0, "row-ring a_octa mismatch cols={cols} base={base}");
+                assert_eq!(b_got.0, b_exp.0, "row-ring b_octa mismatch cols={cols} base={base}");
+                for j in 0..8usize {
+                    let off = tc2_lane_offset(j) * TC2_STRIDE;
+                    let s_exp = core::slice::from_raw_parts(tc2_exp.address.add(off), 28 * 64);
+                    let s_got = core::slice::from_raw_parts(tc2_got.address.add(off), 28 * 64);
+                    assert_eq!(s_got, s_exp, "row-ring ab_tc2 mismatch lane={j} cols={cols} base={base}");
+                }
+            }
+        };
+
+        for seed in [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321u64] {
+            let crate::seed_pipe::BlockSource::Closed { init, .. } = crate::seed_pipe::BlockSource::closed(18, seed) else { unreachable!() };
+            for &(group, kpair) in &[(0usize, 0usize), (1, 1), (255, 17), (1023, 31)] {
+                let base = group + 2 * kpair * 1024;
+                for &cols in &[8usize, 16, 32] {
+                    run_case(init, base, cols);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vl", target_feature = "avx512vbmi", target_feature = "avx512vbmi2", target_feature = "avx512dq", target_feature = "gfni", target_feature = "vpclmulqdq"))]
@@ -5224,6 +5711,586 @@ impl SeedWindowContext<'_>{
 
 impl SeedWindowContext<'_>{#[inline(always)] unsafe fn apply<const COLS:usize>(&self,_first:usize,_count:usize){unreachable!("window seeding requires native x86")}}
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+std::thread_local! {
+    static TEST_WINDOW_TAP: core::cell::RefCell<Option<Vec<(usize, usize, Vec<u32>)>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn apply_seed_window<const COLS: usize>(
+    seed_window: Option<&SeedWindowContext<'_>>,
+    compact_z: *const u32,
+    first: usize,
+    count: usize,
+) {
+    unsafe {
+        #[cfg(test)]
+        if seed_window.is_none() {
+            TEST_WINDOW_TAP.with(|cell| {
+                if let Some(log) = cell.borrow_mut().as_mut() {
+                    let words = if compact_z.is_null() {
+                        Vec::new()
+                    } else {
+                        core::slice::from_raw_parts(compact_z, 8 * COLS * 4).to_vec()
+                    };
+                    log.push((first, count, words));
+                }
+            });
+            return;
+        }
+        let _ = compact_z;
+        seed_window.unwrap_unchecked().apply::<COLS>(first, count);
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+)))]
+#[inline(always)]
+unsafe fn apply_seed_window<const COLS: usize>(
+    seed_window: Option<&SeedWindowContext<'_>>,
+    _compact_z: *const u32,
+    first: usize,
+    count: usize,
+) {
+    unsafe { seed_window.unwrap_unchecked().apply::<COLS>(first, count); }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("blake3_witgen8_2g.S"), options(raw));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_witgen8_2g_seg(ctx: *mut u8, ast: *mut u8, bs: *mut u8, seg: usize);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct Witgen2gCtx {
+    state: [__m512i; 8],
+    m: [V8; 16],
+    pend_a: V8,
+    pend_b: V8,
+    cv: [__m512i; 4],
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+const _: () = {
+    assert!(core::mem::offset_of!(Witgen2gCtx, m) == 512);
+    assert!(core::mem::offset_of!(Witgen2gCtx, pend_a) == 1024);
+    assert!(core::mem::offset_of!(Witgen2gCtx, pend_b) == 1056);
+    assert!(core::mem::offset_of!(Witgen2gCtx, cv) == 1088);
+    assert!(core::mem::size_of::<Witgen2gCtx>() == 1344);
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct Ring64x2([V8; 64]);
+
+/// Double-G 512-bit ZMM BLAKE3 witness generator on RING_WORDS=64 (`4.0 KiB` L1D,
+/// `-57%` dynamic insns, `-33%` Golden Cove port floor, `-45%` L1I, `0` spills / `vzeroupper`,
+/// eliminates dead `offsets_eligible(2)` 27-ZMM spill). `FLOCK_NO_WITGEN_ZMM2G=1` restores incumbent.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+fn witgen_zmm2g_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_ZMM2G").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn pack_zmm_pair(lo: V8, hi: V8) -> __m512i {
+    unsafe { _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi) }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_octa_witness_ab_stream_ranked_window_2g<const COLS: usize>(
+    init: u64,
+    base: usize,
+    z: *mut u32,
+    a: *mut u32,
+    b: *mut u32,
+    proj: StreamProj<'_>,
+    preps: &RankedClosedWindowPreps,
+) {
+    unsafe {
+        let prepared = prepare_closed_inputs_ordered(init, base, proj.cross_quarter);
+        let cv = &prepared.cv;
+        let m = &prepared.message;
+        let tlo = prepared.counter_lo;
+        let thi = prepared.counter_hi;
+        let blen = prepared.block_len;
+        let flags = prepared.flags;
+
+        let cv01 = pack_zmm_pair(cv[0], cv[1]);
+        let cv23 = pack_zmm_pair(cv[2], cv[3]);
+        let cv45 = pack_zmm_pair(cv[4], cv[5]);
+        let cv67 = pack_zmm_pair(cv[6], cv[7]);
+        let iv01 = pack_zmm_pair(dup_u32(BLAKE3_IV[0]), dup_u32(BLAKE3_IV[1]));
+        let iv23 = pack_zmm_pair(dup_u32(BLAKE3_IV[2]), dup_u32(BLAKE3_IV[3]));
+        let t01 = pack_zmm_pair(tlo, thi);
+        let bf01 = pack_zmm_pair(blen, flags);
+
+        let one = dup_u32(1);
+        let mut ctx = Witgen2gCtx {
+            state: [cv01, cv23, cv45, cv67, iv01, iv23, t01, bf01],
+            m: *m,
+            pend_a: packer_initial_bit(shr_v8::<31>(flags)),
+            pend_b: packer_initial_bit(one),
+            cv: [cv01, cv23, cv45, cv67],
+        };
+
+        let mut ast_buf = core::mem::MaybeUninit::<Ring64x2>::uninit();
+        let mut bs_buf = core::mem::MaybeUninit::<Ring64x2>::uninit();
+        let ast = ast_buf.as_mut_ptr().cast::<V8>();
+        let bs = bs_buf.as_mut_ptr().cast::<V8>();
+
+        let seed_win = proj.seed_window;
+        let compact_z = proj.compact_z;
+        let mut drain = Drain8 {
+            ast,
+            bs,
+            z,
+            a,
+            b,
+            proj,
+            elide: [true; 3],
+            ranked_static: true,
+            ranked_fast: true,
+            cached_z: false,
+            ranked_preps: Some(preps),
+            roots: None,
+        };
+
+        // Prologue words 16..31 -> ast[16..31], then drain base_word=16.
+        store_v8(ast.add(16).cast::<u32>(), or_v8(one, shl_v8::<1>(ctx.m[0])));
+        for k in 1..16usize {
+            let v = _mm256_shldi_epi32::<1>(ctx.m[k], ctx.m[k - 1]);
+            store_v8(ast.add(16 + k).cast::<u32>(), v);
+        }
+        drain.drain_window_rows::<COLS>(16);
+        apply_seed_window::<COLS>(seed_win, compact_z, 4, 4);
+
+        // Prologue words 32..35 -> half 1 (slots 32..35); bs[32..35] = maxv.
+        store_v8(ast.add(32).cast::<u32>(), _mm256_shldi_epi32::<1>(tlo, ctx.m[15]));
+        store_v8(ast.add(33).cast::<u32>(), _mm256_shldi_epi32::<1>(thi, tlo));
+        store_v8(ast.add(34).cast::<u32>(), _mm256_shldi_epi32::<1>(blen, thi));
+        store_v8(ast.add(35).cast::<u32>(), _mm256_shldi_epi32::<1>(flags, blen));
+        let max_z = _mm512_set1_epi32(-1);
+        _mm512_store_si512(bs.add(32).cast::<__m512i>(), max_z);
+        _mm512_store_si512(bs.add(34).cast::<__m512i>(), max_z);
+
+        // 14 segments: all 28 Double-Gs + oh!(0..7) + wa.finish() + Band 0 lo[0..7].
+        for seg in 0..14usize {
+            flock_witgen8_2g_seg((&mut ctx as *mut Witgen2gCtx).cast(), ast.cast(), bs.cast(), seg);
+            let base_word = 32 + 32 * seg;
+            let half = ((seg + 1) & 1) * 32;
+            drain.ast = ast.add(half);
+            drain.bs = bs.add(half);
+            drain.drain_window_rows::<COLS>(base_word);
+            apply_seed_window::<COLS>(seed_win, compact_z, base_word / 4, 8);
+        }
+
+        // Tail words 480..481 in half 1 (slots 32..33).
+        drain.ast = ast.add(32);
+        drain.bs = bs.add(32);
+        drain.drain_window_rows::<COLS>(480);
+        apply_seed_window::<COLS>(seed_win, compact_z, 120, 8);
+
+        // Band 0 words 0..15 in half 0: ast[0..7] = cv, ast[8..15] = state[0..7] ^ state[8..15].
+        for i in 0..4usize {
+            _mm512_store_si512(ast.add(2 * i).cast::<__m512i>(), ctx.cv[i]);
+            _mm512_store_si512(ast.add(8 + 2 * i).cast::<__m512i>(), ctx.state[i]);
+        }
+        drain.ast = ast;
+        drain.bs = bs;
+        drain.drain_window_rows::<COLS>(0);
+        apply_seed_window::<COLS>(seed_win, compact_z, 0, 4);
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("blake3_witgen8_2g_row.S"), options(raw));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_witgen8_2g_row_seg(ctx: *mut u8, ast_row: *mut u8, bs_row: *mut u8, seg: usize);
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct Witgen2gRowCtx {
+    state: [__m512i; 8],
+    m: [V8; 16],
+    pend_a: V8,
+    pend_b: V8,
+    cv: [__m512i; 4],
+    carry_a: V8,
+    _pad: V8,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+const _: () = {
+    assert!(core::mem::offset_of!(Witgen2gRowCtx, m) == 512);
+    assert!(core::mem::offset_of!(Witgen2gRowCtx, pend_a) == 1024);
+    assert!(core::mem::offset_of!(Witgen2gRowCtx, pend_b) == 1056);
+    assert!(core::mem::offset_of!(Witgen2gRowCtx, cv) == 1088);
+    assert!(core::mem::offset_of!(Witgen2gRowCtx, carry_a) == 1344);
+    assert!(core::mem::size_of::<Witgen2gRowCtx>() == 1408);
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct Ring64Row([__m512i; 32]);
+
+/// Row-interleaved Double-G ring (`WITGEN_ROW_RING` + `PROJ_SLIM`, Slice 11):
+/// outputs 64B row-interleaved ZMMs directly from `flock_witgen8_2g_row_seg` into
+/// `project_octa_tc2_uop_row` (`-414` `vpermb(ROW)` p5 cyc/octa, `-427` ring stores,
+/// `-190` ring loads, `-224` `ab_pend` branches, `-920` scalar GPR ops, `0` `drain_window_rows`
+/// calls in the 14-seg loop). `FLOCK_NO_ROW_RING=1` rolls back cleanly to `696fd8c9` V8 ring.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+fn witgen_row_ring_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROW_RING").is_none());
+    *ON
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "avx512vbmi2",
+    target_feature = "avx512vl",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_octa_witness_ab_stream_ranked_window_2g_row<const COLS: usize>(
+    init: u64,
+    base: usize,
+    _z: *mut u32,
+    a: *mut u32,
+    b: *mut u32,
+    proj: StreamProj<'_>,
+    preps: &RankedClosedWindowPreps,
+) {
+    unsafe {
+        let prepared = prepare_closed_inputs_ordered(init, base, proj.cross_quarter);
+        let cv = &prepared.cv;
+        let m = &prepared.message;
+        let tlo = prepared.counter_lo;
+        let thi = prepared.counter_hi;
+        let blen = prepared.block_len;
+        let flags = prepared.flags;
+
+        let cv01 = pack_zmm_pair(cv[0], cv[1]);
+        let cv23 = pack_zmm_pair(cv[2], cv[3]);
+        let cv45 = pack_zmm_pair(cv[4], cv[5]);
+        let cv67 = pack_zmm_pair(cv[6], cv[7]);
+        let iv01 = pack_zmm_pair(dup_u32(BLAKE3_IV[0]), dup_u32(BLAKE3_IV[1]));
+        let iv23 = pack_zmm_pair(dup_u32(BLAKE3_IV[2]), dup_u32(BLAKE3_IV[3]));
+        let t01 = pack_zmm_pair(tlo, thi);
+        let bf01 = pack_zmm_pair(blen, flags);
+
+        let one = dup_u32(1);
+        let zero_v8 = _mm256_setzero_si256();
+        let mut ctx = Witgen2gRowCtx {
+            state: [cv01, cv23, cv45, cv67, iv01, iv23, t01, bf01],
+            m: *m,
+            pend_a: packer_initial_bit(shr_v8::<31>(flags)),
+            pend_b: packer_initial_bit(one),
+            cv: [cv01, cv23, cv45, cv67],
+            carry_a: zero_v8,
+            _pad: zero_v8,
+        };
+
+        let mut ast_buf = core::mem::MaybeUninit::<Ring64Row>::uninit();
+        let mut bs_buf = core::mem::MaybeUninit::<Ring64Row>::uninit();
+        let ast_row = ast_buf.as_mut_ptr().cast::<__m512i>();
+        let bs_row = bs_buf.as_mut_ptr().cast::<__m512i>();
+
+        let seed_win = proj.seed_window;
+        let compact_z = proj.compact_z;
+        let tile_words = COLS * 4;
+        let idx_ll = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+
+        // Prologue words 16..31 -> row-interleaved ast_row[8..16], drain Band 1 directly.
+        let w16 = or_v8(one, shl_v8::<1>(ctx.m[0]));
+        let w17 = _mm256_shldi_epi32::<1>(ctx.m[1], ctx.m[0]);
+        _mm512_store_si512(
+            ast_row.add(8),
+            _mm512_permutex2var_epi32(_mm512_castsi256_si512(w16), idx_ll, _mm512_castsi256_si512(w17)),
+        );
+        for g in 1..8usize {
+            let we = _mm256_shldi_epi32::<1>(ctx.m[2 * g], ctx.m[2 * g - 1]);
+            let wo = _mm256_shldi_epi32::<1>(ctx.m[2 * g + 1], ctx.m[2 * g]);
+            _mm512_store_si512(
+                ast_row.add(8 + g),
+                _mm512_permutex2var_epi32(_mm512_castsi256_si512(we), idx_ll, _mm512_castsi256_si512(wo)),
+            );
+        }
+        let z1 = tr8x16_row_zmm(ast_row, 8);
+        let cz1 = compact_z.add(16 & (tile_words - 1));
+        let a1 = a.add(8 * 16);
+        for j in 0..8usize {
+            _mm512_storeu_si512(cz1.add(j * tile_words).cast::<__m512i>(), z1[j]);
+            stream_ranked_line(a1.add(16 * j), octa_block_vec_row(ast_row, 8 + j));
+        }
+        apply_seed_window::<COLS>(seed_win, compact_z, 4, 4);
+
+        // Prologue words 32..35 -> half 1 row-interleaved slots 16..17; bs_row[16..17] = -1.
+        let w32 = _mm256_shldi_epi32::<1>(tlo, ctx.m[15]);
+        let w33 = _mm256_shldi_epi32::<1>(thi, tlo);
+        let w34 = _mm256_shldi_epi32::<1>(blen, thi);
+        let w35 = _mm256_shldi_epi32::<1>(flags, blen);
+        _mm512_store_si512(
+            ast_row.add(16),
+            _mm512_permutex2var_epi32(_mm512_castsi256_si512(w32), idx_ll, _mm512_castsi256_si512(w33)),
+        );
+        _mm512_store_si512(
+            ast_row.add(17),
+            _mm512_permutex2var_epi32(_mm512_castsi256_si512(w34), idx_ll, _mm512_castsi256_si512(w35)),
+        );
+        let max_z = _mm512_set1_epi32(-1);
+        _mm512_store_si512(bs_row.add(16), max_z);
+        _mm512_store_si512(bs_row.add(17), max_z);
+        // Clean upper vector state once before the 14-segment loop so LLVM keeps 0 vzeroupper inside it.
+        _mm256_zeroupper();
+
+        // 14 segments: all 28 Double-Gs + oh!(0..7) + wa.finish() + row-interleaved Band 0 lo[0..7].
+        for seg in 0..14usize {
+            flock_witgen8_2g_row_seg((&mut ctx as *mut Witgen2gRowCtx).cast(), ast_row.cast(), bs_row.cast(), seg);
+            let base_word = 32 + 32 * seg;
+            let blk0 = base_word / STEP_WORDS;
+            let g_half = ((seg + 1) & 1) * 16;
+            let ar_h = ast_row.add(g_half);
+            let br_h = bs_row.add(g_half);
+            let cz_a = compact_z.add(base_word & (tile_words - 1));
+            xor_projection::project_octa_tc2_uop_row(
+                &proj,
+                blk0,
+                a.add(8 * base_word),
+                b,
+                cz_a,
+                ar_h,
+                br_h,
+                &preps.tables,
+            );
+            let word1 = base_word + STEP_WORDS;
+            let cz_b = compact_z.add(word1 & (tile_words - 1));
+            xor_projection::project_octa_tc2_uop_row(
+                &proj,
+                blk0 + 1,
+                a.add(8 * word1),
+                b,
+                cz_b,
+                ar_h.add(8),
+                br_h.add(8),
+                &preps.tables,
+            );
+            apply_seed_window::<COLS>(seed_win, compact_z, base_word / 4, 8);
+        }
+
+        // Tail words 480..481: ast_row[16] IS ALREADY [u64; 8] = [(w480_Lj, w481_Lj); 8]!
+        let q_ptr = ast_row.add(16).cast::<i64>();
+        let cz_tail = compact_z.add(480 & (tile_words - 1));
+        let zv0 = _mm512_maskz_loadu_epi64(1, q_ptr);
+        _mm512_storeu_si512(cz_tail.cast::<__m512i>(), zv0);
+        stream_ranked_line(a.add(8 * 480), octa_block_vec_row(ast_row, 16));
+        for j in 1..8usize {
+            let zv = _mm512_maskz_loadu_epi64(1, q_ptr.add(j));
+            _mm512_storeu_si512(cz_tail.add(j * tile_words).cast::<__m512i>(), zv);
+        }
+        apply_seed_window::<COLS>(seed_win, compact_z, 120, 8);
+
+        // Band 0 words 0..15 in half 0: ast_row[0..4] = interleave(cv), ast_row[4..8] = ctx.state[0..4] (already row-interleaved!).
+        let idx_self = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15);
+        for i in 0..4usize {
+            _mm512_store_si512(ast_row.add(i), _mm512_permutexvar_epi32(idx_self, ctx.cv[i]));
+            _mm512_store_si512(ast_row.add(4 + i), ctx.state[i]);
+        }
+        let z0 = tr8x16_row_zmm(ast_row, 0);
+        for j in 0..8usize {
+            _mm512_storeu_si512(compact_z.add(j * tile_words).cast::<__m512i>(), z0[j]);
+            stream_ranked_line(a.add(16 * j), octa_block_vec_row(ast_row, j));
+        }
+        apply_seed_window::<COLS>(seed_win, compact_z, 0, 4);
+    }
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn build_octa_witness_ab_stream_ranked_window_incumbent<const COLS:usize>(init:u64,base:usize,z:*mut u32,a:*mut u32,b:*mut u32,proj:StreamProj<'_>,preps:&RankedClosedWindowPreps){unsafe{
+ let prepared=prepare_closed_inputs_ordered(init,base,proj.cross_quarter);let ranked_static=proj.plan.offsets_eligible(2);
+ build_octa_witness_ab_stream_prepared_elide::<true,COLS>(&prepared,z,a,b,proj,[true;3],ranked_static,Some(preps),None,false);
+}}
+
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
 
 /// Native ranked producer with a statically selected compact-window width.
@@ -5236,8 +6303,23 @@ impl SeedWindowContext<'_>{#[inline(always)] unsafe fn apply<const COLS:usize>(&
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn build_octa_witness_ab_stream_ranked_window<const COLS:usize>(init:u64,base:usize,z:*mut u32,a:*mut u32,b:*mut u32,proj:StreamProj<'_>,preps:&RankedClosedWindowPreps){unsafe{
  debug_assert!(matches!(COLS,8|16|32|64));debug_assert!(proj.seed_window.is_some());debug_assert_eq!(proj.compact_z_tile_words,COLS*4);debug_assert!(proj.elide_z);
- let prepared=prepare_closed_inputs_ordered(init,base,proj.cross_quarter);let ranked_static=proj.plan.offsets_eligible(2);
- build_octa_witness_ab_stream_prepared_elide::<true,COLS>(&prepared,z,a,b,proj,[true;3],ranked_static,Some(preps),None,false);
+ #[cfg(all(target_feature="avx512vbmi2",target_feature="avx512vl"))]
+ if witgen_zmm2g_enabled() {
+  if witgen_row_ring_enabled()
+      && proj.octa_ab
+      && proj.cross_quarter
+      && !proj.compact_z.is_null()
+      && !proj.ab_pend.is_null()
+      && xor_projection::octa_tc2_uop_active()
+      && !(*proj.ab_pend).tc2_base.is_null()
+  {
+   build_octa_witness_ab_stream_ranked_window_2g_row::<COLS>(init,base,z,a,b,proj,preps);
+   return;
+  }
+  build_octa_witness_ab_stream_ranked_window_2g::<COLS>(init,base,z,a,b,proj,preps);
+  return;
+ }
+ build_octa_witness_ab_stream_ranked_window_incumbent::<COLS>(init,base,z,a,b,proj,preps);
 }}
 
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
@@ -5248,25 +6330,42 @@ pub(crate) fn window_seed_projection_eligible(preps:&RankedClosedWindowPreps)->b
 }
 
 impl Drain8<'_>{
+ #[cold]
+ #[inline(never)]
+ #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
+ unsafe fn drain_window_rows_fallback<const COLS:usize>(&self,base_word:usize,preps:&RankedClosedWindowPreps){unsafe{
+  let octa=self.proj.octa_ab;let ab_word=|word:usize|if octa{8*word}else{word};
+  let rows_for=|word|RankedRows::<COLS>::new(self.z.add(word),self.a.add(ab_word(word)),if octa{self.b}else{self.b.add(word)}).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,word,COLS*4).with_elide_z(true).with_octa(octa);
+  for step in 0..2{let rw=step*STEP_WORDS;let word=base_word+rw;let blk=word/STEP_WORDS;
+   debug_assert!(preps.get_unchecked(blk).0.bcomplement_static_eligible());
+   xor_projection::project(&self.proj,blk,rows_for(word),self.ast,self.bs,rw,&preps.tables);
+  }
+ }}
+
  #[inline(never)]
  unsafe fn drain_window_rows<const COLS:usize>(&self,base_word:usize){unsafe{
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="avx512vbmi",target_feature="gfni",target_feature="vpclmulqdq"))]
 {
   debug_assert!(self.proj.elide_z);debug_assert_eq!(self.proj.compact_z_tile_words,COLS*4);
   // Octa-major: window `word / 16` owns the 512-byte block at 8x the canonical line offset.
-  let octa=self.proj.octa_ab;let ab_word=|word:usize|if octa{8*word}else{word};
-  // Octa-major b: `self.b` is the octa's region of the b stream (see `publish_octa_dense`).
-  let rows_for=|word|RankedRows::<COLS>::new(self.z.add(word),self.a.add(ab_word(word)),if octa{self.b}else{self.b.add(word)}).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,word,COLS*4).with_elide_z(true).with_octa(octa);
+  let octa=self.proj.octa_ab;
   if (32..=448).contains(&base_word){
    let preps=self.ranked_preps.unwrap_unchecked();
-   for step in 0..2{let rw=step*STEP_WORDS;let word=base_word+rw;let blk=word/STEP_WORDS;
-    debug_assert!(preps.get_unchecked(blk).0.bcomplement_static_eligible());
-    xor_projection::project(&self.proj,blk,rows_for(word),self.ast,self.bs,rw,&preps.tables);
+   if octa && COLS != 0 && self.proj.cross_quarter && !self.proj.compact_z.is_null() && !self.proj.ab_pend.is_null() && xor_projection::octa_tc2_uop_active() && !(*self.proj.ab_pend).tc2_base.is_null() {
+    let blk0=base_word/STEP_WORDS;
+    let cz0=self.proj.compact_z.add(base_word&(COLS*4-1));
+    xor_projection::project_octa_tc2_uop(&self.proj,blk0,self.a.add(8*base_word),self.b,cz0,self.ast,self.bs,0,&preps.tables);
+    let word1=base_word+STEP_WORDS;
+    let cz1=self.proj.compact_z.add(word1&(COLS*4-1));
+    xor_projection::project_octa_tc2_uop(&self.proj,blk0+1,self.a.add(8*word1),self.b,cz1,self.ast,self.bs,STEP_WORDS,&preps.tables);
+   } else {
+    self.drain_window_rows_fallback::<COLS>(base_word,preps);
    }
   }else if base_word==480{
+   let ab_word=|word:usize|if octa{8*word}else{word};
+   let rows=RankedRows::<COLS>::new(self.z.add(480),self.a.add(ab_word(480)),if octa{self.b}else{self.b.add(480)}).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,480,COLS*4).with_elide_z(true).with_octa(octa);
    let x0=load_v8(self.ast.cast::<u32>());let x1=load_v8(self.ast.add(1).cast::<u32>());let l=_mm256_unpacklo_epi32(x0,x1);let h=_mm256_unpackhi_epi32(x0,x1);
    let mut q=[0u64;8];store_v8(q.as_mut_ptr().cast::<u32>(),_mm256_permute2x128_si256::<0x20>(l,h));store_v8(q.as_mut_ptr().cast::<u32>().add(8),_mm256_permute2x128_si256::<0x31>(l,h));
-   let rows=rows_for(480);
    if octa{
     // Only row-group 0 of window 30 is live and stored in octa-major A (64 bytes).
     let zv0=_mm512_maskz_loadu_epi64(1,q.as_ptr().cast::<i64>());
@@ -5278,7 +6377,9 @@ impl Drain8<'_>{
    }else{for j in 0..8{rows.publish_sparse_30(j,q.as_ptr().add(j));}}
   }else{
    debug_assert!(base_word==0||base_word==16);
-   let a_rows=tr8x16_zmm(self.ast,base_word);let rows=rows_for(base_word);
+   let ab_word=|word:usize|if octa{8*word}else{word};
+   let rows=RankedRows::<COLS>::new(self.z.add(base_word),self.a.add(ab_word(base_word)),if octa{self.b}else{self.b.add(base_word)}).with_cached_z(false).with_cross_quarter(self.proj.cross_quarter).with_compact_z(self.proj.compact_z,base_word,COLS*4).with_elide_z(true).with_octa(octa);
+   let a_rows=tr8x16_zmm(self.ast,base_word);
    if octa{for j in 0..8{rows.publish_octa_static(j,a_rows[j],octa_block_vec(self.ast,base_word,j));}}
    else{for j in 0..8{rows.publish_static_values(j,a_rows[j]);}}
   }

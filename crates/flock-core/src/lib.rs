@@ -718,6 +718,130 @@ pub mod r1_owner_awake {
         *ON
     }
 
+    /// `FLOCK_NO_R1_C_ASSIST=1` keeps finished R1 AB workers and the waiting
+    /// owner spinning in `hold()` instead of helping C's `roots.fold` drain
+    /// remaining tiles.
+    pub fn c_assist_enabled() -> bool {
+        #[cfg(test)]
+        if C_ASSIST_TEST_OFF.load(Ordering::Relaxed) {
+            return false;
+        }
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_C_ASSIST").is_none());
+        *ON
+    }
+
+    #[cfg(test)]
+    pub static C_ASSIST_TEST_OFF: AtomicBool = AtomicBool::new(false);
+    #[cfg(test)]
+    pub static C_ASSIST_HITS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[repr(align(64))]
+    struct CAssistState {
+        seq: AtomicU64,
+        body: std::sync::atomic::AtomicUsize,
+    }
+    #[repr(align(64))]
+    struct CAssistActive(std::sync::atomic::AtomicUsize);
+
+    static C_ASSIST: CAssistState = CAssistState {
+        seq: AtomicU64::new(0),
+        body: std::sync::atomic::AtomicUsize::new(0),
+    };
+    static C_ASSIST_ACTIVE: CAssistActive =
+        CAssistActive(std::sync::atomic::AtomicUsize::new(0));
+    static R1_ASSIST_HELPERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Maximum number of AB/owner helpers that may join C's `roots.fold`
+    /// while `run_both` is active (0 outside `run_both` or when disabled).
+    #[inline]
+    pub fn c_assist_max_helpers() -> usize {
+        R1_ASSIST_HELPERS.load(Ordering::Acquire)
+    }
+
+    /// Scoped publisher for a C-arm `roots.fold` assist closure. Closes the
+    /// gate and drains all active helpers before returning on `Drop`.
+    pub struct CAssistGuard<'a> {
+        active: bool,
+        _marker: core::marker::PhantomData<&'a ()>,
+    }
+
+    impl<'a> CAssistGuard<'a> {
+        /// Publish `body` to finished R1 AB workers and the waiting owner.
+        ///
+        /// # Safety
+        /// `body` must remain valid until the returned guard is dropped
+        /// (guaranteed by lifetime `'a` as long as the guard is not forgotten).
+        pub unsafe fn install(body: &'a &'a (dyn Fn() + Sync)) -> Self {
+            loop {
+                let s = C_ASSIST.seq.load(Ordering::Acquire);
+                if s & 1 != 0 {
+                    // Another assist scope is already live; safely degrade.
+                    return Self {
+                        active: false,
+                        _marker: core::marker::PhantomData,
+                    };
+                }
+                while C_ASSIST_ACTIVE.0.load(Ordering::SeqCst) != 0 {
+                    core::hint::spin_loop();
+                }
+                C_ASSIST
+                    .body
+                    .store(body as *const &(dyn Fn() + Sync) as usize, Ordering::Relaxed);
+                if C_ASSIST
+                    .seq
+                    .compare_exchange(s, s + 1, Ordering::SeqCst, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return Self {
+                        active: true,
+                        _marker: core::marker::PhantomData,
+                    };
+                }
+            }
+        }
+    }
+
+    impl Drop for CAssistGuard<'_> {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            C_ASSIST.seq.fetch_add(1, Ordering::SeqCst);
+            while C_ASSIST_ACTIVE.0.load(Ordering::SeqCst) != 0 {
+                core::hint::spin_loop();
+            }
+            C_ASSIST.body.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Poll for an active C-arm assist closure; runs at most once per odd `seq`.
+    #[inline]
+    pub fn c_assist_poll(last: &mut u64) -> bool {
+        let s = C_ASSIST.seq.load(Ordering::Acquire);
+        if s & 1 == 0 || s == *last {
+            return false;
+        }
+        *last = s;
+        C_ASSIST_ACTIVE.0.fetch_add(1, Ordering::SeqCst);
+        let ran = if C_ASSIST.seq.load(Ordering::SeqCst) == s {
+            #[cfg(test)]
+            C_ASSIST_HITS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: publisher keeps `body` alive until `seq` advances and
+            // `C_ASSIST_ACTIVE` drains to zero; we incremented first.
+            let body =
+                unsafe { &**(C_ASSIST.body.load(Ordering::Acquire) as *const &(dyn Fn() + Sync)) };
+            body();
+            true
+        } else {
+            false
+        };
+        C_ASSIST_ACTIVE.0.fetch_sub(1, Ordering::SeqCst);
+        ran
+    }
+
     fn hold(epoch: u64) {
         hold_for(epoch, HOLD_LIMIT, false);
     }
@@ -727,8 +851,12 @@ pub mod r1_owner_awake {
     /// keeps another runnable thread (one still finishing the commit, or the
     /// serial path into zerocheck) off its CPU.
     fn hold_for(epoch: u64, limit: Duration, yielding: bool) {
-        let t0 = Instant::now();
+        let mut t0 = Instant::now();
+        let mut assist_last = 0u64;
         while HOLD_EPOCH.load(Ordering::Relaxed) == epoch {
+            if !yielding && c_assist_poll(&mut assist_last) {
+                t0 = Instant::now();
+            }
             side_poll();
             if yielding {
                 std::thread::yield_now();
@@ -951,6 +1079,19 @@ pub mod r1_owner_awake {
         let mut ra = None;
         let mut rb = None;
         let spin = v1_spin_enabled();
+        struct ResetAssistHelpers;
+        impl Drop for ResetAssistHelpers {
+            fn drop(&mut self) {
+                R1_ASSIST_HELPERS.store(0, Ordering::Release);
+            }
+        }
+        let max_helpers = if c_assist_enabled() {
+            ab_pool.current_num_threads()
+        } else {
+            0
+        };
+        R1_ASSIST_HELPERS.store(max_helpers, Ordering::Release);
+        let _assist_helpers_guard = ResetAssistHelpers;
         if spin {
             AB_DRAIN.store(false, Ordering::Release);
             AB_DONE.store(false, Ordering::Release);
@@ -1005,8 +1146,12 @@ pub mod r1_owner_awake {
                         }
                     }
                 });
-                let t0 = Instant::now();
+                let mut t0 = Instant::now();
+                let mut assist_last = 0u64;
                 while !c_done_ref.load(Ordering::Acquire) {
+                    if c_assist_poll(&mut assist_last) {
+                        t0 = Instant::now();
+                    }
                     side_poll();
                     std::thread::yield_now();
                     for _ in 0..32 {
@@ -1026,6 +1171,82 @@ pub mod r1_owner_awake {
             ra.expect("round-one AB arm finished"),
             rb.expect("round-one C arm finished"),
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        #[test]
+        fn r1_c_assist_helpers_join_and_drain_cleanly() {
+            let ab_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+            let c_pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+            const N: usize = 4096;
+            let expected: u64 = (0..N)
+                .map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xCAFE_BABE_1234_5678)
+                .fold(0u64, |a, b| a ^ b);
+
+            let hits_before = C_ASSIST_HITS.load(Ordering::Relaxed);
+            let (ra, rb) = run_both(
+                &ab_pool,
+                &c_pool,
+                || 42usize,
+                || {
+                    let max_h = c_assist_max_helpers();
+                    assert_eq!(max_h, 4, "expected ab_pool width as helper budget");
+                    let workers = 2usize;
+                    let slots: Vec<AtomicU64> =
+                        (0..workers + max_h).map(|_| AtomicU64::new(0)).collect();
+                    let next = AtomicUsize::new(0);
+                    let helper_id = AtomicUsize::new(0);
+                    let run_slot = |slot: usize| {
+                        let mut acc = 0u64;
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= N {
+                                break;
+                            }
+                            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                ^ 0xCAFE_BABE_1234_5678;
+                            // Brief work so AB helpers reliably arrive before C finishes.
+                            for _ in 0..8 {
+                                core::hint::spin_loop();
+                            }
+                            x ^= 0;
+                            acc ^= x;
+                        }
+                        slots[slot].store(acc, Ordering::Release);
+                    };
+                    let assist_body = || {
+                        let h = helper_id.fetch_add(1, Ordering::Relaxed);
+                        if h < max_h {
+                            run_slot(workers + h);
+                        }
+                    };
+                    let assist_ref: &(dyn Fn() + Sync) = &assist_body;
+                    let _guard = unsafe { CAssistGuard::install(&assist_ref) };
+                    rayon::broadcast(|ctx| {
+                        let w = ctx.index();
+                        if w < workers {
+                            run_slot(w);
+                        }
+                    });
+                    drop(_guard);
+                    slots
+                        .iter()
+                        .map(|s| s.load(Ordering::Acquire))
+                        .fold(0u64, |a, b| a ^ b)
+                },
+            );
+            assert_eq!(ra, 42);
+            assert_eq!(rb, expected);
+            assert_eq!(c_assist_max_helpers(), 0);
+            assert!(
+                C_ASSIST_HITS.load(Ordering::Relaxed) > hits_before,
+                "expected at least one AB/owner helper to assist C"
+            );
+        }
     }
 }
 
@@ -1206,10 +1427,46 @@ pub mod flat_par {
     // sleep). Results are folded per claimer exactly as in `map_reduce`, so
     // for an associative and commutative `op` (F128 sums, XOR) the value is
     // identical. `FLOCK_NO_GL1_TEAM=1` keeps the incumbent routes.
-    static TEAM_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static TEAM_BODY: AtomicUsize = AtomicUsize::new(0);
-    static TEAM_ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    pub(crate) static TEAM_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
+    #[repr(align(64))]
+    pub(crate) struct AlignedUsize(pub(crate) AtomicUsize);
+    impl core::ops::Deref for AlignedUsize {
+        type Target = AtomicUsize;
+        #[inline(always)]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    #[repr(align(64))]
+    struct AlignedBool(AtomicBool);
+
+    #[repr(align(64))]
+    struct TeamDispatch {
+        seq: std::sync::atomic::AtomicU64,
+        body: AtomicUsize,
+    }
+
+    #[repr(align(64))]
+    struct TeamSlot<T> {
+        val: core::mem::MaybeUninit<T>,
+        written: AtomicBool,
+    }
+
+    // Separate read-shared dispatch (`seq` + `body`) from spinner-RMW `TEAM_ACTIVE`
+    // and phase-constant `TEAM_OWNER` so 15 spinners' `TEAM_ACTIVE` fetch_add/sub
+    // never invalidate `TEAM_SEQ`/`TEAM_BODY` in other cores' L1D.
+    static TEAM_DISPATCH: TeamDispatch = TeamDispatch {
+        seq: std::sync::atomic::AtomicU64::new(0),
+        body: AtomicUsize::new(0),
+    };
+    static TEAM_ACTIVE: AlignedUsize = AlignedUsize(AtomicUsize::new(0));
+    pub(crate) static TEAM_OWNER: AlignedUsize = AlignedUsize(AtomicUsize::new(usize::MAX));
+
+    fn team_pad_enabled() -> bool {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TEAM_PAD").is_none());
+        *ON
+    }
 
     /// Kill switch, read once per process; callers resolve it once per phase.
     pub fn team_enabled() -> bool {
@@ -1239,17 +1496,18 @@ pub mod flat_par {
     /// One spinner lap: join the live region if it is new to this spinner.
     #[inline]
     pub(crate) fn team_poll(last: &mut u64) {
-        let s = TEAM_SEQ.load(Ordering::Acquire);
+        let s = TEAM_DISPATCH.seq.load(Ordering::Acquire);
         if s & 1 == 0 || s == *last {
             return;
         }
         *last = s;
         TEAM_ACTIVE.fetch_add(1, Ordering::SeqCst);
-        if TEAM_SEQ.load(Ordering::SeqCst) == s {
+        if TEAM_DISPATCH.seq.load(Ordering::SeqCst) == s {
             // SAFETY: the owner keeps the body alive until it has closed the
-            // region (`TEAM_SEQ` moved on) and seen `TEAM_ACTIVE` drain; this
-            // helper raised `TEAM_ACTIVE` before re-checking the sequence.
-            let body = unsafe { &**(TEAM_BODY.load(Ordering::Acquire) as *const &(dyn Fn() + Sync)) };
+            // region (`TEAM_DISPATCH.seq` moved on) and seen `TEAM_ACTIVE` drain;
+            // this helper raised `TEAM_ACTIVE` before re-checking the sequence.
+            let body =
+                unsafe { &**(TEAM_DISPATCH.body.load(Ordering::Acquire) as *const &(dyn Fn() + Sync)) };
             body();
         }
         TEAM_ACTIVE.fetch_sub(1, Ordering::SeqCst);
@@ -1290,7 +1548,93 @@ pub mod flat_par {
             return team_map_reduce(n, f, id, op);
         }
         const CAP: usize = 64;
-        let claimers = rayon::current_num_threads().clamp(1, CAP);
+        let num_threads = rayon::current_num_threads();
+        let claimers = num_threads.clamp(1, CAP);
+        if team_pad_enabled() && num_threads <= CAP {
+            let stack_claimed: [AlignedBool; CAP] =
+                [const { AlignedBool(AtomicBool::new(false)) }; CAP];
+            let heap_claimed: Vec<AtomicBool> = if n > CAP {
+                (0..n).map(|_| AtomicBool::new(false)).collect()
+            } else {
+                Vec::new()
+            };
+            let claim_at = |i: usize| -> &AtomicBool {
+                if n <= CAP {
+                    &stack_claimed[i].0
+                } else {
+                    &heap_claimed[i]
+                }
+            };
+            let done = AlignedUsize(AtomicUsize::new(0));
+            let mut slots: [TeamSlot<T>; CAP] = [const {
+                TeamSlot {
+                    val: core::mem::MaybeUninit::uninit(),
+                    written: AtomicBool::new(false),
+                }
+            }; CAP];
+            let slot_addr = slots.as_mut_ptr() as usize;
+            let body = || {
+                if done.load(Ordering::Relaxed) >= n {
+                    return;
+                }
+                let Some(me) = rayon::current_thread_index().filter(|&i| i < claimers) else {
+                    return;
+                };
+                let tid = me.min(250) as u8;
+                let mut acc = id();
+                let mut completed = 0usize;
+                for i in 0..n {
+                    if owner[i] == tid {
+                        let c = claim_at(i);
+                        if !c.load(Ordering::Relaxed) && !c.swap(true, Ordering::AcqRel) {
+                            acc = op(acc, f(i));
+                            completed += 1;
+                        }
+                    }
+                }
+                let start = me * n / claimers;
+                for j in 0..n {
+                    let i = (start + j) % n;
+                    let c = claim_at(i);
+                    if !c.load(Ordering::Relaxed) && !c.swap(true, Ordering::AcqRel) {
+                        acc = op(acc, f(i));
+                        completed += 1;
+                    }
+                }
+                if completed != 0 {
+                    // SAFETY: slot `me` belongs exclusively to this Rayon worker thread.
+                    unsafe {
+                        let slot = &mut *(slot_addr as *mut TeamSlot<T>).add(me);
+                        slot.val.write(acc);
+                        slot.written.store(true, Ordering::Release);
+                    }
+                    done.fetch_add(completed, Ordering::Release);
+                }
+            };
+            let fat: &(dyn Fn() + Sync) = &body;
+            let seq = TEAM_DISPATCH.seq.load(Ordering::Relaxed);
+            debug_assert!(seq & 1 == 0, "nested team region");
+            TEAM_DISPATCH
+                .body
+                .store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
+            TEAM_DISPATCH.seq.store(seq + 1, Ordering::SeqCst);
+            body();
+            while done.load(Ordering::Acquire) < n {
+                core::hint::spin_loop();
+            }
+            TEAM_DISPATCH.seq.store(seq + 2, Ordering::SeqCst);
+            while TEAM_ACTIVE.load(Ordering::SeqCst) != 0 {
+                core::hint::spin_loop();
+            }
+            let mut acc = id();
+            for slot in &slots[..claimers] {
+                if slot.written.load(Ordering::Acquire) {
+                    // SAFETY: flagged slots were fully written before the flag.
+                    acc = op(acc, unsafe { slot.val.assume_init_read() });
+                }
+            }
+            return acc;
+        }
         let claimed: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
         let done = AtomicUsize::new(0);
         let who = AtomicUsize::new(0);
@@ -1327,15 +1671,15 @@ pub mod flat_par {
             }
         };
         let fat: &(dyn Fn() + Sync) = &body;
-        let seq = TEAM_SEQ.load(Ordering::Relaxed);
+        let seq = TEAM_DISPATCH.seq.load(Ordering::Relaxed);
         debug_assert!(seq & 1 == 0, "nested team region");
-        TEAM_BODY.store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
-        TEAM_SEQ.store(seq + 1, Ordering::SeqCst);
+        TEAM_DISPATCH.body.store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
+        TEAM_DISPATCH.seq.store(seq + 1, Ordering::SeqCst);
         body();
         while done.load(Ordering::Acquire) < n {
             core::hint::spin_loop();
         }
-        TEAM_SEQ.store(seq + 2, Ordering::SeqCst);
+        TEAM_DISPATCH.seq.store(seq + 2, Ordering::SeqCst);
         while TEAM_ACTIVE.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
         }
@@ -1360,14 +1704,142 @@ pub mod flat_par {
     where
         F: Fn(usize) -> T + Sync,
     {
+        team_map_reduce_idle(n, f, id, op, || ())
+    }
+
+    /// [`team_map_reduce`] that runs `idle` on the caller once its own claims
+    /// are exhausted, while the other spinners drain their last runs. Caller
+    /// must satisfy [`team_ready`].
+    pub fn team_map_reduce_idle<T, F>(
+        n: usize,
+        f: F,
+        id: impl Fn() -> T + Sync,
+        op: impl Fn(T, T) -> T + Sync,
+        idle: impl FnOnce(),
+    ) -> T
+    where
+        F: Fn(usize) -> T + Sync,
+    {
         if n == 0 {
+            idle();
             return id();
         }
         if n == 1 {
-            return op(id(), f(0));
+            let r = op(id(), f(0));
+            idle();
+            return r;
         }
         const CAP: usize = 64;
-        let claimers = rayon::current_num_threads().clamp(1, CAP);
+        let num_threads = rayon::current_num_threads();
+        let claimers = num_threads.clamp(1, CAP);
+        if team_pad_enabled() && num_threads <= CAP {
+            let next = AlignedUsize(AtomicUsize::new(0));
+            let done = AlignedUsize(AtomicUsize::new(0));
+            let mut slots: [core::mem::MaybeUninit<TeamSlot<T>>; CAP] =
+                [const { core::mem::MaybeUninit::uninit() }; CAP];
+            for s in &mut slots[..claimers] {
+                // SAFETY: initializes `written` on each live slot without
+                // touching `val` or unused upper slots `claimers..CAP`.
+                unsafe {
+                    core::ptr::addr_of_mut!((*s.as_mut_ptr()).written)
+                        .write(AtomicBool::new(false));
+                }
+            }
+            let slot_addr = slots.as_mut_ptr() as usize;
+            let agg = done_once();
+            let unit_claim = n <= 2 * claimers;
+            let body = || {
+                let Some(me) = rayon::current_thread_index().filter(|&i| i < claimers) else {
+                    return;
+                };
+                if next.load(Ordering::Relaxed) >= n {
+                    return;
+                }
+                let mut acc = id();
+                let mut any = false;
+                let mut completed = 0usize;
+                if unit_claim {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        acc = op(acc, f(i));
+                        any = true;
+                        if agg {
+                            completed += 1;
+                        } else {
+                            done.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                } else {
+                    let mut cur = next.load(Ordering::Relaxed);
+                    while cur < n {
+                        let take = ((n - cur) / (2 * claimers)).max(1);
+                        match next.compare_exchange_weak(
+                            cur,
+                            cur + take,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => {
+                                for i in cur..cur + take {
+                                    acc = op(acc, f(i));
+                                }
+                                any = true;
+                                if agg {
+                                    completed += take;
+                                } else {
+                                    done.fetch_add(take, Ordering::Release);
+                                }
+                                cur = next.load(Ordering::Relaxed);
+                            }
+                            Err(now) => cur = now,
+                        }
+                    }
+                }
+                if any {
+                    // SAFETY: slot `me` belongs exclusively to this Rayon worker
+                    // thread and had `written` initialized above.
+                    unsafe {
+                        let slot = (slot_addr as *mut TeamSlot<T>).add(me);
+                        (*slot).val.write(acc);
+                        (*slot).written.store(true, Ordering::Release);
+                    }
+                }
+                if completed != 0 {
+                    done.fetch_add(completed, Ordering::Release);
+                }
+            };
+            let fat: &(dyn Fn() + Sync) = &body;
+            let seq = TEAM_DISPATCH.seq.load(Ordering::Relaxed);
+            debug_assert!(seq & 1 == 0, "nested team region");
+            TEAM_DISPATCH
+                .body
+                .store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
+            TEAM_DISPATCH.seq.store(seq + 1, Ordering::SeqCst);
+            body();
+            idle();
+            while done.load(Ordering::Acquire) < n {
+                core::hint::spin_loop();
+            }
+            TEAM_DISPATCH.seq.store(seq + 2, Ordering::SeqCst);
+            while TEAM_ACTIVE.load(Ordering::SeqCst) != 0 {
+                core::hint::spin_loop();
+            }
+            let mut acc = id();
+            for s in &slots[..claimers] {
+                // SAFETY: `written` was initialized for `0..claimers`; `val`
+                // was written before `written` was released as `true`.
+                unsafe {
+                    let slot = &*s.as_ptr();
+                    if slot.written.load(Ordering::Acquire) {
+                        acc = op(acc, slot.val.assume_init_read());
+                    }
+                }
+            }
+            return acc;
+        }
         let next = AtomicUsize::new(0);
         let done = AtomicUsize::new(0);
         let who = AtomicUsize::new(0);
@@ -1418,15 +1890,16 @@ pub mod flat_par {
             }
         };
         let fat: &(dyn Fn() + Sync) = &body;
-        let seq = TEAM_SEQ.load(Ordering::Relaxed);
+        let seq = TEAM_DISPATCH.seq.load(Ordering::Relaxed);
         debug_assert!(seq & 1 == 0, "nested team region");
-        TEAM_BODY.store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
-        TEAM_SEQ.store(seq + 1, Ordering::SeqCst);
+        TEAM_DISPATCH.body.store(&fat as *const &(dyn Fn() + Sync) as usize, Ordering::Release);
+        TEAM_DISPATCH.seq.store(seq + 1, Ordering::SeqCst);
         body();
+        idle();
         while done.load(Ordering::Acquire) < n {
             core::hint::spin_loop();
         }
-        TEAM_SEQ.store(seq + 2, Ordering::SeqCst);
+        TEAM_DISPATCH.seq.store(seq + 2, Ordering::SeqCst);
         while TEAM_ACTIVE.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
         }
@@ -1723,6 +2196,51 @@ pub mod hot_pool {
             });
             assert!(result.is_err());
             let _callback = CallbackGuard::enter().expect("unwinding must release admission");
+        }
+
+        #[test]
+        fn flat_par_team_padded_matches_sequential_across_sizes() {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .start_handler(|_| record_top())
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let _hot = HotPool::start().expect("hot pool must start on recorded worker");
+                assert!(crate::flat_par::team_ready());
+                for &n in &[0usize, 1, 2, 7, 8, 15, 16, 17, 32, 64, 65, 181, 257] {
+                    let expected: u64 = (0..n as u64)
+                        .fold(0u64, |acc, x| acc ^ x.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+                    let got = crate::flat_par::team_map_reduce(
+                        n,
+                        |i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1),
+                        || 0u64,
+                        |a, b| a ^ b,
+                    );
+                    assert_eq!(got, expected, "team_map_reduce n={n}");
+                    let owner: Vec<u8> = (0..n).map(|i| (i % 8) as u8).collect();
+                    let got_aff = crate::flat_par::team_map_reduce_aff(
+                        n,
+                        &owner,
+                        |i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1),
+                        || 0u64,
+                        |a, b| a ^ b,
+                    );
+                    assert_eq!(got_aff, expected, "team_map_reduce_aff n={n}");
+                    let mut idle_ran = 0usize;
+                    let got_idle = crate::flat_par::team_map_reduce_idle(
+                        n,
+                        |i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1),
+                        || 0u64,
+                        |a, b| a ^ b,
+                        || {
+                            idle_ran += 1;
+                        },
+                    );
+                    assert_eq!(got_idle, expected, "team_map_reduce_idle n={n}");
+                    assert_eq!(idle_ran, 1, "idle must run exactly once n={n}");
+                }
+            });
         }
     }
 }

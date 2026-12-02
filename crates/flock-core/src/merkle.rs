@@ -397,7 +397,29 @@ fn blake3_hash_many<const N: usize>(
 /// stay in place; each rayon task builds only a 64-entry pointer array and
 /// submits it to BLAKE3 `hash_many`.
 pub(crate) fn hash_indexed_blake3_1k(data: &[u8], indices: &[usize], out: &mut [Hash]) {
-    const LEAF_SIZE: usize = 1024;
+    hash_indexed_blake3_par::<1024>(data, indices, out);
+}
+
+/// Serial variant of [`hash_indexed_blake3_1k`] for background side-workers
+/// so deferred L0 multiproof hashing never injects nested Rayon work onto the
+/// owner's critical path.
+pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out: &mut [Hash]) {
+    hash_indexed_blake3_serial::<1024>(data, indices, out);
+}
+
+/// Hash sparse 128-byte BLAKE3 leaves selected by `indices` in parallel.
+/// Used by compact-cut recursive Ligerito openings (L1..L4).
+pub(crate) fn hash_indexed_blake3_128(data: &[u8], indices: &[usize], out: &mut [Hash]) {
+    hash_indexed_blake3_par::<128>(data, indices, out);
+}
+
+/// Serial variant of [`hash_indexed_blake3_128`] for deferred background
+/// recursive openings (`Gl2Deferred`), avoiding nested Rayon dispatch.
+pub(crate) fn hash_indexed_blake3_128_serial(data: &[u8], indices: &[usize], out: &mut [Hash]) {
+    hash_indexed_blake3_serial::<128>(data, indices, out);
+}
+
+fn hash_indexed_blake3_par<const LEAF_SIZE: usize>(data: &[u8], indices: &[usize], out: &mut [Hash]) {
     assert_eq!(indices.len(), out.len());
     assert_eq!(data.len() % LEAF_SIZE, 0);
     let n_leaves = data.len() / LEAF_SIZE;
@@ -415,15 +437,15 @@ pub(crate) fn hash_indexed_blake3_1k(data: &[u8], indices: &[usize], out: &mut [
     out.par_chunks_mut(BLAKE3_BATCH)
         .zip(indices.par_chunks(BLAKE3_BATCH))
         .for_each(|(outs, positions)| {
-            hash_indexed_blake3_1k_chunk(data.as_ptr(), outs, positions);
+            hash_indexed_blake3_chunk::<LEAF_SIZE>(data.as_ptr(), outs, positions);
         });
 }
 
-/// Serial variant of [`hash_indexed_blake3_1k`] for background side-workers
-/// so deferred L0 multiproof hashing never injects nested Rayon work onto the
-/// owner's critical path.
-pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out: &mut [Hash]) {
-    const LEAF_SIZE: usize = 1024;
+fn hash_indexed_blake3_serial<const LEAF_SIZE: usize>(
+    data: &[u8],
+    indices: &[usize],
+    out: &mut [Hash],
+) {
     assert_eq!(indices.len(), out.len());
     assert_eq!(data.len() % LEAF_SIZE, 0);
     let n_leaves = data.len() / LEAF_SIZE;
@@ -439,17 +461,20 @@ pub(crate) fn hash_indexed_blake3_1k_serial(data: &[u8], indices: &[usize], out:
     }
     let base_ptr = data.as_ptr();
     for (outs, positions) in out.chunks_mut(BLAKE3_BATCH).zip(indices.chunks(BLAKE3_BATCH)) {
-        hash_indexed_blake3_1k_chunk(base_ptr, outs, positions);
+        hash_indexed_blake3_chunk::<LEAF_SIZE>(base_ptr, outs, positions);
     }
 }
 
 #[inline]
-fn hash_indexed_blake3_1k_chunk(base_ptr: *const u8, outs: &mut [Hash], positions: &[usize]) {
-    const LEAF_SIZE: usize = 1024;
+fn hash_indexed_blake3_chunk<const LEAF_SIZE: usize>(
+    base_ptr: *const u8,
+    outs: &mut [Hash],
+    positions: &[usize],
+) {
     let n = outs.len();
     // SAFETY: every element 0..n is written directly into the MaybeUninit
-    // buffer and the caller assertions prove each indexed 1 KiB message
-    // lies in `data`. Shared inputs may alias.
+    // buffer and the caller assertions prove each indexed message lies in
+    // `data`. Shared inputs may alias.
     let mut inputs = core::mem::MaybeUninit::<[&[u8; LEAF_SIZE]; BLAKE3_BATCH]>::uninit();
     let inputs_ptr = inputs.as_mut_ptr() as *mut &[u8; LEAF_SIZE];
     for (i, &pos) in positions.iter().enumerate() {
