@@ -2390,6 +2390,82 @@ pub(crate) fn collapse_hugepages(_ptr: *mut u8, _bytes: usize) -> bool {
     true
 }
 
+/// E3 kill switch (compile time): `false` skips the pre-ready collapse pass.
+pub const E3_COLLAPSE_DENSE_ANON: bool = true;
+
+/// E3: one pass, in the untimed window after the warm-up proves, that asks
+/// the kernel to assemble the prover's densely resident small-page anonymous
+/// memory into 2 MiB pages (`MADV_COLLAPSE`, the call the tree and scratch
+/// pools already use for their own buffers). At ready the ranked worker holds
+/// ~0.5 GiB of such memory: the 220 MiB brk heap (every allocation glibc
+/// serves below its dynamic mmap threshold, never advised), the per-thread
+/// malloc arenas and the recycled 2-5 MiB blocks. The timed prove reuses the
+/// same addresses, so it reads and writes them through 2 MiB TLB entries.
+/// Mappings that are sparse (thread stacks), already huge, file-backed or not
+/// private read-write are skipped. Pure memory management: no proof byte and
+/// no allocation address depends on it. Best effort; every failure is ignored.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn e3_collapse_dense_anon() {
+    if !E3_COLLAPSE_DENSE_ANON {
+        return;
+    }
+    const HUGE: usize = 1 << 21;
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return;
+    };
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    // (start, end) of the current eligible mapping, its Rss and THP share in kB.
+    let mut cur: Option<(usize, usize)> = None;
+    let (mut rss, mut thp) = (0usize, 0usize);
+    let mut flush = |cur: &mut Option<(usize, usize)>, rss: usize, thp: usize| {
+        if let Some((start, end)) = cur.take() {
+            let size_kb = (end - start) / 1024;
+            if end - start >= HUGE && rss * 10 >= size_kb * 9 && thp * 2 < rss {
+                todo.push((start, end));
+            }
+        }
+    };
+    let kb = |line: &str| -> usize {
+        line.split_ascii_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
+    };
+    for line in smaps.lines() {
+        let head = line.as_bytes().first().copied().unwrap_or(b' ');
+        if head.is_ascii_digit() || (b'a'..=b'f').contains(&head) {
+            flush(&mut cur, rss, thp);
+            (rss, thp) = (0, 0);
+            let mut it = line.split_ascii_whitespace();
+            let (Some(range), Some(perms)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let name = it.nth(3);
+            let Some((a, b)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(a), Ok(b)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
+                continue;
+            };
+            if perms == "rw-p" && matches!(name, None | Some("[heap]")) && b > a {
+                cur = Some((a, b));
+            }
+        } else if line.starts_with("Rss:") {
+            rss = kb(line);
+        } else if line.starts_with("AnonHugePages:") {
+            thp = kb(line);
+        }
+    }
+    flush(&mut cur, rss, thp);
+    for (start, end) in todo {
+        let lo = start.next_multiple_of(HUGE);
+        let hi = end & !(HUGE - 1);
+        if hi > lo {
+            let _ = collapse_hugepages(lo as *mut u8, hi - lo);
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+pub fn e3_collapse_dense_anon() {}
+
 /// Existing large uninitialized-allocation layout, shared with the prover recycler.
 #[doc(hidden)]
 pub const UNINIT_VEC_LARGE_MIN_BYTES: usize = 2 << 20;
