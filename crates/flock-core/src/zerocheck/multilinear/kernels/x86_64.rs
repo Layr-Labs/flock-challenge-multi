@@ -9730,14 +9730,14 @@ unsafe fn r2_kara_v2_pipe_step(
     use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
     use core::arch::x86_64::*;
     unsafe {
-        let ahead = if w_nxt + 4 >= 30 { A_OCTA_BYTES + (w_nxt + 4 - 28) * 512 } else { (w_nxt + 4) * 512 };
+        let ahead = if w_nxt + 1 >= 30 { A_OCTA_BYTES + (w_nxt + 1 - 28) * 512 } else { (w_nxt + 1) * 512 };
         let set = 128 * ((w_nxt >> 1) & 3);
         let bm_idx = 4 * t_nxt + (w_nxt >> 3);
         let bm = (*b_mats.add(bm_idx)).0.as_ptr();
         let kp = b_kappa.add(8 * bm_idx + (w_nxt & 7));
         macro_rules! pf_b {
             ($win:expr) => {{
-                let wf = $win + 4;
+                let wf = $win + 1;
                 let off = if wf >= 30 {
                     B_OCTA_BYTES + *B_WIN_OFF.get_unchecked(wf - 30)
                 } else {
@@ -9844,11 +9844,11 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
                 let kp0 = b_kappa.add(2);
                 gfni_fold_octa_block_rows_soa_lohi(a_blk.add(2 * 512), a_even.add(128), bt, &mut cur.ra_lo[0], &mut cur.ra_hi[0]);
                 for l in 0..8usize {
-                    _mm_prefetch(a_blk.wrapping_add(6 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(a_blk.wrapping_add(4 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 gfni_fold_octa_block_rows_soa_lohi(a_blk.add(3 * 512), a_odd.add(128), bt, &mut cur.ra_lo[1], &mut cur.ra_hi[1]);
                 for l in 0..8usize {
-                    _mm_prefetch(a_blk.wrapping_add(7 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch(a_blk.wrapping_add(5 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 gfni_fold_octa_b_window_rows_soa_v2(
                     b_blk,
@@ -10186,7 +10186,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($bb:expr, $w:expr) => {{
                 let w = $w;
                 if (2..30).contains(&w) {
-                    let wf = w + 4;
+                    let wf = w + 1;
                     let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
                     for l in 0..7usize {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
@@ -10204,7 +10204,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 for l in 0..16usize {
-                    _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch($ab.wrapping_add((w0 + 2) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 let [a0, a1, a2, a3] = gfni_fold_octa_block_pair2_c8_registers($ab.add(w0 * 512), cfold8);
                 ra[w0] = [a0, a1];
@@ -10213,14 +10213,14 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 fold_b_win!($bb, w0 + 1);
                 if w0 + 3 < 31 {
                     for l in 0..16usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     let [a4, a5, a6, a7] = gfni_fold_octa_block_pair2_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                     ra[w0 + 2] = [a4, a5];
                     ra[w0 + 3] = [a6, a7];
                 } else {
                     for l in 0..8usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     ra[w0 + 2] = gfni_fold_octa_block_g0_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                 }
