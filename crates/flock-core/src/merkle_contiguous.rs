@@ -5,7 +5,9 @@
 //! the first-edge interface passes CV word planes directly to parent hashes.
 use super::{BLAKE3_IV, Hash};
 core::arch::global_asm!(include_str!("merkle_contiguous.S"));
+core::arch::global_asm!(include_str!("merkle_leaf_scalar_pipe.S"));
 unsafe extern "C" {
+    fn flock_leaf_scalar_pipe16(data: *const u8, count: usize, iv: *const u32, out: *mut u8);
     fn flock_blake3_contiguous_64(
         data: *const u8,
         count: usize,
@@ -139,15 +141,22 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
     // exists before the assembly has written every byte the parent reads.
     #[repr(C, align(64))]
     struct AlignedPlanes([u8; 128 * 32]);
+    static SCALAR_PIPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("FLOCK_NO_DPC_SCALAR_PIPE").is_none());
+    let scalar_pipe = N == 1024 && *SCALAR_PIPE;
     let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();
     for (parents, leaves) in out.chunks_mut(64).zip(data.chunks(128 * N)) {
         let planes = scratch.as_mut_ptr().cast::<u8>();
         // SAFETY: compile-time AVX-512/SysV module gate; disjoint exact-size
         // input/output slices; full 16-lane groups. Zero counters throughout.
         unsafe {
-            leaf(leaves.as_ptr(), 2 * parents.len(), N / 64,
-                BLAKE3_IV.as_ptr(), 0, false, 0,
-                super::BLAKE3_CHUNK_START, super::BLAKE3_CHUNK_END, planes);
+            if scalar_pipe {
+                flock_leaf_scalar_pipe16(leaves.as_ptr(), 2 * parents.len(), BLAKE3_IV.as_ptr(), planes);
+            } else {
+                leaf(leaves.as_ptr(), 2 * parents.len(), N / 64,
+                    BLAKE3_IV.as_ptr(), 0, false, 0,
+                    super::BLAKE3_CHUNK_START, super::BLAKE3_CHUNK_END, planes);
+            }
             flock_blake3_planes_parent(planes, parents.len(), 1,
                 BLAKE3_IV.as_ptr(), 0, false, super::BLAKE3_PARENT, 0, 0,
                 parents.as_mut_ptr().cast());
