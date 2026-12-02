@@ -781,21 +781,36 @@ pub mod r1_owner_awake {
         PREWAKE_ARRIVED.store(0, Ordering::Relaxed);
     }
 
-    /// One deep-pass worker has finished; the `at`-th arrival fires the pre-wake.
-    pub fn prewake_arrive(at: usize) {
-        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 == at {
-            prewake();
-        }
+    pub fn async_prewake() -> bool {
+        static ON: LazyLock<bool> =
+            LazyLock::new(|| std::env::var_os("FLOCK_NO_OVL_HANDOFF").is_none());
+        *ON
     }
 
-    fn prewake() {
+    /// The retiring deep worker can return from its broadcast as soon as
+    /// the two pool wakeups have been queued. Capture the epoch before
+    /// queueing so a delayed wakeup cannot hold a subsequent round.
+    pub fn prewake_arrive(at: usize) {
+        if PREWAKE_ARRIVED.fetch_add(1, Ordering::AcqRel) + 1 != at {
+            return;
+        }
         let Some((ab_pool, c_pool)) = crate::smt_split::zc_r1_pools() else {
             return;
         };
         let epoch = HOLD_EPOCH.load(Ordering::Acquire);
         PREWAKE_LIVE.store(true, Ordering::Release);
-        for pool in [ab_pool, c_pool] {
-            pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+        let wake = move || {
+            for pool in [ab_pool, c_pool] {
+                if HOLD_EPOCH.load(Ordering::Acquire) != epoch {
+                    break;
+                }
+                pool.spawn_broadcast(move |_| hold_for(epoch, PREWAKE_LIMIT, true));
+            }
+        };
+        if async_prewake() && crate::ranked_pool_built() {
+            rayon::spawn(wake);
+        } else {
+            wake();
         }
     }
 
@@ -1142,7 +1157,7 @@ pub mod flat_par {
                 if cur >= n {
                     break;
                 }
-                let take = ((n - cur) / (2 * claimers)).max(1);
+                let take = ((n - cur) / (guided_div() * claimers)).max(1);
                 match next.compare_exchange_weak(cur, cur + take, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         for i in cur..cur + take {
@@ -1212,6 +1227,19 @@ pub mod flat_par {
     pub(crate) static TEAM_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
     /// Kill switch, read once per process; callers resolve it once per phase.
+    /// Guided-claim divisor: a claimer takes `remaining / (div * claimers)`
+    /// items (min 1). 4 (default) tapers to single-item claims over the last
+    /// 4*claimers items instead of 2*claimers, so the final in-flight items
+    /// are smaller and the end-of-region skew drops. Items and their XOR/sum
+    /// reductions are unchanged. `FLOCK_NO_TAIL_FIX=1` restores 2.
+    #[inline]
+    pub(crate) fn guided_div() -> usize {
+        static D: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            if std::env::var_os("FLOCK_NO_TAIL_FIX").is_some() { 2 } else { 4 }
+        });
+        *D
+    }
+
     pub fn team_enabled() -> bool {
         static ON: std::sync::LazyLock<bool> =
             std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_TEAM").is_none());
@@ -1391,7 +1419,7 @@ pub mod flat_par {
                 if cur >= n {
                     break;
                 }
-                let take = ((n - cur) / (2 * claimers)).max(1);
+                let take = ((n - cur) / (guided_div() * claimers)).max(1);
                 match next.compare_exchange_weak(cur, cur + take, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         for i in cur..cur + take {
@@ -2040,3 +2068,8 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+// refile-after-cancel 1 2026-12-02T09:16:30Z
+// refile-after-cancel 2 2026-12-02T09:18:30Z
+// refile-after-cancel 3 2026-12-02T09:20:59Z
+// refile-after-cancel 4 2026-12-02T09:23:05Z
+// refile-after-cancel 5 2026-12-02T09:25:34Z
