@@ -70,18 +70,15 @@ flock_gfni_c8_octa_pair2_register_result:
     dec ecx
     jnz .Lc8_octa_pair2_loop
 
-    vmovdqa64 zmm0, [rip + .Lflock_c8_octa_out_lo]
-    vmovdqa64 zmm1, [rip + .Lflock_c8_octa_out_hi]
-    vmovdqa64 zmm2, zmm0
-    vmovdqa64 zmm3, zmm1
-    vpermi2b zmm0, zmm8, zmm9
-    vpermi2b zmm1, zmm8, zmm9
-    vpermi2b zmm2, zmm10, zmm11
-    vpermi2b zmm3, zmm10, zmm11
-    vmovdqa64 zmm8, zmm0
-    vmovdqa64 zmm9, zmm1
-    vmovdqa64 zmm10, zmm2
-    vmovdqa64 zmm11, zmm3
+    vmovdqa64 zmm4, [rip + .Lflock_c8_octa_bt]
+    vpermb zmm0, zmm4, zmm8
+    vpermb zmm1, zmm4, zmm9
+    vpermb zmm2, zmm4, zmm10
+    vpermb zmm3, zmm4, zmm11
+    vpunpcklqdq zmm8, zmm0, zmm1
+    vpunpckhqdq zmm9, zmm0, zmm1
+    vpunpcklqdq zmm10, zmm2, zmm3
+    vpunpckhqdq zmm11, zmm2, zmm3
     ret
 .size flock_gfni_c8_octa_pair2_register_result, .-flock_gfni_c8_octa_pair2_register_result
 .purgem flock_c8_octa_pair2
@@ -127,22 +124,104 @@ flock_gfni_c8_octa_single_register_result:
     dec ecx
     jnz .Lc8_octa_single_loop
 
-    vmovdqa64 zmm0, [rip + .Lflock_c8_octa_out_lo]
-    vmovdqa64 zmm1, [rip + .Lflock_c8_octa_out_hi]
-    vpermi2b zmm0, zmm8, zmm9
-    vpermi2b zmm1, zmm8, zmm9
-    vmovdqa64 zmm8, zmm0
-    vmovdqa64 zmm9, zmm1
+    vmovdqa64 zmm4, [rip + .Lflock_c8_octa_bt]
+    vpermb zmm0, zmm4, zmm8
+    vpermb zmm1, zmm4, zmm9
+    vpunpcklqdq zmm8, zmm0, zmm1
+    vpunpckhqdq zmm9, zmm0, zmm1
     ret
 .size flock_gfni_c8_octa_single_register_result, .-flock_gfni_c8_octa_single_register_result
 .purgem flock_c8_octa_single_pair
 
+// flock_gfni_c8_octa_quad4_register_result:
+//   Inputs:  RDI = 4 consecutive 512-byte octa blocks (2048 B), RSI = CFoldMats8.0.
+//   Returns: ZMM8..ZMM15 = blocks 0..3 [lanes 0..3, lanes 4..7] (rho3-folded).
+//   Clobbers: flags, RAX, RCX, RDX, ZMM0..23. Preserves RDI, RSI, RBX, RBP, R8..15, ZMM24..31.
+.p2align 6
+.globl flock_gfni_c8_octa_quad4_register_result
+.hidden flock_gfni_c8_octa_quad4_register_result
+.type flock_gfni_c8_octa_quad4_register_result,@function
+flock_gfni_c8_octa_quad4_register_result:
+    mov rax, rdi
+    mov rdx, rsi
+    mov ecx, 32
+    vpxord zmm8, zmm8, zmm8
+    vpxord zmm9, zmm9, zmm9
+    vpxord zmm10, zmm10, zmm10
+    vpxord zmm11, zmm11, zmm11
+    vpxord zmm12, zmm12, zmm12
+    vpxord zmm13, zmm13, zmm13
+    vpxord zmm14, zmm14, zmm14
+    vpxord zmm15, zmm15, zmm15
+
+.p2align 5
+.Lc8_octa_quad4_loop:
+    vpbroadcastq zmm0, [rax]
+    vpbroadcastq zmm1, [rax + 512]
+    vpbroadcastq zmm2, [rax + 1024]
+    vpbroadcastq zmm3, [rax + 1536]
+    vmovdqu64 zmm6, [rdx]
+    vmovdqu64 zmm7, [rdx + 4096]
+    vgf2p8affineqb zmm16, zmm0, zmm6, 0
+    vgf2p8affineqb zmm17, zmm0, zmm7, 0
+    vgf2p8affineqb zmm18, zmm1, zmm6, 0
+    vgf2p8affineqb zmm19, zmm1, zmm7, 0
+    vgf2p8affineqb zmm20, zmm2, zmm6, 0
+    vgf2p8affineqb zmm21, zmm2, zmm7, 0
+    vgf2p8affineqb zmm22, zmm3, zmm6, 0
+    vgf2p8affineqb zmm23, zmm3, zmm7, 0
+
+    vpbroadcastq zmm0, [rax + 8]
+    vpbroadcastq zmm1, [rax + 520]
+    vpbroadcastq zmm2, [rax + 1032]
+    vpbroadcastq zmm3, [rax + 1544]
+    vmovdqu64 zmm6, [rdx + 64]
+    vgf2p8affineqb zmm4, zmm0, zmm6, 0
+    vpternlogq zmm8, zmm16, zmm4, 0x96
+    vgf2p8affineqb zmm5, zmm1, zmm6, 0
+    vpternlogq zmm10, zmm18, zmm5, 0x96
+    vgf2p8affineqb zmm4, zmm2, zmm6, 0
+    vpternlogq zmm12, zmm20, zmm4, 0x96
+    vgf2p8affineqb zmm5, zmm3, zmm6, 0
+    vpternlogq zmm14, zmm22, zmm5, 0x96
+
+    vmovdqu64 zmm7, [rdx + 4160]
+    vgf2p8affineqb zmm4, zmm0, zmm7, 0
+    vpternlogq zmm9, zmm17, zmm4, 0x96
+    vgf2p8affineqb zmm5, zmm1, zmm7, 0
+    vpternlogq zmm11, zmm19, zmm5, 0x96
+    vgf2p8affineqb zmm4, zmm2, zmm7, 0
+    vpternlogq zmm13, zmm21, zmm4, 0x96
+    vgf2p8affineqb zmm5, zmm3, zmm7, 0
+    vpternlogq zmm15, zmm23, zmm5, 0x96
+
+    add rax, 16
+    add rdx, 128
+    dec ecx
+    jnz .Lc8_octa_quad4_loop
+
+    vmovdqa64 zmm4, [rip + .Lflock_c8_octa_bt]
+    vpermb zmm0, zmm4, zmm8
+    vpermb zmm1, zmm4, zmm9
+    vpermb zmm2, zmm4, zmm10
+    vpermb zmm3, zmm4, zmm11
+    vpunpcklqdq zmm8, zmm0, zmm1
+    vpunpckhqdq zmm9, zmm0, zmm1
+    vpunpcklqdq zmm10, zmm2, zmm3
+    vpunpckhqdq zmm11, zmm2, zmm3
+    vpermb zmm0, zmm4, zmm12
+    vpermb zmm1, zmm4, zmm13
+    vpermb zmm2, zmm4, zmm14
+    vpermb zmm3, zmm4, zmm15
+    vpunpcklqdq zmm12, zmm0, zmm1
+    vpunpckhqdq zmm13, zmm0, zmm1
+    vpunpcklqdq zmm14, zmm2, zmm3
+    vpunpckhqdq zmm15, zmm2, zmm3
+    ret
+.size flock_gfni_c8_octa_quad4_register_result, .-flock_gfni_c8_octa_quad4_register_result
+
 .section .rodata
 .p2align 6
-.Lflock_c8_octa_out_lo:
-    .byte 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 1, 9, 17, 25, 33, 41, 49, 57, 65, 73, 81, 89, 97, 105, 113, 121, 2, 10, 18, 26, 34, 42, 50, 58, 66, 74, 82, 90, 98, 106, 114, 122, 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91, 99, 107, 115, 123
-
-.p2align 6
-.Lflock_c8_octa_out_hi:
-    .byte 4, 12, 20, 28, 36, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 5, 13, 21, 29, 37, 45, 53, 61, 69, 77, 85, 93, 101, 109, 117, 125, 6, 14, 22, 30, 38, 46, 54, 62, 70, 78, 86, 94, 102, 110, 118, 126, 7, 15, 23, 31, 39, 47, 55, 63, 71, 79, 87, 95, 103, 111, 119, 127
+.Lflock_c8_octa_bt:
+    .byte 0, 8, 16, 24, 32, 40, 48, 56, 4, 12, 20, 28, 36, 44, 52, 60, 1, 9, 17, 25, 33, 41, 49, 57, 5, 13, 21, 29, 37, 45, 53, 61, 2, 10, 18, 26, 34, 42, 50, 58, 6, 14, 22, 30, 38, 46, 54, 62, 3, 11, 19, 27, 35, 43, 51, 59, 7, 15, 23, 31, 39, 47, 55, 63
 .text
