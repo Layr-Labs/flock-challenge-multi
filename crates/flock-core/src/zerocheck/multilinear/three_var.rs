@@ -410,7 +410,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
     pre_wtab_casc: Option<&[F128]>,
     b7: bool,
     a31: bool,
-    octa: Option<(&[u8], &[u8])>,
+    octa: Option<(&[u8], &[u8], crate::zerocheck::octa_layout::OctaW01Regen)>,
 ) -> (F128, F128, Round3Lookahead, Option<Round4Lookahead>) {
     use rayon::prelude::*;
     assert_eq!(k_skip, 6);
@@ -734,7 +734,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     ))]
-    let octa_sums: Option<R345Sums> = octa.map(|(oa, ob)| {
+    let octa_sums: Option<R345Sums> = octa.map(|(oa, ob, regen)| {
         let (_, _, nt) = fast.as_ref().expect("octa-major packed rows need the AVX-512 route");
         let bc = b_canon.as_ref().expect("octa-major packed rows need the canonical-B route");
         assert!(casc, "octa-major packed rows need the cascade route");
@@ -798,7 +798,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                 ($nt:literal, $b7:literal, $a31:literal) => {
                     unsafe {
                         kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
-                            ap, bp, &outs, &eq_h, lo_size, cfold8, b_kappa8, wt_casc, bc, kappa6,
+                            ap, bp, &outs, &eq_h, lo_size, cfold8, b_kappa8, wt_casc, bc, kappa6, regen, stream,
                         )
                     }
                 };
