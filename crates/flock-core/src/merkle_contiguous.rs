@@ -5,6 +5,7 @@
 //! the first-edge interface passes CV word planes directly to parent hashes.
 use super::{BLAKE3_IV, Hash};
 core::arch::global_asm!(include_str!("merkle_contiguous.S"));
+core::arch::global_asm!(include_str!("merkle_leaf_scalar_pipe.S"));
 unsafe extern "C" {
     fn flock_blake3_contiguous_64(
         data: *const u8,
@@ -118,7 +119,15 @@ unsafe extern "C" {
     fn flock_blake3_planes_leaf_256(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_leaf_512(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_leaf_1024(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
+    fn flock_blake3_planes_leaf_1024_pipe(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_planes_parent(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
+}
+
+#[inline]
+fn leaf_1024_pipe_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LEAF_PIPE").is_none());
+    *ENABLED
 }
 
 /// Complete groups only. Every 32 leaves become 16 canonical parent CVs.
@@ -132,7 +141,13 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
         128 => flock_blake3_planes_leaf_128,
         256 => flock_blake3_planes_leaf_256,
         512 => flock_blake3_planes_leaf_512,
-        1024 => flock_blake3_planes_leaf_1024,
+        1024 => {
+            if leaf_1024_pipe_enabled() {
+                flock_blake3_planes_leaf_1024_pipe
+            } else {
+                flock_blake3_planes_leaf_1024
+            }
+        }
         _ => unreachable!("unsupported plane leaf size"),
     };
     // At most 128 leaves / 64 parents. No typed initialized scratch reference
@@ -196,6 +211,40 @@ mod plane_tests {
                     assert!(plane_bytes[..64].iter().all(|&x| x == 0xa5));
                     assert!(plane_bytes[count * 32 + 64..].iter().all(|&x| x == 0xa5));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_pipe_leaf_1024_matches_hazmat() {
+        use blake3::hazmat::HasherExt;
+        let size = 1024usize;
+        for count in [16usize, 32, 64, 128] {
+            for offset in [0usize, 1, 31, 63] {
+                let mut seed = 0x243f6a8885a308d3u64 ^ (count as u64) ^ ((offset as u64) << 16);
+                let mut storage = vec![0u8; offset + count * size];
+                for x in &mut storage {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    *x = seed as u8;
+                }
+                let data = &storage[offset..];
+                let mut plane_bytes = vec![0x5au8; count * 32 + 128];
+                unsafe {
+                    flock_blake3_planes_leaf_1024_pipe(
+                        data.as_ptr(), count, size / 64, BLAKE3_IV.as_ptr(), 0, false, 0,
+                        super::super::BLAKE3_CHUNK_START, super::super::BLAKE3_CHUNK_END,
+                        plane_bytes.as_mut_ptr().add(64));
+                }
+                for i in 0..count {
+                    let cv = blake3::Hasher::new().update(&data[i * size..(i + 1) * size]).finalize_non_root();
+                    for word in 0..8 {
+                        let p = 64 + (i / 16) * 512 + word * 64 + (i % 16) * 4;
+                        assert_eq!(plane_bytes[p..p + 4], cv[word * 4..word * 4 + 4],
+                            "pipe count={count} offset={offset} leaf={i} word={word}");
+                    }
+                }
+                assert!(plane_bytes[..64].iter().all(|&x| x == 0x5a));
+                assert!(plane_bytes[count * 32 + 64..].iter().all(|&x| x == 0x5a));
             }
         }
     }

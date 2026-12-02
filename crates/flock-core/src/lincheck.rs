@@ -197,6 +197,12 @@ pub trait LincheckCircuit: Sync {
     fn root_fold_plan(&self) -> Option<&'static LinearFoldPlan> {
         None
     }
+
+    /// Optional circuit-specific evaluator of the same plan. Input is in
+    /// sorted root order, with possible trailing padding from the fold.
+    fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
+        None
+    }
 }
 
 /// XOR circuit over original witness columns: leaves 0..k, zero k, then
@@ -767,6 +773,7 @@ pub use root_tile_cache::RootTileCache as WitnessRootTiles;
 pub use root_tile_cache::{WitnessTileView, RootPairGenerator, SHIFT_FREE_BLOCKS};
 
 pub struct RootFoldSource {
+    reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
     plan: &'static LinearFoldPlan,
     source: RootFoldStorage,
     k_log: usize,
@@ -794,6 +801,14 @@ enum RootFoldStorage {
 }
 
 impl RootFoldSource {
+    pub(crate) fn help_round_one(&self) {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw",
+            target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
+        if let Some(tiles) = self.witness_root_tiles() {
+            tiles.help_round_one();
+        }
+    }
+
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -880,6 +895,13 @@ impl RootFoldSource {
     }
 
     pub fn new(z: &[F128], k_log: usize, plan: &'static LinearFoldPlan) -> Self {
+        Self::with_reconstruct(z, k_log, plan, None)
+    }
+
+    pub fn with_reconstruct(
+        z: &[F128], k_log: usize, plan: &'static LinearFoldPlan,
+        reconstruct: Option<fn(&[F128]) -> Vec<F128>>,
+    ) -> Self {
         use rayon::prelude::*;
         let k = 1usize << k_log;
         let stride = k / 128;
@@ -903,6 +925,7 @@ impl RootFoldSource {
             if let Some(splice) = splice {
                 return Self {
                     plan,
+                    reconstruct,
                     source: RootFoldStorage::Splice(splice),
                     k_log,
                     #[cfg(all(
@@ -968,6 +991,7 @@ impl RootFoldSource {
         });
         Self {
             plan,
+            reconstruct,
             source: RootFoldStorage::Packed(packed),
             k_log,
             #[cfg(all(
@@ -1108,7 +1132,10 @@ impl RootFoldSource {
         // the table slot is filled on the reconstructing thread either way.
         sl1_rc_warm_run();
         crate::rstrace::ev("rf:recon0", self.plan.children.len() as u32);
-        let r = self.plan.reconstruct(&folded, k);
+        let r = match self.reconstruct {
+            Some(reconstruct) => reconstruct(&folded),
+            None => self.plan.reconstruct(&folded, k),
+        };
         crate::rstrace::ev("rf:end", 0);
         if hot1_rc_rerun() {
             // Lane hot1 timing experiment (proof unchanged): the same reconstruct twice more, caches now warm.
@@ -4125,7 +4152,9 @@ fn partial_fold_packed_z_block_major_padded_with_tables_result(
     // Per-tile/per-chunk probe clocks: only with LINCHECK_TRACE (or the
     // kill switch, which restores the always-on probes). Resolved once here
     // so the worker loop reads a register, not the environment.
-    let trace_fold = std::env::var_os("LINCHECK_TRACE").is_some();
+    static LINCHECK_TRACE_FOLD: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("LINCHECK_TRACE").is_some());
+    let trace_fold = *LINCHECK_TRACE_FOLD;
     // NB: the split probes follow the kill switch alone, NOT `LINCHECK_TRACE`,
     // so `LINCHECK_TRACE=1` measures the production sweep. Set
     // `FLOCK_NO_LC_FOLD_UNTIMED=1` together with the trace to get the
@@ -4419,7 +4448,7 @@ fn partial_fold_packed_z_block_major_padded_with_tables_result(
                 .for_each(|(o, p)| *o += *p);
         }
     }
-    if std::env::var_os("LINCHECK_TRACE").is_some() {
+    if *LINCHECK_TRACE_FOLD {
         eprintln!(
             "[lc] fold alloc {:.2} ms par {:.2} ms reduce {:.2} ms",
             (probe_t1 - probe_t0).as_secs_f64() * 1e3,
@@ -5318,7 +5347,9 @@ pub fn kick_last_rho_z_fold(mlv: &[F128]) {
             // the leftover fold starts after the last ρ, when C is no
             // longer written).
             let z = unsafe { std::slice::from_raw_parts(z_addr as *const F128, z_len) };
-            let trace = std::env::var_os("LINCHECK_TRACE").is_some();
+            static LINCHECK_TRACE_PAR: std::sync::LazyLock<bool> =
+                std::sync::LazyLock::new(|| std::env::var_os("LINCHECK_TRACE").is_some());
+            let trace = *LINCHECK_TRACE_PAR;
             let t0 = std::time::Instant::now();
             let out = match roots {
                 Some(roots) => roots.fold(z, m, &x_outer),
@@ -5615,7 +5646,9 @@ fn prove_padded_inner<Ch: Challenger>(
     assert_eq!(x_ab.x_outer.len(), n_log);
 
     challenger.observe_label(b"flock-lincheck-v0");
-    let trace = std::env::var("LINCHECK_TRACE").is_ok();
+    static LINCHECK_TRACE_PROVE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("LINCHECK_TRACE").is_some());
+    let trace = *LINCHECK_TRACE_PROVE;
 
     // 1. Sample α (matches verifier's order). Used to batch the two scalar
     //    consistency checks v_a, v_b into a single sumcheck.

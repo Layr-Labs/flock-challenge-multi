@@ -13,6 +13,10 @@
 use crate::field::F128;
 use std::sync::Mutex;
 
+/// Write consecutive eight-element rows of the ranked folded witness.
+/// The first row and the row count must both be multiples of four.
+pub type Fold64Rows = Box<dyn Fn(usize, &mut [F128]) + Sync>;
+
 /// Exact regenerator of a canonical block-major witness.
 pub trait ZRegen: Send + Sync {
     /// `out[t] = Σ_{i<64} w[i] · z[64 t + i]` for every `t < out.len()`,
@@ -24,6 +28,11 @@ pub trait ZRegen: Send + Sync {
     /// finished output rows can run beside the rest of the fold. `None`:
     /// this regenerator only folds in one piece.
     fn fold64_tasks<'a>(&'a self, _w: &[F128; 64]) -> Option<Box<dyn Fold64Tasks + 'a>> {
+        None
+    }
+
+    /// A row-addressable version of the same fold, for the L1 seed pass.
+    fn fold64_rows(&self, _w: &[F128; 64]) -> Option<Fold64Rows> {
         None
     }
 }
@@ -90,7 +99,9 @@ pub fn ensure_dense(z: &mut [F128], site: &str) {
         let t = std::time::Instant::now();
         regen.materialize(z);
         crate::gaptime::mark("elided z materialized");
-        if std::env::var_os("FLOCK_ZR_TRACE").is_some() {
+        static ZR_TRACE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ZR_TRACE").is_some());
+        if *ZR_TRACE {
             eprintln!(
                 "[zr] fallback materialize at {site}: {:.3} ms",
                 t.elapsed().as_secs_f64() * 1e3
