@@ -5226,63 +5226,45 @@ fn partial_eval_lsb_one(evals: &mut Vec<F128>, r: F128) {
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn msg_mul_acc(
+    acc: &mut crate::field::gf2_128::x86_64::WideGhashX4,
+    x: core::arch::x86_64::__m512i,
+    y: core::arch::x86_64::__m512i,
+) {
+    use core::arch::x86_64::*;
+    let xs = _mm512_xor_si512(x, _mm512_shuffle_epi32::<0x4e>(x));
+    let ys = _mm512_xor_si512(y, _mm512_shuffle_epi32::<0x4e>(y));
+    acc.lo = _mm512_xor_si512(acc.lo, _mm512_clmulepi64_epi128::<0x00>(x, y));
+    acc.hi = _mm512_xor_si512(acc.hi, _mm512_clmulepi64_epi128::<0x11>(x, y));
+    acc.mid = _mm512_xor_si512(acc.mid, _mm512_clmulepi64_epi128::<0x00>(xs, ys));
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn msg_acc_finish(mut acc: crate::field::gf2_128::x86_64::WideGhashX4) -> F128 {
+    use core::arch::x86_64::*;
+    acc.mid = _mm512_ternarylogic_epi64::<0x96>(acc.mid, acc.lo, acc.hi);
+    unsafe { acc.fold().reduce() }
+}
+
+#[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128) {
     use crate::field::gf2_128::x86_64::WideGhashX4;
-    use core::arch::x86_64::*;
 
     let len = fc.len();
     debug_assert_eq!(bc.len(), len);
-    let lanes = len & !7;
+    let mut k = len & !7;
     unsafe {
         let mut u0_acc = WideGhashX4::zero();
         let mut u2_acc = WideGhashX4::zero();
 
-        let lanes16 = len & !15;
-        let mut k = 0;
-        while k < lanes16 {
-            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
-            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
-            let f2 = _mm512_loadu_si512(fc.as_ptr().add(k + 8) as *const __m512i);
-            let f3 = _mm512_loadu_si512(fc.as_ptr().add(k + 12) as *const __m512i);
-            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
-            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
-            let b2 = _mm512_loadu_si512(bc.as_ptr().add(k + 8) as *const __m512i);
-            let b3 = _mm512_loadu_si512(bc.as_ptr().add(k + 12) as *const __m512i);
-
-            let f_even0 = _mm512_shuffle_i32x4::<0x88>(f0, f1);
-            let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
-            let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
-            let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
-            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
-
-            let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
-            let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
-            let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
-            let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
-            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
-
-            k += 16;
-        }
-        while k < lanes {
-            let f0 = _mm512_loadu_si512(fc.as_ptr().add(k) as *const __m512i);
-            let f1 = _mm512_loadu_si512(fc.as_ptr().add(k + 4) as *const __m512i);
-            let b0 = _mm512_loadu_si512(bc.as_ptr().add(k) as *const __m512i);
-            let b1 = _mm512_loadu_si512(bc.as_ptr().add(k + 4) as *const __m512i);
-
-            let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
-            let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
-            u0_acc.mul_acc(f_even, b_even);
-
-            let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
-            let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
-            u2_acc.mul_acc(f_sum, b_sum);
-
-            k += 8;
-        }
-
-        let mut u0 = u0_acc.fold().reduce();
-        let mut u2 = u2_acc.fold().reduce();
+        msg_accumulate_avx512(&fc[..k], &bc[..k], &mut u0_acc, &mut u2_acc);
+        let mut u0 = msg_acc_finish(u0_acc);
+        let mut u2 = msg_acc_finish(u2_acc);
 
         while k + 1 < len {
             let f0 = fc[k];
@@ -5298,15 +5280,9 @@ pub(crate) unsafe fn msg_reduce_avx512(fc: &[F128], bc: &[F128]) -> (F128, F128)
     }
 }
 
-/// Lane opus-pcs: the vector body of [`msg_reduce_avx512`] over one
-/// eight-aligned span, accumulating into caller-held raw Karatsuba streams
-/// (no fold/reduce). Feeding consecutive spans of a block in order and then
-/// folding once reproduces `msg_reduce_avx512` on the whole block exactly:
-/// same products, same accumulator sequence.
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 #[inline]
-#[allow(dead_code)] // Consumed only by the ranked AVX-512 GFNI route.
 unsafe fn msg_accumulate_avx512(
     fc: &[F128],
     bc: &[F128],
@@ -5334,13 +5310,15 @@ unsafe fn msg_accumulate_avx512(
             let b_even0 = _mm512_shuffle_i32x4::<0x88>(b0, b1);
             let f_even1 = _mm512_shuffle_i32x4::<0x88>(f2, f3);
             let b_even1 = _mm512_shuffle_i32x4::<0x88>(b2, b3);
-            u0_acc.mul_acc2(f_even0, b_even0, f_even1, b_even1);
+            msg_mul_acc(u0_acc, f_even0, b_even0);
+            msg_mul_acc(u0_acc, f_even1, b_even1);
 
             let f_sum0 = _mm512_xor_si512(f_even0, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
             let b_sum0 = _mm512_xor_si512(b_even0, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
             let f_sum1 = _mm512_xor_si512(f_even1, _mm512_shuffle_i32x4::<0xDD>(f2, f3));
             let b_sum1 = _mm512_xor_si512(b_even1, _mm512_shuffle_i32x4::<0xDD>(b2, b3));
-            u2_acc.mul_acc2(f_sum0, b_sum0, f_sum1, b_sum1);
+            msg_mul_acc(u2_acc, f_sum0, b_sum0);
+            msg_mul_acc(u2_acc, f_sum1, b_sum1);
 
             k += 16;
         }
@@ -5352,11 +5330,11 @@ unsafe fn msg_accumulate_avx512(
 
             let f_even = _mm512_shuffle_i32x4::<0x88>(f0, f1);
             let b_even = _mm512_shuffle_i32x4::<0x88>(b0, b1);
-            u0_acc.mul_acc(f_even, b_even);
+            msg_mul_acc(u0_acc, f_even, b_even);
 
             let f_sum = _mm512_xor_si512(f_even, _mm512_shuffle_i32x4::<0xDD>(f0, f1));
             let b_sum = _mm512_xor_si512(b_even, _mm512_shuffle_i32x4::<0xDD>(b0, b1));
-            u2_acc.mul_acc(f_sum, b_sum);
+            msg_mul_acc(u2_acc, f_sum, b_sum);
 
             k += 8;
         }
@@ -8358,7 +8336,7 @@ unsafe fn materialize_direct_fold8_b_gfni_block_x86(
             }
         }
         if fuse.is_some() {
-            return (u0_acc.fold().reduce(), u2_acc.fold().reduce());
+            return (msg_acc_finish(u0_acc), msg_acc_finish(u2_acc));
         }
         match f_out {
             Some(f_out) => msg_reduce_avx512(f_out, b_out),
@@ -12889,7 +12867,7 @@ mod tests {
             for s in (0..n).step_by(64) {
                 unsafe { msg_accumulate_avx512(&f[s..s + 64], &b[s..s + 64], &mut u0, &mut u2) };
             }
-            let fused = unsafe { (u0.fold().reduce(), u2.fold().reduce()) };
+            let fused = unsafe { (msg_acc_finish(u0), msg_acc_finish(u2)) };
             assert_eq!(fused, whole, "strip-fused vs two-pass n={n}");
             let mut bad = b.clone();
             bad[n - 2] += F128::ONE;
@@ -12898,7 +12876,7 @@ mod tests {
             for s in (0..n).step_by(64) {
                 unsafe { msg_accumulate_avx512(&f[s..s + 64], &bad[s..s + 64], &mut v0, &mut v2) };
             }
-            let corrupted = unsafe { (v0.fold().reduce(), v2.fold().reduce()) };
+            let corrupted = unsafe { (msg_acc_finish(v0), msg_acc_finish(v2)) };
             assert_ne!(corrupted, whole, "corrupted basis went undetected n={n}");
         }
     }
@@ -17906,6 +17884,5 @@ mod tests {
         }
     }
 }
-
 
 
