@@ -8046,12 +8046,68 @@ fn h3_fold64_seed_pipeline(
         fold16_weight[i & 15] * e4[s & 1] * e5[s >> 1]
     });
     assert_eq!(folded_f.len() * 64, packed_witness.len());
+    let plan = ntt.seed6_plan(msg_len, codeword_len, num_ntts, precommit.log_inv_rate);
+    std::thread_local! {
+        static H3_STAGING: std::cell::RefCell<Vec<F128>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if (num_ntts, precommit.log_msg_cols, precommit.log_inv_rate) == (8, 16, 2)
+        && !crate::sl2_env_set!("FLOCK_NO_OPN_SEED_ROWS")
+        && let Some(fold_rows) = regen.fold64_rows(&w)
+    {
+        let next = AtomicUsize::new(0);
+        let completed = AtomicUsize::new(0);
+        let total = plan.tasks();
+        let folded = folded_f.as_mut_ptr() as usize;
+        let codeword = mat.as_mut_ptr() as usize;
+        (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
+            H3_STAGING.with(|cell| {
+                let mut buf = cell.borrow_mut();
+                if buf.is_empty() {
+                    *buf = plan.staging();
+                }
+                let mut did_nt = false;
+                loop {
+                    let rc = next.fetch_add(1, Ordering::Relaxed);
+                    if rc >= total {
+                        break;
+                    }
+                    plan.stage_runs(rc, &mut buf, |row, run| {
+                        fold_rows(row, run);
+                        // Every run belongs to exactly one seed task. Keep
+                        // the canonical copy for the later opening folds.
+                        unsafe {
+                            let dst = (folded as *mut F128).add(row * num_ntts);
+                            core::ptr::copy_nonoverlapping(run.as_ptr(), dst, run.len());
+                        }
+                    });
+                    // SAFETY: the seed input is complete on this worker;
+                    // this task owns its output rows. Fence before the join.
+                    unsafe {
+                        if nt {
+                            plan.run_staged::<true>(codeword as *mut F128, rc, &mut buf);
+                            did_nt = true;
+                        } else {
+                            plan.run_staged::<false>(codeword as *mut F128, rc, &mut buf);
+                        }
+                    }
+                    completed.fetch_add(1, Ordering::Release);
+                }
+                if did_nt {
+                    unsafe { core::arch::x86_64::_mm_sfence() };
+                }
+                if let Some(tail) = tail {
+                    let mut tmp = None;
+                    while completed.load(Ordering::Acquire) < total && tail.run_one(&mut tmp) {}
+                }
+            });
+        });
+        return Some(H3Seeded::Seeded { mat, ntt });
+    }
     let Some(tasks) = regen.fold64_tasks(&w) else {
         crate::scratch::give_f128(mat);
         regen.fold64(folded_f, &w);
         return Some(H3Seeded::Folded);
     };
-    let plan = ntt.seed6_plan(msg_len, codeword_len, num_ntts, precommit.log_inv_rate);
     let (n_prod, groups, n_cons) = (tasks.len(), tasks.groups(), plan.tasks());
     assert!(groups >= 1 && groups <= 64 && n_prod % groups == 0);
     // A fold64 output row (8 F128) is one seed position (`num_ntts` F128).
@@ -8092,9 +8148,6 @@ fn h3_fold64_seed_pipeline(
     let out = folded_f.as_mut_ptr() as usize;
     let cw = mat.as_mut_ptr() as usize;
     let (tasks, plan, seq, done, next, fin) = (&*tasks, &plan, seq, &done[..groups], &next, &fin);
-    std::thread_local! {
-        static H3_STAGING: std::cell::RefCell<Vec<F128>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
     (0..rayon::current_num_threads()).into_par_iter().for_each(|_| {
         H3_STAGING.with(|cell| {
             let mut buf = cell.borrow_mut();
