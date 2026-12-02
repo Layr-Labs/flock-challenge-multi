@@ -1479,8 +1479,10 @@ fn tail_lv2_mode() -> u8 {
             0
         } else if std::env::var_os("FLOCK_NO_TAIL_LV2_KSTAR_NT").is_some() {
             1
-        } else {
+        } else if std::env::var_os("FLOCK_NO_TAIL_LV2_NOGFNI").is_some() {
             2
+        } else {
+            3
         }
     });
     *MODE
@@ -1527,32 +1529,22 @@ pub(crate) unsafe fn fold2_and_message_lookahead_defer_wtab_casc_x86<
     kappa6: F128,
 ) -> [F128; 8] {
     unsafe {
+        let aligned = !NT_OUT || (((a_out as usize) | (b_out as usize)) & 63 == 0);
         match tail_lv2_mode() {
-            2 if !NT_OUT || (((a_out as usize) | (b_out as usize)) & 63 == 0) => {
-                fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                    NT_OUT,
-                    IN_LM,
-                    OUT_LM,
-                    CASC,
-                    true,
-                    true,
-                >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6)
-            }
+            3 if aligned => fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
+                NT_OUT, IN_LM, OUT_LM, CASC, true, true, false,
+            >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6),
+            3 => fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
+                NT_OUT, IN_LM, OUT_LM, CASC, true, false, false,
+            >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6),
+            2 if aligned => fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
+                NT_OUT, IN_LM, OUT_LM, CASC, true, true, true,
+            >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6),
             1 | 2 => fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                NT_OUT,
-                IN_LM,
-                OUT_LM,
-                CASC,
-                true,
-                false,
+                NT_OUT, IN_LM, OUT_LM, CASC, true, false, true,
             >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6),
             _ => fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                NT_OUT,
-                IN_LM,
-                OUT_LM,
-                CASC,
-                false,
-                false,
+                NT_OUT, IN_LM, OUT_LM, CASC, false, false, false,
             >(a_in, b_in, a_out, b_out, rho_a, rho_b, lo_size, wt, la7, kappa6),
         }
     }
@@ -1588,6 +1580,7 @@ unsafe fn fold2_and_message_lookahead_defer_wtab_casc_x86_impl<
     const CASC: bool,
     const SPLIT_GFNI: bool,
     const KSTAR_NT: bool,
+    const GFNI_RED: bool,
 >(
     a_in: *const F128,
     b_in: *const F128,
@@ -1633,7 +1626,7 @@ unsafe fn fold2_and_message_lookahead_defer_wtab_casc_x86_impl<
                 }
                 let fold16 = |p: *const F128| {
                     if SPLIT_GFNI {
-                        fold16_to_4_deferred_split_gfni::<IN_LM, true>(
+                        fold16_to_4_deferred_split_gfni::<IN_LM, GFNI_RED>(
                             p, ra, rb, rarb, ra64, rb64, rarb64,
                         )
                     } else {
@@ -1734,21 +1727,21 @@ unsafe fn fold2_and_message_lookahead_defer_wtab_casc_x86_impl<
                 let wp = wt_ptr.add(x) as *const __m512i;
                 let w = _mm512_loadu_si512(wp);
                 let w64 = _mm512_loadu_si512(wp.add(1));
-                let a0w = ghash_mul_x4_split_sel::<SPLIT_GFNI>(a0, w, w64);
+                let a0w = ghash_mul_x4_split_sel::<GFNI_RED>(a0, w, w64);
                 let a1w = if KSTAR_NT && IN_LM && !CASC {
                     ghash_mul_x4_split_sel::<false>(a1, w, w64)
                 } else {
-                    ghash_mul_x4_split_sel::<SPLIT_GFNI>(a1, w, w64)
+                    ghash_mul_x4_split_sel::<GFNI_RED>(a1, w, w64)
                 };
                 let a2w = if KSTAR_NT && IN_LM {
                     ghash_mul_x4_split_sel::<false>(a2, w, w64)
                 } else {
-                    ghash_mul_x4_split_sel::<SPLIT_GFNI>(a2, w, w64)
+                    ghash_mul_x4_split_sel::<GFNI_RED>(a2, w, w64)
                 };
                 let a3w = if KSTAR_NT && IN_LM {
                     ghash_mul_x4_split_sel::<false>(a3, w, w64)
                 } else {
-                    ghash_mul_x4_split_sel::<SPLIT_GFNI>(a3, w, w64)
+                    ghash_mul_x4_split_sel::<GFNI_RED>(a3, w, w64)
                 };
                 (a0w, a1w, a2w, a3w, b0, b1, b2, b3, [a0, a1, a2, a3], (w, w64))
             }};
@@ -2331,6 +2324,141 @@ unsafe fn fold3_oct_and_message_lookahead_wtab_x86_split<
 }
 
 #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_tail_fold3_oct_step16();
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("tail_fold3_oct.S"), options(raw));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct TailFold3Ctx {
+    r: [core::arch::x86_64::__m512i; 7],
+    r64: [core::arch::x86_64::__m512i; 7],
+    kv0: core::arch::x86_64::__m512i,
+    kv1: core::arch::x86_64::__m512i,
+    kv6: core::arch::x86_64::__m512i,
+    kv7: core::arch::x86_64::__m512i,
+    poly: core::arch::x86_64::__m512i,
+    acc: [[core::arch::x86_64::__m512i; 3]; 8],
+    tmp: core::mem::MaybeUninit<[core::arch::x86_64::__m512i; 16]>,
+    a_in: *const F128,
+    b_in: *const F128,
+    a_out: *mut F128,
+    b_out: *mut F128,
+    wt: *const F128,
+    n_iters: usize,
+    nt_out: usize,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+const _: () = {
+    assert!(core::mem::offset_of!(TailFold3Ctx, r64) == 448);
+    assert!(core::mem::offset_of!(TailFold3Ctx, kv0) == 896);
+    assert!(core::mem::offset_of!(TailFold3Ctx, kv6) == 1024);
+    assert!(core::mem::offset_of!(TailFold3Ctx, poly) == 1152);
+    assert!(core::mem::offset_of!(TailFold3Ctx, acc) == 1216);
+    assert!(core::mem::offset_of!(TailFold3Ctx, tmp) == 2752);
+    assert!(core::mem::offset_of!(TailFold3Ctx, a_in) == 3776);
+    assert!(core::mem::offset_of!(TailFold3Ctx, nt_out) == 3824);
+};
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold3_oct_and_message_lookahead_wtab_x86_direct_asm<const NT_OUT: bool>(
+    a_in: *const F128,
+    b_in: *const F128,
+    a_out: *mut F128,
+    b_out: *mut F128,
+    rho: [F128; 3],
+    lo_size: usize,
+    wt: &[F128],
+    b_canon: &[F128; 4],
+) -> [F128; 8] {
+    crate::realign_frame64!();
+    use crate::field::gf2_128::x86_64::{WideGhashX4, f128x4_extract, ghash_shift64_x4};
+    use core::arch::x86_64::*;
+    debug_assert!(lo_size.is_multiple_of(16));
+    unsafe {
+        let bc = |t: F128| _mm512_broadcast_i32x4(_mm_set_epi64x(t.hi as i64, t.lo as i64));
+        let [ra, rb, rc] = rho;
+        let r = [bc(ra), bc(rb), bc(ra * rb), bc(rc), bc(ra * rc), bc(rb * rc), bc(ra * rb * rc)];
+        let r64: [__m512i; 7] = core::array::from_fn(|i| ghash_shift64_x4(r[i]));
+        let z = _mm512_setzero_si512();
+        let mut ctx = TailFold3Ctx {
+            r,
+            r64,
+            kv0: bc(b_canon[0]),
+            kv1: bc(b_canon[1]),
+            kv6: bc(b_canon[2]),
+            kv7: bc(b_canon[3]),
+            poly: _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87),
+            acc: [[z; 3]; 8],
+            tmp: core::mem::MaybeUninit::uninit(),
+            a_in,
+            b_in,
+            a_out,
+            b_out,
+            wt: wt.as_ptr(),
+            n_iters: lo_size / 16,
+            nt_out: usize::from(NT_OUT),
+        };
+        core::arch::asm!(
+            "call {k}",
+            k = sym flock_tail_fold3_oct_step16,
+            in("rdi") &mut ctx as *mut TailFold3Ctx,
+            out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+            out("k1") _, out("k2") _,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+            out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+            out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        );
+        let acc: [WideGhashX4; 8] = core::array::from_fn(|i| WideGhashX4 {
+            lo: ctx.acc[i][0],
+            hi: ctx.acc[i][1],
+            mid: ctx.acc[i][2],
+        });
+        let lo4 = f128x4_extract(WideGhashX4::fold4_and_reduce(acc[0], acc[1], acc[2], acc[3]));
+        let hi4 = f128x4_extract(WideGhashX4::fold4_and_reduce(acc[4], acc[5], acc[6], acc[7]));
+        [lo4[0], lo4[1], lo4[2], lo4[3], hi4[0], hi4[1], hi4[2], hi4[3]]
+    }
+}
+
+#[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"
@@ -2344,8 +2472,10 @@ fn tail_lv1_split_mode() -> u8 {
             1
         } else if std::env::var_os("FLOCK_NO_TAIL_LV1_B7_NT").is_some() {
             2
+        } else if std::env::var_os("FLOCK_NO_TAIL_LV1_DIRECT_ASM").is_some() {
+            if std::env::var_os("FLOCK_NO_TAIL_LV1_NOGFNI").is_some() { 3 } else { 4 }
         } else {
-            3
+            5
         }
     });
     *MODE
@@ -2393,53 +2523,57 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
     wt: &[F128],
     b_canon: &[F128; 4],
 ) -> [F128; 8] {
-    match tail_lv1_split_mode() {
-        3 => {
-            if !NT_OUT || (((a_out as usize) | (b_out as usize)) & 63 == 0) {
+    let aligned = !NT_OUT || (((a_out as usize) | (b_out as usize)) & 63 == 0);
+    let mode = tail_lv1_split_mode();
+    match mode {
+        5 | 4 => {
+            #[cfg(target_os = "linux")]
+            if mode == 5 && OUT_LM && B7 && A31 && aligned && lo_size.is_multiple_of(16) {
                 return unsafe {
-                    fold3_oct_and_message_lookahead_wtab_x86_split::<
-                        NT_OUT,
-                        OUT_LM,
-                        B7,
-                        A31,
-                        true,
-                        true,
-                    >(a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon)
+                    fold3_oct_and_message_lookahead_wtab_x86_direct_asm::<NT_OUT>(
+                        a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                    )
+                };
+            }
+            if aligned {
+                return unsafe {
+                    fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, false, true>(
+                        a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                    )
                 };
             }
             return unsafe {
-                fold3_oct_and_message_lookahead_wtab_x86_split::<
-                    NT_OUT,
-                    OUT_LM,
-                    B7,
-                    A31,
-                    true,
-                    false,
-                >(a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon)
+                fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, false, false>(
+                    a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                )
+            };
+        }
+        3 => {
+            if aligned {
+                return unsafe {
+                    fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, true, true>(
+                        a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                    )
+                };
+            }
+            return unsafe {
+                fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, true, false>(
+                    a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                )
             };
         }
         2 => {
             return unsafe {
-                fold3_oct_and_message_lookahead_wtab_x86_split::<
-                    NT_OUT,
-                    OUT_LM,
-                    B7,
-                    A31,
-                    true,
-                    false,
-                >(a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon)
+                fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, true, false>(
+                    a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                )
             };
         }
         1 => {
             return unsafe {
-                fold3_oct_and_message_lookahead_wtab_x86_split::<
-                    NT_OUT,
-                    OUT_LM,
-                    B7,
-                    A31,
-                    false,
-                    false,
-                >(a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon)
+                fold3_oct_and_message_lookahead_wtab_x86_split::<NT_OUT, OUT_LM, B7, A31, false, false>(
+                    a_in, b_in, a_out, b_out, rho, lo_size, wt, b_canon,
+                )
             };
         }
         _ => {}
@@ -6308,11 +6442,12 @@ unsafe extern "C" {
     fn flock_gfni_c8_octa_single_register_result();
     fn flock_gfni_c8_octa_b25_register_result();
     fn flock_gfni_c8_octa_b_pair2_register_result();
-    fn flock_gfni_c8_octa_b_pair2_flat_register_result();
+    fn flock_gfni_c8_octa_b_pair2_jt_register_result();
+    fn flock_r345_transpose_inplace();
+    fn flock_r345_octa_step_nt();
+    fn flock_r345_octa_step_nt_interleaved_v2();
+    fn flock_r345_octa_loop_v4();
     fn flock_r2_octa_b_window_soa();
-    fn flock_r2_octa_b_pair2_soa();
-    fn flock_r2_fused_a_and_plane();
-    fn flock_r2_fused_b2_and_mm();
 }
 
 #[cfg(all(
@@ -6334,17 +6469,6 @@ core::arch::global_asm!(include_str!("gfni_c4_octa.S"));
     target_feature = "gfni"
 ))]
 core::arch::global_asm!(include_str!("gfni_r2_octa_b.S"));
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "vpclmulqdq",
-    target_feature = "gfni"
-))]
-core::arch::global_asm!(include_str!("gfni_r2_octa_fused.S"));
 
 #[cfg(all(
     target_os = "linux",
@@ -6375,6 +6499,16 @@ core::arch::global_asm!(include_str!("gfni_c8_octa.S"));
     target_feature = "gfni"
 ))]
 core::arch::global_asm!(include_str!("gfni_c8_octa_b25.S"));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+core::arch::global_asm!(include_str!("gfni_r345_casc.S"));
 
 /// Composed fold of one octa-major window block (see `gfni_c4_octa.S`):
 /// `block` holds 64 qwords, qword `8 * (4h + m) + j` = byte `j` of row-group
@@ -6891,154 +7025,9 @@ pub(crate) unsafe fn gfni_fold_octa_b_pair2_c8_registers(
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512vbmi",
-    target_feature = "vpclmulqdq",
-    target_feature = "gfni"
-))]
-#[repr(C, align(64))]
-struct OctaBPairFlatPlan([[u32; 24]; 14]);
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512vbmi",
-    target_feature = "vpclmulqdq",
-    target_feature = "gfni"
-))]
-static OCTA_B_PAIR_FLAT_PLAN: OctaBPairFlatPlan = {
-    use crate::zerocheck::octa_layout::B_KNOWN_ONES;
-    let mut plan = [[0u32; 24]; 14];
-    let mut p = 0usize;
-    while p < 14 {
-        let w0 = 2 + 2 * p;
-        let w1 = w0 + 1;
-        let l0 = !B_KNOWN_ONES[w0];
-        let l1 = !B_KNOWN_ONES[w1];
-        let mut s0 = [0u8; 64];
-        let mut s1 = [0u8; 64];
-        let mut c0 = 0u8;
-        let mut c1 = 0u8;
-        let mut q = 0usize;
-        while q < 64 {
-            if ((l0 >> q) & 1) != 0 {
-                s0[q] = c0;
-                c0 += 1;
-            }
-            if ((l1 >> q) & 1) != 0 {
-                s1[q] = c1;
-                c1 += 1;
-            }
-            q += 1;
-        }
-        let mut out = 0usize;
-        let mut b_odds = [(0u8, 0u8, 0u8); 8];
-        let mut n_b_odds = 0usize;
-        let mut qq = 0usize;
-        while qq < 64 {
-            if (((l0 >> qq) & 1) & ((l1 >> qq) & 1)) == 0 {
-                qq += 1;
-                continue;
-            }
-            let q0 = qq;
-            while qq < 64 && (((l0 >> qq) & 1) & ((l1 >> qq) & 1)) != 0 {
-                qq += 1;
-            }
-            let ln = qq - q0;
-            if ln >= 2 {
-                let np = (ln >> 1) as u32;
-                plan[p][out] = (q0 as u32)
-                    | ((s0[q0] as u32) << 8)
-                    | ((s1[q0] as u32) << 16)
-                    | (np << 24);
-                out += 1;
-            }
-            if (ln & 1) != 0 {
-                let qo = qq - 1;
-                b_odds[n_b_odds] = (qo as u8, s0[qo], s1[qo]);
-                n_b_odds += 1;
-            }
-        }
-        plan[p][out] = 0;
-        out += 1;
-        assert!(n_b_odds <= 3);
-        if n_b_odds >= 2 {
-            let (qa, d0a, d1a) = b_odds[0];
-            let (qb, d0b, d1b) = b_odds[1];
-            plan[p][out] =
-                (qa as u32) | ((d0a as u32) << 8) | ((d1a as u32) << 16) | (1u32 << 24);
-            out += 1;
-            plan[p][out] = (qb as u32) | ((d0b as u32) << 8) | ((d1b as u32) << 16);
-            out += 1;
-        } else {
-            plan[p][out] = 0;
-            out += 1;
-        }
-        let mut w0_q = [(0u8, 0u8); 32];
-        let mut n_w0 = 0usize;
-        let mut w1_q = [(0u8, 0u8); 32];
-        let mut n_w1 = 0usize;
-        let mut k = 0usize;
-        while k < 64 {
-            let m = ((l0 >> k) & 1) | (((l1 >> k) & 1) << 1);
-            if m == 1 {
-                w0_q[n_w0] = (k as u8, s0[k]);
-                n_w0 += 1;
-            } else if m == 2 {
-                w1_q[n_w1] = (k as u8, s1[k]);
-                n_w1 += 1;
-            }
-            k += 1;
-        }
-        if (n_b_odds & 1) != 0 {
-            let (qo, d0o, d1o) = b_odds[n_b_odds - 1];
-            w0_q[n_w0] = (qo, d0o);
-            n_w0 += 1;
-            w1_q[n_w1] = (qo, d1o);
-            n_w1 += 1;
-        }
-        let mut i = 0usize;
-        while i + 1 < n_w0 {
-            plan[p][out] = (w0_q[i].0 as u32)
-                | ((w0_q[i].1 as u32) << 8)
-                | ((w0_q[i + 1].0 as u32) << 16)
-                | ((w0_q[i + 1].1 as u32) << 24);
-            out += 1;
-            i += 2;
-        }
-        if i < n_w0 {
-            plan[p][out] = (w0_q[i].0 as u32) | ((w0_q[i].1 as u32) << 8) | (0xffu32 << 16);
-            out += 1;
-        } else {
-            plan[p][out] = 0xffu32;
-            out += 1;
-        }
-        let mut j = 0usize;
-        while j + 1 < n_w1 {
-            plan[p][out] = (w1_q[j].0 as u32)
-                | ((w1_q[j].1 as u32) << 8)
-                | ((w1_q[j + 1].0 as u32) << 16)
-                | ((w1_q[j + 1].1 as u32) << 24);
-            out += 1;
-            j += 2;
-        }
-        if j < n_w1 {
-            plan[p][out] = (w1_q[j].0 as u32) | ((w1_q[j].1 as u32) << 8) | (0xffu32 << 16);
-            out += 1;
-        } else {
-            plan[p][out] = 0xffu32;
-            out += 1;
-        }
-        assert!(out <= 24);
-        p += 1;
-    }
-    OctaBPairFlatPlan(plan)
-};
-
+/// Direct jump-table variant of [`gfni_fold_octa_b_pair2_c8_registers`]:
+/// dispatches `pair_idx = (w0 - 2) / 2` in `0..14` with zero plan-table reads
+/// and zero phase/remainder conditional branches.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -7048,20 +7037,7 @@ static OCTA_B_PAIR_FLAT_PLAN: OctaBPairFlatPlan = {
     target_feature = "gfni"
 ))]
 #[inline(always)]
-fn r345_b_pair2_flat_enabled() -> bool {
-    false
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512vbmi",
-    target_feature = "vpclmulqdq",
-    target_feature = "gfni"
-))]
-#[inline(always)]
-pub(crate) unsafe fn gfni_fold_octa_b_pair2_flat_c8_registers(
+pub(crate) unsafe fn gfni_fold_octa_b_pair2_jt_c8_registers(
     win0: *const u8,
     win1: *const u8,
     w0: usize,
@@ -7077,10 +7053,10 @@ pub(crate) unsafe fn gfni_fold_octa_b_pair2_flat_c8_registers(
         let d: __m512i;
         core::arch::asm!(
             "call {kernel}",
-            kernel = sym flock_gfni_c8_octa_b_pair2_flat_register_result,
+            kernel = sym flock_gfni_c8_octa_b_pair2_jt_register_result,
             in("rdi") win0,
             in("rsi") m.0.as_ptr(),
-            inout("rdx") OCTA_B_PAIR_FLAT_PLAN.0.as_ptr().add((w0 - 2) / 2) => _,
+            inout("rdx") (w0 - 2) / 2 => _,
             inout("rcx") kappa.0.as_ptr().add(w0 - 2) => _,
             in("r9") win1,
             out("rax") _, out("r8") _, out("r10") _, out("r11") _,
@@ -7091,6 +7067,60 @@ pub(crate) unsafe fn gfni_fold_octa_b_pair2_flat_c8_registers(
         );
         [a, b, c, d]
     }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline]
+fn r345_b_pair2_jt_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R345_B_PAIR2_JT").is_none());
+    *ENABLED
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline]
+fn r345_direct_asm_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R345_DIRECT_ASM").is_none());
+    *ENABLED
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512vbmi",
+    target_feature = "vpclmulqdq",
+    target_feature = "gfni"
+))]
+#[inline]
+fn r345_interleave_mode() -> u8 {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
+        if std::env::var_os("FLOCK_NO_R345_INTERLEAVE").is_some()
+            || std::env::var_os("FLOCK_NO_R345_B_INTERLEAVE").is_some()
+        {
+            0
+        } else if std::env::var_os("FLOCK_NO_R345_V4").is_some() {
+            2
+        } else {
+            3
+        }
+    });
+    *MODE
 }
 
 /// Byte index that turns one canonical 64-byte line (qword g = row-group g,
@@ -11092,167 +11122,6 @@ unsafe fn gfni_fold_octa_b_window_rows_soa_v2(
     }
 }
 
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[inline(always)]
-unsafe fn gfni_fold_octa_b_pair2_rows_soa_v2(
-    win: *const u8,
-    w: usize,
-    mats: *const u64,
-    kappa: *const F128,
-    bt: core::arch::x86_64::__m512i,
-    out_lo: *mut core::arch::x86_64::__m512i,
-    out_hi: *mut core::arch::x86_64::__m512i,
-) {
-    debug_assert!((2..30).contains(&w) && (w & 1) == 0);
-    unsafe {
-        core::arch::asm!(
-            "call {kernel}",
-            kernel = sym flock_r2_octa_b_pair2_soa,
-            inout("rdi") win => _,
-            inout("rsi") ((w - 2) >> 1) => _,
-            in("rdx") mats,
-            inout("rcx") kappa => _,
-            inout("r8") out_lo => _,
-            inout("r9") out_hi => _,
-            out("rax") _,
-            in("zmm16") bt,
-            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
-            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
-            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
-            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
-            out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
-            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
-            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
-            out("zmm29") _, out("zmm30") _, out("zmm31") _,
-        );
-    }
-}
-
-/// Slice O16 (`R2_B_PAIR_SOA`): fused `comp = 2` (`mm = lo ^ hi`) accumulation
-/// for `h = 0`, `h = 1`, and `acc4` in one pass with `vpternlogq 0x96` eliding
-/// explicit `mm[0]` XOR + store + reload (-4 XORs, -4 stores, -4 reloads/pair).
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[inline(always)]
-unsafe fn r2_accum_soa_plane_mm_fused(
-    buf: &mut R2PairBuf,
-    acc: &mut [[[core::arch::x86_64::__m512i; 2]; 8]; 2],
-    acc4: &mut [[core::arch::x86_64::__m512i; 2]; 10],
-) {
-    use core::arch::x86_64::*;
-    unsafe {
-        let x = |u: __m512i, v: __m512i| _mm512_xor_si512(u, v);
-        let t3 = |u: __m512i, v: __m512i, w: __m512i| _mm512_ternarylogic_epi64::<0x96>(u, v, w);
-        // Compute mm[1..4] and save into now-dead lo[1..4]; keep lo[0]/hi[0] intact for 3-way ternlog.
-        let a1_3: [__m512i; 3] = core::array::from_fn(|k| {
-            let v = x(buf.ra_lo[0][k + 1], buf.ra_hi[0][k + 1]);
-            buf.ra_lo[0][k + 1] = v;
-            v
-        });
-        let b1_3: [__m512i; 3] = core::array::from_fn(|k| {
-            let v = x(buf.rb_lo[0][k + 1], buf.rb_hi[0][k + 1]);
-            buf.rb_lo[0][k + 1] = v;
-            v
-        });
-        let c1_3: [__m512i; 3] = core::array::from_fn(|k| {
-            let v = x(buf.ra_lo[1][k + 1], buf.ra_hi[1][k + 1]);
-            buf.ra_lo[1][k + 1] = v;
-            v
-        });
-        let d1_3: [__m512i; 3] = core::array::from_fn(|k| {
-            let v = x(buf.rb_lo[1][k + 1], buf.rb_hi[1][k + 1]);
-            buf.rb_lo[1][k + 1] = v;
-            v
-        });
-        let (al0, ah0) = (buf.ra_lo[0][0], buf.ra_hi[0][0]);
-        let (bl0, bh0) = (buf.rb_lo[0][0], buf.rb_hi[0][0]);
-        let (cl0, ch0) = (buf.ra_lo[1][0], buf.ra_hi[1][0]);
-        let (dl0, dh0) = (buf.rb_lo[1][0], buf.rb_hi[1][0]);
-        clmul_acc2_dual(&mut acc[0][0], a1_3[0], b1_3[0], c1_3[0], d1_3[0]);
-        clmul_acc2_dual(
-            &mut acc[0][1],
-            t3(al0, ah0, a1_3[0]),
-            t3(bl0, bh0, b1_3[0]),
-            t3(cl0, ch0, c1_3[0]),
-            t3(dl0, dh0, d1_3[0]),
-        );
-        clmul_acc2_dual(&mut acc[0][2], a1_3[2], b1_3[2], c1_3[2], d1_3[2]);
-        clmul_acc2_dual(
-            &mut acc[0][3],
-            x(a1_3[1], a1_3[2]),
-            x(b1_3[1], b1_3[2]),
-            x(c1_3[1], c1_3[2]),
-            x(d1_3[1], d1_3[2]),
-        );
-        clmul_acc2_dual(&mut acc[0][4], a1_3[1], b1_3[1], c1_3[1], d1_3[1]);
-        let (e_a, e_b) = (t3(al0, ah0, a1_3[1]), t3(bl0, bh0, b1_3[1]));
-        let (o_a, o_b) = (x(a1_3[0], a1_3[2]), x(b1_3[0], b1_3[2]));
-        let (e_c, e_d) = (t3(cl0, ch0, c1_3[1]), t3(dl0, dh0, d1_3[1]));
-        let (o_c, o_d) = (x(c1_3[0], c1_3[2]), x(d1_3[0], d1_3[2]));
-        clmul_acc2_dual(&mut acc[0][5], e_a, e_b, e_c, e_d);
-        clmul_acc2_dual(&mut acc[0][6], o_a, o_b, o_c, o_d);
-        clmul_acc2_dual(&mut acc[0][7], x(e_a, o_a), x(e_b, o_b), x(e_c, o_c), x(e_d, o_d));
-
-        let a1: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[0][4 + m], buf.ra_hi[0][4 + m]));
-        let b1: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[0][4 + m], buf.rb_hi[0][4 + m]));
-        let c1: [__m512i; 4] = core::array::from_fn(|m| x(buf.ra_lo[1][4 + m], buf.ra_hi[1][4 + m]));
-        let d1: [__m512i; 4] = core::array::from_fn(|m| x(buf.rb_lo[1][4 + m], buf.rb_hi[1][4 + m]));
-        clmul_acc2_dual(&mut acc4[0], a1[0], b1[0], c1[0], d1[0]);
-        r2_accum_quad_soa(&mut acc[1], a1, b1, c1, d1);
-
-        let qa: [__m512i; 4] = [
-            t3(buf.ra_lo[0][0], buf.ra_hi[0][0], a1[0]),
-            x(buf.ra_lo[0][1], a1[1]),
-            x(buf.ra_lo[0][2], a1[2]),
-            x(buf.ra_lo[0][3], a1[3]),
-        ];
-        let qb: [__m512i; 4] = [
-            t3(buf.rb_lo[0][0], buf.rb_hi[0][0], b1[0]),
-            x(buf.rb_lo[0][1], b1[1]),
-            x(buf.rb_lo[0][2], b1[2]),
-            x(buf.rb_lo[0][3], b1[3]),
-        ];
-        let qc: [__m512i; 4] = [
-            t3(buf.ra_lo[1][0], buf.ra_hi[1][0], c1[0]),
-            x(buf.ra_lo[1][1], c1[1]),
-            x(buf.ra_lo[1][2], c1[2]),
-            x(buf.ra_lo[1][3], c1[3]),
-        ];
-        let qd: [__m512i; 4] = [
-            t3(buf.rb_lo[1][0], buf.rb_hi[1][0], d1[0]),
-            x(buf.rb_lo[1][1], d1[1]),
-            x(buf.rb_lo[1][2], d1[2]),
-            x(buf.rb_lo[1][3], d1[3]),
-        ];
-        clmul_acc2_dual(&mut acc4[1], qa[0], qb[0], qc[0], qd[0]);
-        clmul_acc2_dual(&mut acc4[2], qa[1], qb[1], qc[1], qd[1]);
-        clmul_acc2_dual(&mut acc4[4], qa[2], qb[2], qc[2], qd[2]);
-        clmul_acc2_dual(&mut acc4[5], qa[3], qb[3], qc[3], qd[3]);
-        let (ea, eb, ec, ed) = (x(qa[0], qa[1]), x(qb[0], qb[1]), x(qc[0], qc[1]), x(qd[0], qd[1]));
-        let (fa, fb, fc, fd) = (x(qa[2], qa[3]), x(qb[2], qb[3]), x(qc[2], qc[3]), x(qd[2], qd[3]));
-        clmul_acc2_dual(&mut acc4[3], ea, eb, ec, ed);
-        clmul_acc2_dual(&mut acc4[6], fa, fb, fc, fd);
-        clmul_acc2_dual(&mut acc4[7], x(qa[0], qa[2]), x(qb[0], qb[2]), x(qc[0], qc[2]), x(qd[0], qd[2]));
-        clmul_acc2_dual(&mut acc4[8], x(qa[1], qa[3]), x(qb[1], qb[3]), x(qc[1], qc[3]), x(qd[1], qd[3]));
-        clmul_acc2_dual(&mut acc4[9], x(ea, fa), x(eb, fb), x(ec, fc), x(ed, fd));
-    }
-}
-
 /// Computes `comp = 2` (`mm = lo ^ hi`) for row-quad `h = 0`, saving `mm[0..4]`
 /// into the now-dead `lo[0..4]` slots so `r2_accum_soa_plane_mm_h1_acc4` can
 /// reuse them for `acc4` with a single load and zero extra XORs.
@@ -11351,7 +11220,7 @@ unsafe fn r2_accum_soa_plane_mm_h1_acc4(
 ))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn r2_kara_v2_pipe_step<const B_PAIR: bool>(
+unsafe fn r2_kara_v2_pipe_step(
     cur: &mut R2PairBuf,
     nxt: &mut R2PairBuf,
     ab_nxt: *const u8,
@@ -11403,48 +11272,31 @@ unsafe fn r2_kara_v2_pipe_step<const B_PAIR: bool>(
         }
         r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut acc[1], &mut acc4[1]);
 
-        if B_PAIR {
-            // Stage 3 (Slice O16): pair-fused B(w_nxt, w_nxt+1) (1x bm load, 14-way jump)
-            // <-> fused comp=2 mm accum (104 p5 clmul, -4 XOR/-4 store/-4 reload via ternlog).
-            gfni_fold_octa_b_pair2_rows_soa_v2(
-                bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 2)),
-                w_nxt,
-                bm,
-                kp.cast::<F128>(),
-                bt,
-                nxt.rb_lo[0].as_mut_ptr(),
-                nxt.rb_hi[0].as_mut_ptr(),
-            );
-            pf_b!(w_nxt);
-            pf_b!(w_nxt + 1);
-            r2_accum_soa_plane_mm_fused(cur, &mut acc[2], &mut acc4[2]);
-        } else {
-            // Stage 3: B(w_nxt) fold (~97 p0 GFNI, 0 vzeroupper, 4.5 KiB DSB) <-> comp=2 mm h=0 accum (32 p5 clmul)
-            gfni_fold_octa_b_window_rows_soa_v2(
-                bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 2)),
-                w_nxt,
-                bm,
-                kp.cast::<F128>(),
-                bt,
-                nxt.rb_lo[0].as_mut_ptr(),
-                nxt.rb_hi[0].as_mut_ptr(),
-            );
-            pf_b!(w_nxt);
-            r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
+        // Stage 3: B(w_nxt) fold (~97 p0 GFNI, 0 vzeroupper, 4.5 KiB DSB) <-> comp=2 mm h=0 accum (32 p5 clmul)
+        gfni_fold_octa_b_window_rows_soa_v2(
+            bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 2)),
+            w_nxt,
+            bm,
+            kp.cast::<F128>(),
+            bt,
+            nxt.rb_lo[0].as_mut_ptr(),
+            nxt.rb_hi[0].as_mut_ptr(),
+        );
+        pf_b!(w_nxt);
+        r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
 
-            // Stage 4: B(w_nxt+1) fold (~97 p0 GFNI) <-> comp=2 mm h=1+acc4 accum (72 p5 clmul)
-            gfni_fold_octa_b_window_rows_soa_v2(
-                bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 1)),
-                w_nxt + 1,
-                bm,
-                kp.add(1).cast::<F128>(),
-                bt,
-                nxt.rb_lo[1].as_mut_ptr(),
-                nxt.rb_hi[1].as_mut_ptr(),
-            );
-            pf_b!(w_nxt + 1);
-            r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
-        }
+        // Stage 4: B(w_nxt+1) fold (~97 p0 GFNI) <-> comp=2 mm h=1+acc4 accum (72 p5 clmul)
+        gfni_fold_octa_b_window_rows_soa_v2(
+            bb_nxt.add(*B_WIN_OFF.get_unchecked(w_nxt - 1)),
+            w_nxt + 1,
+            bm,
+            kp.add(1).cast::<F128>(),
+            bt,
+            nxt.rb_lo[1].as_mut_ptr(),
+            nxt.rb_hi[1].as_mut_ptr(),
+        );
+        pf_b!(w_nxt + 1);
+        r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
     }
 }
 
@@ -11459,7 +11311,7 @@ unsafe fn r2_kara_v2_pipe_step<const B_PAIR: bool>(
 ))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
 #[inline(never)]
-unsafe fn round2_octa_blocks_r4_red_kara_v2_impl<const B_PAIR: bool>(
+unsafe fn round2_octa_blocks_r4_red_kara_v2(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
@@ -11479,266 +11331,6 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2_impl<const B_PAIR: bool>(
         let zero = _mm512_setzero_si512();
         let mut acc = [[[[zero; 2]; 8]; 2]; 3];
         let mut acc4 = [[[zero; 2]; 10]; 3];
-        let a_even = bk.a_mats.as_ptr().cast::<u64>();
-        let a_odd = bk.a_odd.as_ptr().cast::<u64>();
-        let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
-        let b_kappa = bk.b_kappa.as_ptr().add(32 * first_octa);
-        let n_octas = lo_size / 128;
-        if n_octas > 0 {
-            let bt = _mm512_loadu_si512(OCTA_PLANE_OUT.as_ptr().cast::<__m512i>());
-            let mut bufs = [R2PairBuf {
-                ra_lo: [[zero; 8]; 2],
-                ra_hi: [[zero; 8]; 2],
-                rb_lo: [[zero; 8]; 2],
-                rb_hi: [[zero; 8]; 2],
-            }; 2];
-            let (b0, b1) = bufs.split_at_mut(1);
-            let mut cur: &mut R2PairBuf = &mut b0[0];
-            let mut nxt: &mut R2PairBuf = &mut b1[0];
-            // Prologue: fold (t = 0, w = 2..3) into `cur`.
-            {
-                let bm0 = (*b_mats).0.as_ptr();
-                let kp0 = b_kappa.add(2);
-                gfni_fold_octa_block_rows_soa_lohi(a_blk.add(2 * 512), a_even.add(128), bt, &mut cur.ra_lo[0], &mut cur.ra_hi[0]);
-                for l in 0..8usize {
-                    _mm_prefetch(a_blk.wrapping_add(6 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                }
-                gfni_fold_octa_block_rows_soa_lohi(a_blk.add(3 * 512), a_odd.add(128), bt, &mut cur.ra_lo[1], &mut cur.ra_hi[1]);
-                for l in 0..8usize {
-                    _mm_prefetch(a_blk.wrapping_add(7 * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                }
-                if B_PAIR {
-                    gfni_fold_octa_b_pair2_rows_soa_v2(
-                        b_blk,
-                        2,
-                        bm0,
-                        kp0.cast::<F128>(),
-                        bt,
-                        cur.rb_lo[0].as_mut_ptr(),
-                        cur.rb_hi[0].as_mut_ptr(),
-                    );
-                } else {
-                    gfni_fold_octa_b_window_rows_soa_v2(
-                        b_blk,
-                        2,
-                        bm0,
-                        kp0.cast::<F128>(),
-                        bt,
-                        cur.rb_lo[0].as_mut_ptr(),
-                        cur.rb_hi[0].as_mut_ptr(),
-                    );
-                    gfni_fold_octa_b_window_rows_soa_v2(
-                        b_blk.add(B_WIN_OFF[1]),
-                        3,
-                        bm0,
-                        kp0.add(1).cast::<F128>(),
-                        bt,
-                        cur.rb_lo[1].as_mut_ptr(),
-                        cur.rb_hi[1].as_mut_ptr(),
-                    );
-                }
-                for l in 0..7usize {
-                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[4] + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                    _mm_prefetch(b_blk.wrapping_add(B_WIN_OFF[5] + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                }
-            }
-            let mut t_nxt = 0usize;
-            let mut w_nxt = 4usize;
-            let mut ab = a_blk;
-            let mut bb = b_blk;
-            loop {
-                r2_kara_v2_pipe_step::<B_PAIR>(
-                    cur, nxt, ab, bb, t_nxt, w_nxt, a_even, a_odd, b_mats, b_kappa, bt, &mut acc, &mut acc4,
-                );
-                core::mem::swap(&mut cur, &mut nxt);
-                w_nxt += 2;
-                if w_nxt == 30 {
-                    t_nxt += 1;
-                    if t_nxt == n_octas {
-                        break;
-                    }
-                    w_nxt = 2;
-                    ab = ab.add(A_OCTA_BYTES);
-                    bb = bb.add(B_OCTA_BYTES);
-                }
-            }
-            // Epilogue: accumulate the final pair (n_octas - 1, w = 28..29).
-            r2_accum_soa_plane(&cur.ra_lo, &cur.rb_lo, &mut acc[0], &mut acc4[0]);
-            r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut acc[1], &mut acc4[1]);
-            if B_PAIR {
-                r2_accum_soa_plane_mm_fused(cur, &mut acc[2], &mut acc4[2]);
-            } else {
-                r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
-                r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
-            }
-        }
-        let wv = [f128x4_loadu(eq_hi.as_ptr()), f128x4_loadu(eq_hi.as_ptr().add(4))];
-        let wv64 = [ghash_shift64_x4(wv[0]), ghash_shift64_x4(wv[1])];
-        let lane_sum = |lo: KaraGhashX4, hi: KaraGhashX4| -> F128 {
-            let v = _mm512_xor_si512(
-                ghash_mul_x4_split(lo.reduce_lanes(), wv[0], wv64[0]),
-                ghash_mul_x4_split(hi.reduce_lanes(), wv[1], wv64[1]),
-            );
-            let l = f128x4_extract(v);
-            l[0] + l[1] + l[2] + l[3]
-        };
-        let red: [__m512i; 8] = core::array::from_fn(|i| {
-            let k = |h: usize, ch: usize| KaraGhashX4::from_limbs(acc[0][h][i][ch], acc[1][h][i][ch], acc[2][h][i][ch]);
-            let lanes = [lane_sum(k(0, 0), k(0, 1)), lane_sum(k(1, 0), k(1, 1)), F128::ZERO, F128::ZERO];
-            f128x4_loadu(lanes.as_ptr())
-        });
-        let red4: [__m512i; 10] = core::array::from_fn(|i| {
-            let k = |ch: usize| KaraGhashX4::from_limbs(acc4[0][i][ch], acc4[1][i][ch], acc4[2][i][ch]);
-            let lanes = [lane_sum(k(0), k(1)), F128::ZERO, F128::ZERO, F128::ZERO];
-            f128x4_loadu(lanes.as_ptr())
-        });
-        (red, red4)
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct R2PlaneAcc {
-    h: [[[core::arch::x86_64::__m512i; 2]; 8]; 2],
-    a4: [[core::arch::x86_64::__m512i; 2]; 10],
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn r2_fused_a_and_plane_call(
-    ab_win: *const u8,
-    mats: *const u64,
-    out_lo: *mut core::arch::x86_64::__m512i,
-    out_hi: *mut core::arch::x86_64::__m512i,
-    cur_ra: *const core::arch::x86_64::__m512i,
-    cur_rb: *const core::arch::x86_64::__m512i,
-    acc_plane: *mut R2PlaneAcc,
-    bt: core::arch::x86_64::__m512i,
-) {
-    unsafe {
-        core::arch::asm!(
-            "call {kernel}",
-            kernel = sym flock_r2_fused_a_and_plane,
-            in("rdi") ab_win,
-            in("rsi") mats,
-            in("rdx") out_lo,
-            in("rcx") out_hi,
-            in("r8") cur_ra,
-            in("r9") cur_rb,
-            in("r10") acc_plane,
-            in("zmm16") bt,
-            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
-            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
-            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
-            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
-            out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
-            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
-            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
-            out("zmm29") _, out("zmm30") _, out("zmm31") _,
-        );
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn r2_fused_b2_and_mm_call(
-    bb_win0: *const u8,
-    pair_idx: usize,
-    bm: *const u64,
-    kp: *const F128,
-    nxt_rb_lo: *mut core::arch::x86_64::__m512i,
-    nxt_rb_hi: *mut core::arch::x86_64::__m512i,
-    cur: *mut R2PairBuf,
-    acc_mm: *mut R2PlaneAcc,
-    bt: core::arch::x86_64::__m512i,
-) {
-    debug_assert!(pair_idx < 14);
-    unsafe {
-        core::arch::asm!(
-            "call {kernel}",
-            kernel = sym flock_r2_fused_b2_and_mm,
-            inout("rdi") bb_win0 => _,
-            inout("rsi") pair_idx => _,
-            in("rdx") bm,
-            inout("rcx") kp => _,
-            inout("r8") nxt_rb_lo => _,
-            inout("r9") nxt_rb_hi => _,
-            in("r10") cur,
-            in("r11") acc_mm,
-            out("rax") _,
-            in("zmm16") bt,
-            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
-            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
-            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
-            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
-            out("zmm17") _, out("zmm18") _, out("zmm19") _, out("zmm20") _,
-            out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _,
-            out("zmm25") _, out("zmm26") _, out("zmm27") _, out("zmm28") _,
-            out("zmm29") _, out("zmm30") _, out("zmm31") _,
-        );
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
-#[inline(never)]
-unsafe fn round2_octa_blocks_r4_red_fused(
-    a_blk: *const u8,
-    b_blk: *const u8,
-    lo_size: usize,
-    first_octa: usize,
-    bk: &R2EqBake,
-    eq_hi: &[F128; 8],
-) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
-    crate::realign_frame64!();
-    use crate::field::gf2_128::x86_64::{KaraGhashX4, f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
-    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
-    use core::arch::x86_64::*;
-    debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
-    debug_assert!(bk.b_mats.len() >= 4 * first_octa + lo_size / 32);
-    assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
-    assert!(bk.b_kappa.len() >= 32 * first_octa + lo_size / 4, "octa-major round two needs the B constants");
-    unsafe {
-        let zero = _mm512_setzero_si512();
-        let mut planes = [R2PlaneAcc {
-            h: [[[zero; 2]; 8]; 2],
-            a4: [[zero; 2]; 10],
-        }; 3];
         let a_even = bk.a_mats.as_ptr().cast::<u64>();
         let a_odd = bk.a_odd.as_ptr().cast::<u64>();
         let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
@@ -11796,69 +11388,10 @@ unsafe fn round2_octa_blocks_r4_red_fused(
             let mut w_nxt = 4usize;
             let mut ab = a_blk;
             let mut bb = b_blk;
-            let planes_ptr = planes.as_mut_ptr();
             loop {
-                let ahead = if w_nxt + 4 >= 30 { A_OCTA_BYTES + (w_nxt + 4 - 28) * 512 } else { (w_nxt + 4) * 512 };
-                let set = 128 * ((w_nxt >> 1) & 3);
-                let bm_idx = 4 * t_nxt + (w_nxt >> 3);
-                let bm = (*b_mats.add(bm_idx)).0.as_ptr();
-                let kp = b_kappa.add(8 * bm_idx + (w_nxt & 7));
-
-                // Stage 1: A(w_nxt) interleaved with cur.lo -> planes[0]
-                r2_fused_a_and_plane_call(
-                    ab.add(w_nxt * 512),
-                    a_even.add(set),
-                    nxt.ra_lo[0].as_mut_ptr(),
-                    nxt.ra_hi[0].as_mut_ptr(),
-                    cur.ra_lo.as_ptr().cast::<__m512i>(),
-                    cur.rb_lo.as_ptr().cast::<__m512i>(),
-                    planes_ptr,
-                    bt,
+                r2_kara_v2_pipe_step(
+                    cur, nxt, ab, bb, t_nxt, w_nxt, a_even, a_odd, b_mats, b_kappa, bt, &mut acc, &mut acc4,
                 );
-                for l in 0..8usize {
-                    _mm_prefetch(ab.wrapping_add(ahead + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                }
-
-                // Stage 2: A(w_nxt+1) interleaved with cur.hi -> planes[1]
-                r2_fused_a_and_plane_call(
-                    ab.add((w_nxt + 1) * 512),
-                    a_odd.add(set),
-                    nxt.ra_lo[1].as_mut_ptr(),
-                    nxt.ra_hi[1].as_mut_ptr(),
-                    cur.ra_hi.as_ptr().cast::<__m512i>(),
-                    cur.rb_hi.as_ptr().cast::<__m512i>(),
-                    planes_ptr.add(1),
-                    bt,
-                );
-                for l in 0..8usize {
-                    _mm_prefetch(ab.wrapping_add(ahead + 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                }
-
-                // Stage 3: B(w_nxt) + B(w_nxt+1) sharing bm ONCE, interleaved with cur.mm -> planes[2]
-                r2_fused_b2_and_mm_call(
-                    bb.add(*B_WIN_OFF.get_unchecked(w_nxt - 2)),
-                    (w_nxt - 2) >> 1,
-                    bm,
-                    kp.cast::<F128>(),
-                    nxt.rb_lo.as_mut_ptr().cast::<__m512i>(),
-                    nxt.rb_hi.as_mut_ptr().cast::<__m512i>(),
-                    cur as *mut R2PairBuf,
-                    planes_ptr.add(2),
-                    bt,
-                );
-                for dw in 0..2usize {
-                    let wf = w_nxt + dw + 4;
-                    let off = if wf >= 30 {
-                        B_OCTA_BYTES + *B_WIN_OFF.get_unchecked(wf - 30)
-                    } else {
-                        *B_WIN_OFF.get_unchecked(wf - 2)
-                    };
-                    let lines = if wf == 29 { 4usize } else { 7usize };
-                    for l in 0..lines {
-                        _mm_prefetch(bb.wrapping_add(off + 64 * l).cast::<i8>(), _MM_HINT_T0);
-                    }
-                }
-
                 core::mem::swap(&mut cur, &mut nxt);
                 w_nxt += 2;
                 if w_nxt == 30 {
@@ -11871,11 +11404,11 @@ unsafe fn round2_octa_blocks_r4_red_fused(
                     bb = bb.add(B_OCTA_BYTES);
                 }
             }
-            // Epilogue: accumulate final pair (n_octas - 1, w = 28..29).
-            r2_accum_soa_plane(&cur.ra_lo, &cur.rb_lo, &mut planes[0].h, &mut planes[0].a4);
-            r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut planes[1].h, &mut planes[1].a4);
-            r2_accum_soa_plane_mm_h0(cur, &mut planes[2].h[0]);
-            r2_accum_soa_plane_mm_h1_acc4(cur, &mut planes[2].h[1], &mut planes[2].a4);
+            // Epilogue: accumulate the final pair (n_octas - 1, w = 28..29).
+            r2_accum_soa_plane(&cur.ra_lo, &cur.rb_lo, &mut acc[0], &mut acc4[0]);
+            r2_accum_soa_plane(&cur.ra_hi, &cur.rb_hi, &mut acc[1], &mut acc4[1]);
+            r2_accum_soa_plane_mm_h0(cur, &mut acc[2][0]);
+            r2_accum_soa_plane_mm_h1_acc4(cur, &mut acc[2][1], &mut acc4[2]);
         }
         let wv = [f128x4_loadu(eq_hi.as_ptr()), f128x4_loadu(eq_hi.as_ptr().add(4))];
         let wv64 = [ghash_shift64_x4(wv[0]), ghash_shift64_x4(wv[1])];
@@ -11888,44 +11421,16 @@ unsafe fn round2_octa_blocks_r4_red_fused(
             l[0] + l[1] + l[2] + l[3]
         };
         let red: [__m512i; 8] = core::array::from_fn(|i| {
-            let k = |h: usize, ch: usize| KaraGhashX4::from_limbs(planes[0].h[h][i][ch], planes[1].h[h][i][ch], planes[2].h[h][i][ch]);
+            let k = |h: usize, ch: usize| KaraGhashX4::from_limbs(acc[0][h][i][ch], acc[1][h][i][ch], acc[2][h][i][ch]);
             let lanes = [lane_sum(k(0, 0), k(0, 1)), lane_sum(k(1, 0), k(1, 1)), F128::ZERO, F128::ZERO];
             f128x4_loadu(lanes.as_ptr())
         });
         let red4: [__m512i; 10] = core::array::from_fn(|i| {
-            let k = |ch: usize| KaraGhashX4::from_limbs(planes[0].a4[i][ch], planes[1].a4[i][ch], planes[2].a4[i][ch]);
+            let k = |ch: usize| KaraGhashX4::from_limbs(acc4[0][i][ch], acc4[1][i][ch], acc4[2][i][ch]);
             let lanes = [lane_sum(k(0), k(1)), F128::ZERO, F128::ZERO, F128::ZERO];
             f128x4_loadu(lanes.as_ptr())
         });
         (red, red4)
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "avx512vbmi",
-    target_feature = "gfni",
-    target_feature = "vpclmulqdq"
-))]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
-unsafe fn round2_octa_blocks_r4_red_kara_v2(
-    a_blk: *const u8,
-    b_blk: *const u8,
-    lo_size: usize,
-    first_octa: usize,
-    bk: &R2EqBake,
-    eq_hi: &[F128; 8],
-) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
-    static USE_B_PAIR: crate::KFlag = crate::KFlag(false);
-    unsafe {
-        if *USE_B_PAIR {
-            round2_octa_blocks_r4_red_kara_v2_impl::<true>(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
-        } else {
-            round2_octa_blocks_r4_red_kara_v2_impl::<false>(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
-        }
     }
 }
 
@@ -11949,14 +11454,9 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
     static USE_KARA_V2: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_KARA_V2").is_none());
-    static USE_FUSED: crate::KFlag = crate::KFlag(false);
     unsafe {
         if *USE_KARA_V2 {
-            if *USE_FUSED {
-                round2_octa_blocks_r4_red_fused(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
-            } else {
-                round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
-            }
+            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         } else {
             round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         }
@@ -12104,47 +11604,26 @@ mod octa_round2_tests {
                 }
                 let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
                 assert_eq!(r2_r4_finish(&got, &got4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "schoolbook case={case}");
-                let (got_v2_off, got4_v2_off) = round2_octa_blocks_r4_red_kara_v2_impl::<false>(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
-                assert_eq!(r2_r4_finish(&got_v2_off, &got4_v2_off, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2(B_PAIR=false) case={case}");
-                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2_impl::<true>(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
-                assert_eq!(r2_r4_finish(&got_v2, &got4_v2, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2(B_PAIR=true) case={case}");
-                let (got_f, got4_f) = round2_octa_blocks_r4_red_fused(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
-                assert_eq!(r2_r4_finish(&got_f, &got4_f, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "fused case={case}");
-                if comps >= 4 && comps % 4 == 0 {
-                    let q = comps / 4;
-                    let mut split = [_mm512_setzero_si512(); 8];
-                    let mut split4 = [_mm512_setzero_si512(); 10];
-                    let mut split_f = [_mm512_setzero_si512(); 8];
-                    let mut split4_f = [_mm512_setzero_si512(); 10];
-                    for part in 0..4 {
-                        let first = part * q;
-                        let (p, p4) = round2_octa_blocks_r4_red_kara_v2(
-                            blk_a.as_ptr().add(first * A_OCTA_BYTES),
-                            blk_b.as_ptr().add(first * B_OCTA_BYTES),
-                            q * 128,
-                            first,
+                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
+                assert_eq!(r2_r4_finish(&got_v2, &got4_v2, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2 case={case}");
+                if comps >= 4 {
+                    let q_octas = comps / 4;
+                    let mut q_red = [_mm512_setzero_si512(); 8];
+                    let mut q_red4 = [_mm512_setzero_si512(); 10];
+                    for q in 0..4usize {
+                        let fo = q * q_octas;
+                        let (r, r4) = round2_octa_blocks_r4_red_kara_v2(
+                            blk_a.as_ptr().add(fo * A_OCTA_BYTES),
+                            blk_b.as_ptr().add(fo * B_OCTA_BYTES),
+                            q_octas * 128,
+                            fo,
                             &bk,
                             &eq_hi,
                         );
-                        let (pf, pf4) = round2_octa_blocks_r4_red_fused(
-                            blk_a.as_ptr().add(first * A_OCTA_BYTES),
-                            blk_b.as_ptr().add(first * B_OCTA_BYTES),
-                            q * 128,
-                            first,
-                            &bk,
-                            &eq_hi,
-                        );
-                        for i in 0..8 {
-                            split[i] = _mm512_xor_si512(split[i], p[i]);
-                            split_f[i] = _mm512_xor_si512(split_f[i], pf[i]);
-                        }
-                        for i in 0..10 {
-                            split4[i] = _mm512_xor_si512(split4[i], p4[i]);
-                            split4_f[i] = _mm512_xor_si512(split4_f[i], pf4[i]);
-                        }
+                        for i in 0..8 { q_red[i] = _mm512_xor_si512(q_red[i], r[i]); }
+                        for i in 0..10 { q_red4[i] = _mm512_xor_si512(q_red4[i], r4[i]); }
                     }
-                    assert_eq!(r2_r4_finish(&split, &split4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2 quarter-split case={case}");
-                    assert_eq!(r2_r4_finish(&split_f, &split4_f, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "fused quarter-split case={case}");
+                    assert_eq!(r2_r4_finish(&q_red, &q_red4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "octa_tail quarter split case={case}");
                 }
             }
         }
@@ -12207,8 +11686,6 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
     const B_PAIR2: bool,
     const INTERLEAVE: bool,
     const FAST_CLEAN: bool,
-    const INTERLEAVE4: bool,
-    const B_FLAT: bool,
 >(
     a_blk: *const u8,
     b_blk: *const u8,
@@ -12309,6 +11786,7 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                 }
             }};
         }
+        let use_b_jt = r345_b_pair2_jt_enabled();
         macro_rules! fold_b_pair {
             ($bb:expr, $w0:expr) => {{
                 let w0 = $w0;
@@ -12323,8 +11801,8 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                         for l in 0..13usize {
                             _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
                         }
-                        let [b0, b1, b2, b3] = if B_FLAT {
-                            gfni_fold_octa_b_pair2_flat_c8_registers(
+                        let [b0, b1, b2, b3] = if use_b_jt {
+                            gfni_fold_octa_b_pair2_jt_c8_registers(
                                 $bb.add(*B_WIN_OFF.get_unchecked(w0 - 2)),
                                 $bb.add(*B_WIN_OFF.get_unchecked(w0 - 1)),
                                 w0,
@@ -12349,8 +11827,8 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                 }
             }};
         }
-        macro_rules! fold_a_lo {
-            ($ab:expr, $w0:expr) => {{
+        macro_rules! fold_windows_lo {
+            ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 for l in 0..16usize {
                     _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
@@ -12358,10 +11836,11 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                 let [a0, a1, a2, a3] = gfni_fold_octa_block_pair2_c8_registers($ab.add(w0 * 512), cfold8);
                 (*ra)[w0] = [a0, a1];
                 (*ra)[w0 + 1] = [a2, a3];
+                fold_b_pair!($bb, w0);
             }};
         }
-        macro_rules! fold_a_hi {
-            ($ab:expr, $w0:expr) => {{
+        macro_rules! fold_windows_hi {
+            ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 if w0 + 3 < 31 {
                     for l in 0..16usize {
@@ -12376,19 +11855,6 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                     }
                     (*ra)[w0 + 2] = gfni_fold_octa_block_g0_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                 }
-            }};
-        }
-        macro_rules! fold_windows_lo {
-            ($ab:expr, $bb:expr, $w0:expr) => {{
-                let w0 = $w0;
-                fold_a_lo!($ab, w0);
-                fold_b_pair!($bb, w0);
-            }};
-        }
-        macro_rules! fold_windows_hi {
-            ($ab:expr, $bb:expr, $w0:expr) => {{
-                let w0 = $w0;
-                fold_a_hi!($ab, w0);
                 fold_b_pair!($bb, w0 + 2);
             }};
         }
@@ -12439,18 +11905,16 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
             };
             for lane in 0..8usize {
                 if more {
-                    if INTERLEAVE4 {
-                        fold_a_lo!(ab, 4 * lane);
-                    } else {
-                        fold_windows_lo!(ab, bb, 4 * lane);
-                        if !INTERLEAVE {
-                            fold_windows_hi!(ab, bb, 4 * lane);
-                        }
+                    fold_windows_lo!(ab, bb, 4 * lane);
+                    if !INTERLEAVE {
+                        fold_windows_hi!(ab, bb, 4 * lane);
                     }
                 }
                 let t = &(*tiles)[lane];
                 let a_tile = [t[0], t[1], t[2], t[3]];
                 let c_tile = [t[4], t[5], t[6], t[7]];
+                let [b0, b1, b2, b3] = [t[8], t[9], t[10], t[11]];
+                let [d0, d1, d2, d3] = [t[12], t[13], t[14], t[15]];
                 let (a_out_ptr, b_out_ptr) = outs[lane];
                 let (e, e64) = eqs[lane];
                 let (w_lo, w64_lo, w_hi, w64_hi) = if FAST_CLEAN {
@@ -12484,35 +11948,10 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                 let c2w = ghash_mul_x4_split(c_tile[2], w_hi, w64_hi);
                 let c3w = ghash_mul_x4_split(c_tile[3], w_hi, w64_hi);
 
-                if INTERLEAVE4 && more {
-                    // Prevent LLVM from sinking `a0w..c3w` (36 clmuls) past
-                    // `pure, readonly` `fold_b_pair!`, preserving the 4-way
-                    // sub-ROB split (36 / 50 / 32 / 32 clmuls between calls).
-                    core::arch::asm!(
-                        "/* {0} {1} {2} {3} {4} {5} {6} {7} */",
-                        in(zmm_reg) a0w,
-                        in(zmm_reg) a1w,
-                        in(zmm_reg) a2w,
-                        in(zmm_reg) a3w,
-                        in(zmm_reg) c0w,
-                        in(zmm_reg) c1w,
-                        in(zmm_reg) c2w,
-                        in(zmm_reg) c3w,
-                        options(nostack, preserves_flags),
-                    );
-                    fold_b_pair!(bb, 4 * lane);
-                }
-
-                let t_b = &(*tiles)[lane];
-                let [b0, b1, b2, b3] = [t_b[8], t_b[9], t_b[10], t_b[11]];
-                let [d0, d1, d2, d3] = [t_b[12], t_b[13], t_b[14], t_b[15]];
                 let j = (x_lo / 16) % 4;
                 let group = a_out_ptr.add(124 * (x_lo / 64));
                 let z7 = casc_block::<NT_OUT, B7, A31, FAST_CLEAN>(
-                    if INTERLEAVE4 { [t_b[0], t_b[1], t_b[2], t_b[3]] } else { a_tile },
-                    if INTERLEAVE4 { [t_b[4], t_b[5], t_b[6], t_b[7]] } else { c_tile },
-                    [a0w, a1w, a2w, a3w],
-                    [c0w, c1w, c2w, c3w],
+                    a_tile, c_tile, [a0w, a1w, a2w, a3w], [c0w, c1w, c2w, c3w],
                     [b0, b1, b2, b3], [d0, d1, d2, d3],
                     if A31 { group.add(28 * j) } else { a_out_ptr.add(2 * x_lo) },
                     if B7 { b_out_ptr.add(7 * x_lo / 4) } else { b_out_ptr.add(2 * x_lo) },
@@ -12542,11 +11981,7 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                     }
                 }
                 if INTERLEAVE && more {
-                    if INTERLEAVE4 {
-                        fold_a_hi!(ab, 4 * lane);
-                    } else {
-                        fold_windows_hi!(ab, bb, 4 * lane);
-                    }
+                    fold_windows_hi!(ab, bb, 4 * lane);
                 }
 
                 acc[0].mul_acc2(a1w, b1, c1w, d1);
@@ -12563,9 +11998,6 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
                     _mm512_xor_si512(c2w, c3w),
                     _mm512_xor_si512(d2, d3),
                 );
-                if INTERLEAVE4 && more {
-                    fold_b_pair!(bb, 4 * lane + 2);
-                }
                 acc[4].mul_acc2(a2w, b2, c2w, d2);
                 let e_aw = _mm512_xor_si512(a0w, a2w);
                 let e_b = _mm512_xor_si512(b0, b2);
@@ -12606,6 +12038,361 @@ unsafe fn fold3_octa_blocks_casc_x86_impl<
     target_feature = "gfni",
     target_feature = "vpclmulqdq"
 ))]
+#[repr(C, align(64))]
+struct R345DirectAccBuf {
+    acc_ev: [WideGhashX4; 8],
+    acc_od: [WideGhashX4; 8],
+    acc7: [WideGhashX4; 10],
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[repr(C, align(64))]
+struct R345OctaCtx {
+    buf: *mut core::arch::x86_64::__m512i,
+    acc: *mut R345DirectAccBuf,
+    a7s: *mut core::arch::x86_64::__m512i,
+    eqs: *const F128,
+    cfold8: *const CFoldMats8,
+    b_kappa8: *const OctaBC8Kappa,
+    b_canon: *const F128,
+    b_plan: *const u32,
+    ab: *const u8,
+    bb: *const u8,
+    a_grp_bytes: usize,
+    a_slot_bytes: usize,
+    b_off_bytes: usize,
+    j: usize,
+    use_jt: usize,
+    _pad: usize,
+    w_octa: [u64; 8],
+    a_out: [*mut F128; 8],
+    b_out: [*mut F128; 8],
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn casc_finish_direct(
+    acc_buf: &R345DirectAccBuf,
+    kappa: F128,
+) -> ([F128; 8], [F128; 18]) {
+    use crate::field::gf2_128::x86_64::f128x4_extract;
+    unsafe {
+        let sum8 = |a: &[WideGhashX4; 8]| -> [F128; 8] {
+            let x = f128x4_extract(WideGhashX4::fold4_and_reduce(a[0], a[1], a[2], a[3]));
+            let y = f128x4_extract(WideGhashX4::fold4_and_reduce(a[4], a[5], a[6], a[7]));
+            [x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]
+        };
+        let even = sum8(&acc_buf.acc_ev);
+        let odd = sum8(&acc_buf.acc_od);
+        let msg: [F128; 8] = core::array::from_fn(|k| odd[k] + kappa * even[k]);
+        let z = WideGhashX4::zero();
+        let a7 = &acc_buf.acc7;
+        let q0 = f128x4_extract(WideGhashX4::fold4_and_reduce(a7[0], a7[1], a7[2], a7[3]));
+        let q1 = f128x4_extract(WideGhashX4::fold4_and_reduce(a7[4], a7[5], a7[6], a7[7]));
+        let q2 = f128x4_extract(WideGhashX4::fold4_and_reduce(a7[8], a7[9], z, z));
+        (
+            msg,
+            [
+                q0[0], odd[0], odd[1], odd[4], odd[2], odd[3], odd[5], odd[6], odd[7],
+                q0[1], q0[2], q0[3], q1[2], q1[0], q1[1], q1[3], q2[0], q2[1],
+            ],
+        )
+    }
+}
+
+/// Zero-spill, direct-octet, in-place 8 KiB buffered ASM octa-cascade path
+/// (`NT_OUT=true, B7=true, A31=true, FAST_CLEAN=true`), gated by
+/// `FLOCK_NO_R345_DIRECT_ASM`.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fold3_octa_blocks_casc_direct_asm_impl(
+    a_blk: *const u8,
+    b_blk: *const u8,
+    outs: &[(*mut F128, *mut F128); 8],
+    eq_hi: &[F128; 8],
+    lo_size: usize,
+    cfold8: &CFoldMats8,
+    b_kappa8: &OctaBC8Kappa,
+    wt: &[F128],
+    b_canon: &[F128; 4],
+    kappa6: F128,
+    use_jt: bool,
+    interleave_mode: u8,
+) -> ([F128; 8], [F128; 18]) {
+    crate::realign_frame64!();
+    use crate::field::gf2_128::x86_64::ghash_broadcast_split;
+    use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
+    use core::arch::x86_64::*;
+    debug_assert!(lo_size.is_multiple_of(64));
+    debug_assert_eq!(wt.len(), lo_size);
+    const {
+        assert!(core::mem::size_of::<R345DirectAccBuf>() == 78 * 64);
+        assert!(core::mem::offset_of!(R345DirectAccBuf, acc_ev) == 0);
+        assert!(core::mem::offset_of!(R345DirectAccBuf, acc_od) == 1536);
+        assert!(core::mem::offset_of!(R345DirectAccBuf, acc7) == 3072);
+        assert!(core::mem::offset_of!(R345OctaCtx, buf) == 0);
+        assert!(core::mem::offset_of!(R345OctaCtx, acc) == 8);
+        assert!(core::mem::offset_of!(R345OctaCtx, a7s) == 16);
+        assert!(core::mem::offset_of!(R345OctaCtx, eqs) == 24);
+        assert!(core::mem::offset_of!(R345OctaCtx, cfold8) == 32);
+        assert!(core::mem::offset_of!(R345OctaCtx, b_kappa8) == 40);
+        assert!(core::mem::offset_of!(R345OctaCtx, b_canon) == 48);
+        assert!(core::mem::offset_of!(R345OctaCtx, b_plan) == 56);
+        assert!(core::mem::offset_of!(R345OctaCtx, ab) == 64);
+        assert!(core::mem::offset_of!(R345OctaCtx, bb) == 72);
+        assert!(core::mem::offset_of!(R345OctaCtx, a_grp_bytes) == 80);
+        assert!(core::mem::offset_of!(R345OctaCtx, a_slot_bytes) == 88);
+        assert!(core::mem::offset_of!(R345OctaCtx, b_off_bytes) == 96);
+        assert!(core::mem::offset_of!(R345OctaCtx, j) == 104);
+        assert!(core::mem::offset_of!(R345OctaCtx, use_jt) == 112);
+        assert!(core::mem::offset_of!(R345OctaCtx, w_octa) == 128);
+        assert!(core::mem::offset_of!(R345OctaCtx, a_out) == 192);
+        assert!(core::mem::offset_of!(R345OctaCtx, b_out) == 256);
+    }
+    #[repr(C, align(64))]
+    struct Align64Eqs([[F128; 2]; 8]);
+    unsafe {
+        let mut acc_uninit = core::mem::MaybeUninit::<R345DirectAccBuf>::uninit();
+        let acc_ptr = acc_uninit.as_mut_ptr();
+        core::arch::asm!(
+            "vpxord zmm0, zmm0, zmm0",
+            "mov {cnt}, 39",
+            "2:",
+            "vmovdqa64 [{p}], zmm0",
+            "vmovdqa64 [{p} + 64], zmm0",
+            "add {p}, 128",
+            "dec {cnt}",
+            "jnz 2b",
+            p = inout(reg) acc_ptr.cast::<u8>() => _,
+            cnt = out(reg) _,
+            out("zmm0") _,
+        );
+        let acc_buf = acc_uninit.assume_init_mut();
+        let n_octas = lo_size / 16;
+        if n_octas == 0 {
+            _mm_sfence();
+            return casc_finish_direct(acc_buf, kappa6);
+        }
+
+        let mut buf_uninit = core::mem::MaybeUninit::<[[__m512i; 32]; 4]>::uninit();
+        let buf_ptr = buf_uninit.as_mut_ptr();
+        let mut a7s_uninit = core::mem::MaybeUninit::<[[__m512i; 4]; 8]>::uninit();
+        let a7s_ptr = a7s_uninit.as_mut_ptr();
+        let mut eqs = Align64Eqs([[F128::ZERO; 2]; 8]);
+        for lane in 0..8usize {
+            let (e, e64) = ghash_broadcast_split(eq_hi[lane]);
+            _mm_storeu_si128(eqs.0[lane][0..].as_mut_ptr().cast(), _mm512_castsi512_si128(e));
+            _mm_storeu_si128(eqs.0[lane][1..].as_mut_ptr().cast(), _mm512_castsi512_si128(e64));
+        }
+
+        // Initial fold of octa 0 directly into buf[4][32] in window-major layout,
+        // followed by in-place direct-octet transpose.
+        for p in 0..4usize {
+            for sub in 0..4usize {
+                let w0 = 8 * p + 2 * sub;
+                if w0 < 30 {
+                    if w0 + 2 < 30 {
+                        let pa = a_blk.add((w0 + 2) * 512).cast::<i8>();
+                        for l in 0..4usize {
+                            _mm_prefetch(pa.add(64 * l), _MM_HINT_T0);
+                            _mm_prefetch(pa.add(512 + 64 * l), _MM_HINT_T0);
+                        }
+                    }
+                    let [a0, a1, a2, a3] =
+                        gfni_fold_octa_block_pair2_c8_registers(a_blk.add(w0 * 512), cfold8);
+                    (*buf_ptr)[p][4 * sub] = a0;
+                    (*buf_ptr)[p][4 * sub + 1] = a1;
+                    (*buf_ptr)[p][4 * sub + 2] = a2;
+                    (*buf_ptr)[p][4 * sub + 3] = a3;
+                } else {
+                    let [a0, a1] =
+                        gfni_fold_octa_block_g0_c8_registers(a_blk.add(30 * 512), cfold8);
+                    (*buf_ptr)[p][4 * sub] = a0;
+                    (*buf_ptr)[p][4 * sub + 1] = a1;
+                }
+                if (2..30).contains(&w0) {
+                    if w0 + 2 < 30 {
+                        let pb = b_blk.add(*B_WIN_OFF.get_unchecked(w0)).cast::<i8>();
+                        for l in 0..4usize {
+                            _mm_prefetch(pb.add(64 * l), _MM_HINT_T0);
+                        }
+                    }
+                    let [b0, b1, b2, b3] = if use_jt {
+                        gfni_fold_octa_b_pair2_jt_c8_registers(
+                            b_blk.add(*B_WIN_OFF.get_unchecked(w0 - 2)),
+                            b_blk.add(*B_WIN_OFF.get_unchecked(w0 - 1)),
+                            w0,
+                            cfold8,
+                            b_kappa8,
+                        )
+                    } else {
+                        gfni_fold_octa_b_pair2_c8_registers(
+                            b_blk.add(*B_WIN_OFF.get_unchecked(w0 - 2)),
+                            b_blk.add(*B_WIN_OFF.get_unchecked(w0 - 1)),
+                            w0,
+                            cfold8,
+                            b_kappa8,
+                        )
+                    };
+                    (*buf_ptr)[p][16 + 4 * sub] = b0;
+                    (*buf_ptr)[p][16 + 4 * sub + 1] = b1;
+                    (*buf_ptr)[p][16 + 4 * sub + 2] = b2;
+                    (*buf_ptr)[p][16 + 4 * sub + 3] = b3;
+                }
+            }
+        }
+        core::arch::asm!(
+            "call {tr}",
+            tr = sym flock_r345_transpose_inplace,
+            in("rdi") buf_ptr.cast::<__m512i>(),
+            in("rsi") b_canon.as_ptr(),
+            out("rax") _, out("rcx") _, out("rdx") _,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        );
+
+        let mut ctx = R345OctaCtx {
+            buf: buf_ptr.cast::<__m512i>(),
+            acc: acc_ptr,
+            a7s: a7s_ptr.cast::<__m512i>(),
+            eqs: eqs.0.as_ptr().cast::<F128>(),
+            cfold8: cfold8 as *const CFoldMats8,
+            b_kappa8: b_kappa8 as *const OctaBC8Kappa,
+            b_canon: b_canon.as_ptr(),
+            b_plan: OCTA_B_PAIR_PLAN.0.as_ptr().cast::<u32>(),
+            ab: core::ptr::null(),
+            bb: core::ptr::null(),
+            a_grp_bytes: 0,
+            a_slot_bytes: 0,
+            b_off_bytes: 0,
+            j: 0,
+            use_jt: usize::from(use_jt),
+            _pad: 0,
+            w_octa: [0u64; 8],
+            a_out: core::array::from_fn(|l| outs[l].0),
+            b_out: core::array::from_fn(|l| outs[l].1),
+        };
+        let wt_ptr = wt.as_ptr();
+        let start_octa = if interleave_mode == 3 && use_jt && n_octas > 1 {
+            ctx.ab = a_blk.add(A_OCTA_BYTES);
+            ctx.bb = b_blk.add(B_OCTA_BYTES);
+            core::arch::asm!(
+                "call {k}",
+                k = sym flock_r345_octa_loop_v4,
+                inout("rdi") (&mut ctx as *mut R345OctaCtx) => _,
+                inout("rsi") wt_ptr => _,
+                inout("rdx") (n_octas - 1) => _,
+                out("rax") _, out("rcx") _,
+                out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+            );
+            n_octas - 1
+        } else {
+            0
+        };
+        for octa in start_octa..n_octas {
+            let x_lo = octa * 16;
+            let j = octa & 3;
+            let more = octa + 1 < n_octas;
+            ctx.ab = if more { a_blk.add((octa + 1) * A_OCTA_BYTES) } else { core::ptr::null() };
+            ctx.bb = if more { b_blk.add((octa + 1) * B_OCTA_BYTES) } else { core::ptr::null() };
+            ctx.a_grp_bytes = 1984 * (x_lo / 64);
+            ctx.a_slot_bytes = 448 * j;
+            ctx.b_off_bytes = 28 * x_lo;
+            ctx.j = j;
+            let w_octa = _mm512_shuffle_i64x2::<0x88>(
+                _mm512_loadu_si512(wt_ptr.add(x_lo).cast::<__m512i>()),
+                _mm512_loadu_si512(wt_ptr.add(x_lo + 8).cast::<__m512i>()),
+            );
+            _mm512_store_si512(ctx.w_octa.as_mut_ptr().cast::<__m512i>(), w_octa);
+            match interleave_mode {
+                2 | 3 => {
+                    core::arch::asm!(
+                        "call {step}",
+                        step = sym flock_r345_octa_step_nt_interleaved_v2,
+                        inout("rdi") (&ctx as *const R345OctaCtx) => _,
+                        out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _,
+                        out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                    );
+                }
+                _ => {
+                    core::arch::asm!(
+                        "call {step}",
+                        step = sym flock_r345_octa_step_nt,
+                        inout("rdi") (&ctx as *const R345OctaCtx) => _,
+                        out("rax") _, out("rcx") _, out("rdx") _, out("rsi") _,
+                        out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                    );
+                }
+            }
+        }
+        _mm_sfence();
+        casc_finish_direct(acc_buf, kappa6)
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni",
+    target_feature = "vpclmulqdq"
+))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni,vpclmulqdq")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bool, const A31: bool>(
@@ -12623,7 +12410,6 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
     static USE_B_PAIR2: crate::KFlag = crate::KFlag(true);
     static USE_INTERLEAVE: crate::KFlag = crate::KFlag(true);
     static USE_CLEAN_FAST: crate::KFlag = crate::KFlag(true);
-    static USE_INTERLEAVE4: crate::KFlag = crate::KFlag(false);
     unsafe {
         if *USE_B_PAIR2 {
             if *USE_INTERLEAVE {
@@ -12636,33 +12422,38 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                         .step_by(8)
                         .all(|g| wt[g] == wt[g + 1] && wt[g + 2] == wt[g + 3]);
                 if can_fast {
-                    let b_flat = r345_b_pair2_flat_enabled();
-                    match (*USE_INTERLEAVE4, b_flat) {
-                        (true, true) => fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, true, true, true>(
+                    if NT_OUT && B7 && A31 && r345_direct_asm_enabled() {
+                        fold3_octa_blocks_casc_direct_asm_impl(
+                            a_blk,
+                            b_blk,
+                            outs,
+                            eq_hi,
+                            lo_size,
+                            cfold8,
+                            b_kappa8,
+                            wt,
+                            b_canon,
+                            kappa6,
+                            r345_b_pair2_jt_enabled(),
+                            r345_interleave_mode(),
+                        )
+                    } else {
+                        fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, true>(
                             a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
-                        ),
-                        (true, false) => fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, true, true, false>(
-                            a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
-                        ),
-                        (false, true) => fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, true, false, true>(
-                            a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
-                        ),
-                        (false, false) => fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, true, false, false>(
-                            a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
-                        ),
+                        )
                     }
                 } else {
-                    fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, false, false, false>(
+                    fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, true, false>(
                         a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
                     )
                 }
             } else {
-                fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, false, false, false, false>(
+                fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, true, false, false>(
                     a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
                 )
             }
         } else {
-            fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, false, false, false, false, false>(
+            fold3_octa_blocks_casc_x86_impl::<NT_OUT, B7, A31, false, false, false>(
                 a_blk, b_blk, outs, eq_hi, lo_size, cfold8, b_kappa8, wt, b_canon, kappa6,
             )
         }
@@ -12776,17 +12567,6 @@ mod octa_casc_tests {
                         assert_eq!(f128x4_extract(pair[1]), f128x4_extract(w0_ref[1]), "b_pair2 w0_hi case={case} t={t} w0={w0}");
                         assert_eq!(f128x4_extract(pair[2]), f128x4_extract(w1_ref[0]), "b_pair2 w1_lo case={case} t={t} w0={w0}");
                         assert_eq!(f128x4_extract(pair[3]), f128x4_extract(w1_ref[1]), "b_pair2 w1_hi case={case} t={t} w0={w0}");
-                        let pair_flat = gfni_fold_octa_b_pair2_flat_c8_registers(
-                            blk_b.as_ptr().add(o0),
-                            blk_b.as_ptr().add(o1),
-                            w0,
-                            &cfold8,
-                            &b_kappa8,
-                        );
-                        assert_eq!(f128x4_extract(pair_flat[0]), f128x4_extract(w0_ref[0]), "b_pair2_flat w0_lo case={case} t={t} w0={w0}");
-                        assert_eq!(f128x4_extract(pair_flat[1]), f128x4_extract(w0_ref[1]), "b_pair2_flat w0_hi case={case} t={t} w0={w0}");
-                        assert_eq!(f128x4_extract(pair_flat[2]), f128x4_extract(w1_ref[0]), "b_pair2_flat w1_lo case={case} t={t} w0={w0}");
-                        assert_eq!(f128x4_extract(pair_flat[3]), f128x4_extract(w1_ref[1]), "b_pair2_flat w1_hi case={case} t={t} w0={w0}");
                     }
                 }
             }
@@ -12818,13 +12598,13 @@ mod octa_casc_tests {
                     std::array::from_fn(|lane| (got_a[lane].as_mut_ptr(), got_b[lane].as_mut_ptr()));
                 let got = unsafe {
                     match mode {
-                        0 => fold3_octa_blocks_casc_x86_impl::<false, true, true, false, false, false, false, false>(
+                        0 => fold3_octa_blocks_casc_x86_impl::<false, true, true, false, false, false>(
                             blk_a.as_ptr(), blk_b.as_ptr(), &outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt, &b_canon, kappa6,
                         ),
-                        1 => fold3_octa_blocks_casc_x86_impl::<false, true, true, true, false, false, false, false>(
+                        1 => fold3_octa_blocks_casc_x86_impl::<false, true, true, true, false, false>(
                             blk_a.as_ptr(), blk_b.as_ptr(), &outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt, &b_canon, kappa6,
                         ),
-                        _ => fold3_octa_blocks_casc_x86_impl::<false, true, true, true, true, false, false, false>(
+                        _ => fold3_octa_blocks_casc_x86_impl::<false, true, true, true, true, false>(
                             blk_a.as_ptr(), blk_b.as_ptr(), &outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt, &b_canon, kappa6,
                         ),
                     }
@@ -12868,42 +12648,143 @@ mod octa_casc_tests {
                 (fast_a[l].as_mut_ptr().add(fa_off[l]), fast_b[l].as_mut_ptr().add(fb_off[l]))
             });
             let want_pair = unsafe {
-                fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, false, false, false>(
+                fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, false>(
                     blk_a.as_ptr(), blk_b.as_ptr(), &ref_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
                 )
             };
-            for (il4, b_flat) in [(false, false), (true, false), (true, true)] {
-                for l in 0..8 {
-                    fast_a[l].fill(F128::ZERO);
-                    fast_b[l].fill(F128::ZERO);
-                }
-                let got_pair = unsafe {
-                    match (il4, b_flat) {
-                        (true, true) => fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, true, true, true>(
-                            blk_a.as_ptr(), blk_b.as_ptr(), &fast_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
-                        ),
-                        (true, false) => fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, true, true, false>(
-                            blk_a.as_ptr(), blk_b.as_ptr(), &fast_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
-                        ),
-                        _ => fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, true, false, false>(
-                            blk_a.as_ptr(), blk_b.as_ptr(), &fast_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
-                        ),
+            let got_pair = unsafe {
+                fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, true>(
+                    blk_a.as_ptr(), blk_b.as_ptr(), &fast_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
+                )
+            };
+            for l in 0..8 {
+                assert_eq!(
+                    fast_a[l][fa_off[l]..fa_off[l] + alen],
+                    ref_a[l][ra_off[l]..ra_off[l] + alen],
+                    "fast_clean a_out case={case} lane={l}"
+                );
+                assert_eq!(
+                    fast_b[l][fb_off[l]..fb_off[l] + blen],
+                    ref_b[l][rb_off[l]..rb_off[l] + blen],
+                    "fast_clean b_out case={case} lane={l}"
+                );
+            }
+            assert_eq!(got_pair.0, want_pair.0, "fast_clean sums case={case}");
+            assert_eq!(got_pair.1, want_pair.1, "fast_clean la7 case={case}");
+        }
+    }
+
+    #[test]
+    fn r345_b_pair2_jt_matches_b25_and_pair2() {
+        use crate::field::gf2_128::x86_64::f128x4_extract;
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut field = || F128::new(next(&mut s), next(&mut s));
+        let data: Vec<F128> = (0..2048).map(|_| field()).collect();
+        let coeffs: [F128; 4] = std::array::from_fn(|_| field());
+        let rho3 = field();
+        let cfold8 = build_cfold_mats8(&data, coeffs, rho3);
+        let b_kappa8 = OctaBC8Kappa::new(&cfold8);
+        for trial in 0..4usize {
+            let mut blk_b = vec![0u8; B_OCTA_BYTES + 64];
+            for b in &mut blk_b {
+                *b = next(&mut s) as u8;
+            }
+            for w0 in (2..30).step_by(2) {
+                let o0 = B_WIN_OFF[w0 - 2];
+                let o1 = B_WIN_OFF[w0 - 1];
+                unsafe {
+                    let p0 = blk_b.as_ptr().add(o0);
+                    let p1 = blk_b.as_ptr().add(o1);
+                    let w0_ref = gfni_fold_octa_b25_c8_registers(p0, w0, &cfold8, &b_kappa8);
+                    let w1_ref = gfni_fold_octa_b25_c8_registers(p1, w0 + 1, &cfold8, &b_kappa8);
+                    let legacy = gfni_fold_octa_b_pair2_c8_registers(p0, p1, w0, &cfold8, &b_kappa8);
+                    let jt = gfni_fold_octa_b_pair2_jt_c8_registers(p0, p1, w0, &cfold8, &b_kappa8);
+                    for i in 0..4 {
+                        assert_eq!(f128x4_extract(jt[i]), f128x4_extract(legacy[i]), "jt vs legacy trial={trial} w0={w0} i={i}");
                     }
-                };
-                for l in 0..8 {
-                    assert_eq!(
-                        fast_a[l][fa_off[l]..fa_off[l] + alen],
-                        ref_a[l][ra_off[l]..ra_off[l] + alen],
-                        "fast_clean il4={il4} b_flat={b_flat} a_out case={case} lane={l}"
-                    );
-                    assert_eq!(
-                        fast_b[l][fb_off[l]..fb_off[l] + blen],
-                        ref_b[l][rb_off[l]..rb_off[l] + blen],
-                        "fast_clean il4={il4} b_flat={b_flat} b_out case={case} lane={l}"
-                    );
+                    assert_eq!(f128x4_extract(jt[0]), f128x4_extract(w0_ref[0]), "jt vs b25 w0_lo trial={trial} w0={w0}");
+                    assert_eq!(f128x4_extract(jt[1]), f128x4_extract(w0_ref[1]), "jt vs b25 w0_hi trial={trial} w0={w0}");
+                    assert_eq!(f128x4_extract(jt[2]), f128x4_extract(w1_ref[0]), "jt vs b25 w1_lo trial={trial} w0={w0}");
+                    assert_eq!(f128x4_extract(jt[3]), f128x4_extract(w1_ref[1]), "jt vs b25 w1_hi trial={trial} w0={w0}");
                 }
-                assert_eq!(got_pair.0, want_pair.0, "fast_clean il4={il4} b_flat={b_flat} sums case={case}");
-                assert_eq!(got_pair.1, want_pair.1, "fast_clean il4={il4} b_flat={b_flat} la7 case={case}");
+            }
+        }
+    }
+
+    #[test]
+    fn r345_direct_asm_matches_reference() {
+        let mut s = 0xd1b5_4a32_d192_ed03u64;
+        let x64 = F128::new(0, 1);
+        for (case, lo) in [64usize, 128, 256, 512].into_iter().enumerate() {
+            let comps = lo / 16;
+            let mut field = || F128::new(next(&mut s), next(&mut s));
+            let data: Vec<F128> = (0..2048).map(|_| field()).collect();
+            let coeffs: [F128; 4] = std::array::from_fn(|_| field());
+            let cfold8 = build_cfold_mats8(&data, coeffs, field());
+            let b_kappa8 = OctaBC8Kappa::new(&cfold8);
+            let b_canon: [F128; 4] = std::array::from_fn(|_| field());
+            let eq_hi: [F128; 8] = std::array::from_fn(|_| field());
+            let kappa6 = field();
+            let mut wt_pair = vec![F128::ZERO; lo];
+            for g in 0..lo / 8 {
+                let w0 = field();
+                let w1 = field();
+                for k in 0..4 {
+                    let w = if k < 2 { w0 } else { w1 };
+                    wt_pair[8 * g + k] = w;
+                    wt_pair[8 * g + 4 + k] = w * x64;
+                }
+            }
+            let mut blk_a = vec![0u8; comps * A_OCTA_BYTES + 4096];
+            let mut blk_b = vec![0u8; comps * B_OCTA_BYTES + 4096];
+            for b in &mut blk_a { *b = next(&mut s) as u8; }
+            for b in &mut blk_b { *b = next(&mut s) as u8; }
+            let (alen, blen) = (31 * lo / 16, 7 * lo / 4);
+            let align_off = |v: &Vec<F128>| {
+                let rem = (v.as_ptr() as usize) & 63;
+                if rem == 0 { 0 } else { (64 - rem) / 16 }
+            };
+            let mut ref_a = vec![vec![F128::ZERO; alen + 4]; 8];
+            let mut ref_b = vec![vec![F128::ZERO; blen + 4]; 8];
+            let ra_off: [usize; 8] = std::array::from_fn(|l| align_off(&ref_a[l]));
+            let rb_off: [usize; 8] = std::array::from_fn(|l| align_off(&ref_b[l]));
+            let ref_outs: [(*mut F128, *mut F128); 8] = std::array::from_fn(|l| unsafe {
+                (ref_a[l].as_mut_ptr().add(ra_off[l]), ref_b[l].as_mut_ptr().add(rb_off[l]))
+            });
+            let want = unsafe {
+                fold3_octa_blocks_casc_x86_impl::<true, true, true, true, true, false>(
+                    blk_a.as_ptr(), blk_b.as_ptr(), &ref_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6,
+                )
+            };
+            for ilv_mode in [2u8, 1u8, 0u8] {
+                for use_jt in [true, false] {
+                    let mut got_a = vec![vec![F128::ZERO; alen + 4]; 8];
+                    let mut got_b = vec![vec![F128::ZERO; blen + 4]; 8];
+                    let ga_off: [usize; 8] = std::array::from_fn(|l| align_off(&got_a[l]));
+                    let gb_off: [usize; 8] = std::array::from_fn(|l| align_off(&got_b[l]));
+                    let got_outs: [(*mut F128, *mut F128); 8] = std::array::from_fn(|l| unsafe {
+                        (got_a[l].as_mut_ptr().add(ga_off[l]), got_b[l].as_mut_ptr().add(gb_off[l]))
+                    });
+                    let got = unsafe {
+                        fold3_octa_blocks_casc_direct_asm_impl(
+                            blk_a.as_ptr(), blk_b.as_ptr(), &got_outs, &eq_hi, lo, &cfold8, &b_kappa8, &wt_pair, &b_canon, kappa6, use_jt, ilv_mode,
+                        )
+                    };
+                    for l in 0..8 {
+                        assert_eq!(
+                            got_a[l][ga_off[l]..ga_off[l] + alen],
+                            ref_a[l][ra_off[l]..ra_off[l] + alen],
+                            "direct_asm a_out case={case} ilv={ilv_mode} use_jt={use_jt} lane={l}"
+                        );
+                        assert_eq!(
+                            got_b[l][gb_off[l]..gb_off[l] + blen],
+                            ref_b[l][rb_off[l]..rb_off[l] + blen],
+                            "direct_asm b_out case={case} ilv={ilv_mode} use_jt={use_jt} lane={l}"
+                        );
+                    }
+                    assert_eq!(got.0, want.0, "direct_asm sums case={case} ilv={ilv_mode} use_jt={use_jt}");
+                    assert_eq!(got.1, want.1, "direct_asm la7 case={case} ilv={ilv_mode} use_jt={use_jt}");
+                }
             }
         }
     }
@@ -13148,6 +13029,17 @@ mod r4_canonical_pair_tests {
             assert_eq!(r1, r0, "in-place split<false> != out-of-place lo={lo}");
             assert_eq!(r2, r0, "in-place split<true> != split<false> lo={lo}");
             assert_eq!(r3, r0, "in-place fast_b7_nt != split<false> lo={lo}");
+            #[cfg(target_os = "linux")]
+            {
+                let mut a_buf = a_src.clone();
+                let mut b_buf = b_src.clone();
+                let s_asm = unsafe {
+                    fold3_oct_and_message_lookahead_wtab_x86_direct_asm::<false>(
+                        a_buf.as_ptr(), b_buf.as_ptr(), a_buf.as_mut_ptr(), b_buf.as_mut_ptr(), rho, lo, &wt, &kc,
+                    )
+                };
+                assert_eq!((s_asm, a_buf[..2 * lo].to_vec(), b_buf[..2 * lo].to_vec()), r0, "in-place direct_asm != ref lo={lo}");
+            }
 
             // Also verify 64B-aligned NT_OUT=true path and b7_unpack_fast directly.
             #[repr(C, align(64))]
@@ -13170,6 +13062,21 @@ mod r4_canonical_pair_tests {
             for i in 0..lo / 2 {
                 assert_eq!(ao_fast[i].0, ao_ref[i].0, "NT fast_b7_nt a_out mismatch lo={lo} i={i}");
                 assert_eq!(bo_fast[i].0, bo_ref[i].0, "NT fast_b7_nt b_out mismatch lo={lo} i={i}");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let mut ao_asm = vec![F128x4([F128::ZERO; 4]); lo / 2];
+                let mut bo_asm = vec![F128x4([F128::ZERO; 4]); lo / 2];
+                let s_asm = unsafe {
+                    fold3_oct_and_message_lookahead_wtab_x86_direct_asm::<true>(
+                        a_src.as_ptr(), b_src.as_ptr(), ao_asm.as_mut_ptr().cast(), bo_asm.as_mut_ptr().cast(), rho, lo, &wt, &kc,
+                    )
+                };
+                assert_eq!(s_asm, s_ref, "NT direct_asm sums mismatch lo={lo}");
+                for i in 0..lo / 2 {
+                    assert_eq!(ao_asm[i].0, ao_ref[i].0, "NT direct_asm a_out mismatch lo={lo} i={i}");
+                    assert_eq!(bo_asm[i].0, bo_ref[i].0, "NT direct_asm b_out mismatch lo={lo} i={i}");
+                }
             }
             unsafe {
                 let bc = |t: F128| {
@@ -13367,6 +13274,8 @@ mod r4_canonical_pair_tests {
                 let mut bo1 = vec![F128::ZERO; 2 * lo + 4];
                 let mut ao2 = vec![F128::ZERO; 2 * lo + 4];
                 let mut bo2 = vec![F128::ZERO; 2 * lo + 4];
+                let mut ao3 = vec![F128::ZERO; 2 * lo + 4];
+                let mut bo3 = vec![F128::ZERO; 2 * lo + 4];
                 let align_off = |v: &Vec<F128>| {
                     let rem = (v.as_ptr() as usize) & 63;
                     if rem == 0 { 0 } else { (64 - rem) / 16 }
@@ -13374,50 +13283,64 @@ mod r4_canonical_pair_tests {
                 let (o0a, o0b) = (align_off(&ao0), align_off(&bo0));
                 let (o1a, o1b) = (align_off(&ao1), align_off(&bo1));
                 let (o2a, o2b) = (align_off(&ao2), align_off(&bo2));
+                let (o3a, o3b) = (align_off(&ao3), align_off(&bo3));
                 let mut la0 = [F128::ZERO; 18];
                 let mut la1 = [F128::ZERO; 18];
                 let mut la2 = [F128::ZERO; 18];
-                let (s0, s1, s2) = unsafe {
+                let mut la3 = [F128::ZERO; 18];
+                let (s0, s1, s2, s3) = unsafe {
                     if casc {
                         (
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                false, true, false, true, false, false,
+                                false, true, false, true, false, false, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao0.as_mut_ptr().add(o0a), bo0.as_mut_ptr().add(o0b),
                                 ra, rb, lo, &wt, &mut la0, kappa,
                             ),
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                false, true, false, true, true, false,
+                                false, true, false, true, true, false, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao1.as_mut_ptr().add(o1a), bo1.as_mut_ptr().add(o1b),
                                 ra, rb, lo, &wt, &mut la1, kappa,
                             ),
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                true, true, false, true, true, true,
+                                true, true, false, true, true, true, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao2.as_mut_ptr().add(o2a), bo2.as_mut_ptr().add(o2b),
                                 ra, rb, lo, &wt, &mut la2, kappa,
+                            ),
+                            fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
+                                true, true, false, true, true, true, true,
+                            >(
+                                a_in.as_ptr(), b_in.as_ptr(), ao3.as_mut_ptr().add(o3a), bo3.as_mut_ptr().add(o3b),
+                                ra, rb, lo, &wt, &mut la3, kappa,
                             ),
                         )
                     } else {
                         (
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                false, true, true, false, false, false,
+                                false, true, true, false, false, false, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao0.as_mut_ptr().add(o0a), bo0.as_mut_ptr().add(o0b),
                                 ra, rb, lo, &wt, &mut la0, kappa,
                             ),
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                false, true, true, false, true, false,
+                                false, true, true, false, true, false, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao1.as_mut_ptr().add(o1a), bo1.as_mut_ptr().add(o1b),
                                 ra, rb, lo, &wt, &mut la1, kappa,
                             ),
                             fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
-                                true, true, true, false, true, true,
+                                true, true, true, false, true, true, false,
                             >(
                                 a_in.as_ptr(), b_in.as_ptr(), ao2.as_mut_ptr().add(o2a), bo2.as_mut_ptr().add(o2b),
                                 ra, rb, lo, &wt, &mut la2, kappa,
+                            ),
+                            fold2_and_message_lookahead_defer_wtab_casc_x86_impl::<
+                                true, true, true, false, true, true, true,
+                            >(
+                                a_in.as_ptr(), b_in.as_ptr(), ao3.as_mut_ptr().add(o3a), bo3.as_mut_ptr().add(o3b),
+                                ra, rb, lo, &wt, &mut la3, kappa,
                             ),
                         )
                     }
@@ -13430,7 +13353,12 @@ mod r4_canonical_pair_tests {
                 assert_eq!(
                     (s2, la2, &ao2[o2a..o2a + 2 * lo], &bo2[o2b..o2b + 2 * lo]),
                     (s0, la0, &ao0[o0a..o0a + 2 * lo], &bo0[o0b..o0b + 2 * lo]),
-                    "tail_lv2 kstar_nt mismatch lo={lo} casc={casc}"
+                    "tail_lv2 kstar_nt_nogfni mismatch lo={lo} casc={casc}"
+                );
+                assert_eq!(
+                    (s3, la3, &ao3[o3a..o3a + 2 * lo], &bo3[o3b..o3b + 2 * lo]),
+                    (s0, la0, &ao0[o0a..o0a + 2 * lo], &bo0[o0b..o0b + 2 * lo]),
+                    "tail_lv2 kstar_nt_gfni mismatch lo={lo} casc={casc}"
                 );
             }
         }
