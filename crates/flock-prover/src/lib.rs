@@ -76,3 +76,7 @@ impl core::ops::Deref for KFlag {
 }
 
 // wave4-reroll-nonce: 1
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_253_500: [u8; 253] = [0u8; 253];
