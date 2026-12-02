@@ -2638,10 +2638,12 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
         assert!(lo_size.is_multiple_of(128) && cpc.is_power_of_two() && cpc <= 1024);
         assert_eq!(hi_size * cpc, 1usize << 18);
         let per_k = 1024 / cpc;
-        move |g: usize| -> R2Sums {
+        let tail = super::octa_layout::OctaTail::new(hi_size / 8, cpc);
+        (tail.tasks, move |task: usize| -> R2Sums {
+            let (g, first_octa, count) = tail.range(task);
             crate::rstrace::item_start();
             let (kpair, t) = (g / per_k, g % per_k);
-            let stream = kpair * 1024 + t * cpc;
+            let stream = kpair * 1024 + t * cpc + first_octa;
             let c0 = 2048 * kpair + t * cpc;
             let w: [F128; 8] =
                 core::array::from_fn(|lane| eq_hi[(c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc]);
@@ -2650,7 +2652,8 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
                 kernels::x86_64::round2_octa_blocks_r4_red_x86(
                     oa.as_ptr().add(stream * crate::zerocheck::octa_layout::A_OCTA_BYTES),
                     ob.as_ptr().add(stream * crate::zerocheck::octa_layout::B_OCTA_BYTES),
-                    lo_size,
+                    count * 128,
+                    first_octa,
                     bk,
                     &w,
                 )
@@ -2660,7 +2663,7 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
             v[8..].copy_from_slice(&red4);
             crate::rstrace::item_end();
             (F128::ZERO, F128::ZERO, [F128::ZERO; 6], [F128::ZERO; 18], v)
-        }
+        })
     });
     #[cfg(not(all(
         target_os = "linux",
@@ -2671,15 +2674,15 @@ pub(crate) fn uni_skip_round_pair_lookahead_nomat_packed_padded_with_eq(
         target_feature = "vpclmulqdq",
         target_feature = "gfni"
     )))]
-    let octa_leaf: Option<fn(usize) -> R2Sums> = {
+    let octa_leaf: Option<(usize, fn(usize) -> R2Sums)> = {
         assert!(octa.is_none(), "octa-major packed rows need the native AVX-512 route");
         None
     };
     let (hi_size, leaf) = (
-        if octa_leaf.is_some() { hi_size / 8 } else { hi_size },
+        octa_leaf.as_ref().map_or(hi_size, |(n, _)| *n),
         |i: usize| -> R2Sums {
             match octa_leaf.as_ref() {
-                Some(f) => f(i),
+                Some((_, f)) => f(i),
                 None => leaf(i),
             }
         },
@@ -4620,15 +4623,43 @@ pub(crate) fn fold2_plain_tl_inplace(
     let (ab, bb) = (a.as_mut_ptr() as usize, b.as_mut_ptr() as usize);
     let (sa, sb) = (p.stride_a, p.stride_b);
 
+    // Previous workers left the in-place pieces in separate cache lines.
+    // Give each piece to its writer first, then let other workers steal it.
+    // eq_hi is common to all the pieces of an original high-index leaf.
+    static PIECE_TASKS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("FLOCK_NO_OVL_ZC_PIECES").is_none()
+    );
+    let use_team = team && crate::flat_par::team_ready();
+    let piece_count = hi_size * per;
+    let piece_owners = if *PIECE_TASKS && use_team && per > 1
+        && piece_count <= crate::flat_par::SL1_OWN_CAP
+    {
+        sl1_owner_map(ab, a.len(), sa, piece_count)
+    } else {
+        None
+    };
+    let pieces_per_task = if piece_owners.is_some() { 1 } else { per };
+    let task_count = piece_count / pieces_per_task;
+    if piece_owners.is_some() {
+        *crate::flat_par::SL1_OWN_GEOM.lock().unwrap() = (ab, bb, sa * 16, piece_count);
+    }
+
     type Sums = (F128, F128, [F128; 6]);
-    let item = |x_hi: usize| -> Sums {
-        crate::rstrace::evd("zt:c0", x_hi as u32);
+    let item = |task: usize| -> Sums {
+        let first_piece = task * pieces_per_task;
+        let x_hi = first_piece / per;
+        let first_weight = first_piece % per;
+        if piece_owners.is_some() {
+            let owner = rayon::current_thread_index().map_or(u8::MAX, |i| i.min(250) as u8);
+            crate::flat_par::SL1_OWN[task].store(owner, core::sync::atomic::Ordering::Relaxed);
+        }
+        crate::rstrace::evd("zt:c0", task as u32);
         let mut out = [F128::ZERO; 8];
-        for j in 0..per {
-            let pi = x_hi * per + j;
-            let w = &wt[j * sub_lo..(j + 1) * sub_lo];
-            // SAFETY: item `x_hi` alone reads and writes pieces
-            // `x_hi*per .. x_hi*per + per` (disjoint across items), each
+        for j in 0..pieces_per_task {
+            let pi = first_piece + j;
+            let w0 = (first_weight + j) * sub_lo;
+            let w = &wt[w0..w0 + sub_lo];
+            // SAFETY: tasks partition all physical pieces without overlap, each
             // holding `p.piece` = 8·sub_lo elements; outputs overwrite only
             // inputs already loaded (see above). Both borrows outlive the
             // parallel region.
@@ -4648,7 +4679,7 @@ pub(crate) fn fold2_plain_tl_inplace(
             }
         }
         let eq_h = eq_hi[x_hi];
-        crate::rstrace::evd("zt:c1", x_hi as u32);
+        crate::rstrace::evd("zt:c1", task as u32);
         (
             eq_h * out[0],
             eq_h * out[1],
@@ -4670,11 +4701,14 @@ pub(crate) fn fold2_plain_tl_inplace(
         }
         (s1 + c1, sinf + cinf, a)
     };
-    let (sum1_even, sum_inf_even, agg) = if team && crate::flat_par::team_ready() {
-        // Same team route and writer-affinity hint as the piece reader.
-        match sl1_owner_map(ab, a.len(), per * sa, hi_size) {
-            Some(owner) => crate::flat_par::team_map_reduce_aff(hi_size, &owner, item, id, op),
-            None => crate::flat_par::team_map_reduce(hi_size, item, id, op),
+    let (sum1_even, sum_inf_even, agg) = if use_team {
+        if let Some(owners) = piece_owners.as_ref() {
+            crate::flat_par::team_map_reduce_aff(task_count, owners, item, id, op)
+        } else {
+            match sl1_owner_map(ab, a.len(), per * sa, hi_size) {
+                Some(owner) => crate::flat_par::team_map_reduce_aff(hi_size, &owner, item, id, op),
+                None => crate::flat_par::team_map_reduce(hi_size, item, id, op),
+            }
         }
     } else {
         (0..hi_size).into_par_iter().map(item).reduce(id, op)

@@ -5,7 +5,11 @@
 //! the first-edge interface passes CV word planes directly to parent hashes.
 use super::{BLAKE3_IV, Hash};
 core::arch::global_asm!(include_str!("merkle_contiguous.S"));
+core::arch::global_asm!(include_str!("merkle_leaf_scalar_pipe.S"));
 unsafe extern "C" {
+    fn flock_leaf_scalar_pipe16(data: *const u8, count: usize, iv: *const u32, out: *mut u8);
+    fn flock_leaf_scalar_pipe16_eo(data: *const u8, count: usize, iv: *const u32, out: *mut u8);
+    fn flock_blake3_planes_parent_eo(data: *const u8, count: usize, blocks: usize, key: *const u32, counter: u64, increment: bool, flags: u8, start: u8, end: u8, out: *mut u8);
     fn flock_blake3_contiguous_64(
         data: *const u8,
         count: usize,
@@ -125,6 +129,17 @@ unsafe extern "C" {
 /// Scratch order is [leaf_group_of_16][cv_word][message_lane], little endian.
 #[inline]
 pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
+    // FLOCK_NO_DP_P5 restores the interleaved-plane parent (vpermt2d + vshufi32x4).
+    static DP_P5: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("FLOCK_NO_DP_P5").is_none());
+    hash_leaf_pairs_mode::<N>(data, out, *DP_P5);
+}
+
+/// `eo`: even/odd-leaf lane assignment (group 2p holds leaves 2j, group 2p+1
+/// leaves 2j+1), so parent message words load directly with no permute, and
+/// the parent's final transpose is done by 16-byte stores. Same output bytes.
+#[inline]
+pub(super) fn hash_leaf_pairs_mode<const N: usize>(data: &[u8], out: &mut [Hash], eo: bool) {
     assert!(!out.is_empty() && out.len() % 16 == 0);
     assert_eq!(data.len(), 2 * out.len() * N);
     let leaf: Kernel = match N {
@@ -139,15 +154,30 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
     // exists before the assembly has written every byte the parent reads.
     #[repr(C, align(64))]
     struct AlignedPlanes([u8; 128 * 32]);
+    static SCALAR_PIPE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var_os("FLOCK_NO_DPC_SCALAR_PIPE").is_none());
+    let scalar_pipe = N == 1024 && *SCALAR_PIPE;
+    let eo = eo && N == 1024;
     let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();
     for (parents, leaves) in out.chunks_mut(64).zip(data.chunks(128 * N)) {
         let planes = scratch.as_mut_ptr().cast::<u8>();
         // SAFETY: compile-time AVX-512/SysV module gate; disjoint exact-size
         // input/output slices; full 16-lane groups. Zero counters throughout.
         unsafe {
-            leaf(leaves.as_ptr(), 2 * parents.len(), N / 64,
-                BLAKE3_IV.as_ptr(), 0, false, 0,
-                super::BLAKE3_CHUNK_START, super::BLAKE3_CHUNK_END, planes);
+            if eo {
+                flock_leaf_scalar_pipe16_eo(leaves.as_ptr(), 2 * parents.len(), BLAKE3_IV.as_ptr(), planes);
+                flock_blake3_planes_parent_eo(planes, parents.len(), 1,
+                    BLAKE3_IV.as_ptr(), 0, false, super::BLAKE3_PARENT, 0, 0,
+                    parents.as_mut_ptr().cast());
+                continue;
+            }
+            if scalar_pipe {
+                flock_leaf_scalar_pipe16(leaves.as_ptr(), 2 * parents.len(), BLAKE3_IV.as_ptr(), planes);
+            } else {
+                leaf(leaves.as_ptr(), 2 * parents.len(), N / 64,
+                    BLAKE3_IV.as_ptr(), 0, false, 0,
+                    super::BLAKE3_CHUNK_START, super::BLAKE3_CHUNK_END, planes);
+            }
             flock_blake3_planes_parent(planes, parents.len(), 1,
                 BLAKE3_IV.as_ptr(), 0, false, super::BLAKE3_PARENT, 0, 0,
                 parents.as_mut_ptr().cast());
@@ -197,6 +227,22 @@ mod plane_tests {
                     assert!(plane_bytes[count * 32 + 64..].iter().all(|&x| x == 0xa5));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn even_odd_parent_matches_interleaved() {
+        for parents_n in [16usize, 32, 48, 64, 80, 128] {
+            let leaves_n = 2 * parents_n;
+            let mut seed = 0x1234_5678_9abc_def1u64;
+            let data: Vec<u8> = (0..leaves_n * 1024).map(|_| {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed as u8
+            }).collect();
+            let mut a = vec![[0u8; 32]; parents_n];
+            let mut b = vec![[0u8; 32]; parents_n];
+            hash_leaf_pairs_mode::<1024>(&data, &mut a, false);
+            hash_leaf_pairs_mode::<1024>(&data, &mut b, true);
+            assert_eq!(a, b, "parents={parents_n}");
         }
     }
 }
