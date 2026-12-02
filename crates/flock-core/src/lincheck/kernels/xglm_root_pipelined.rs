@@ -710,3 +710,620 @@ pub(crate) unsafe fn gfni_fold_word_tiles4_all_blocks_sf(
         );
     }
 }
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct VpermbTileLut(pub(crate) [u8; 2048]);
+
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+impl VpermbTileLut {
+    pub(crate) const ZERO: Self = Self([0u8; 2048]);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[repr(C, align(64))]
+struct Aligned64([u8; 64]);
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+static VPERMB_IDX_0_63: Aligned64 = Aligned64({
+    let mut a = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        a[i] = i as u8;
+        i += 1;
+    }
+    a
+});
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[repr(C, align(8))]
+struct VpermbMasks([u32; 2]);
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+static VPERMB_UNPACK_MASKS: VpermbMasks = VpermbMasks([0x0c0c_0c0c, 0x3030_3030]);
+
+/// Build 6-bit `vpermb` lookup tables for output bytes `0..8` of stripes 5, 6, 7
+/// (`z5, z6, z7` + top-2-bit combined `u3`) so `gfni_fold_word_tiles4_all_blocks_sf_dualport`
+/// runs 4 `vpermb` on Port 5 in parallel with 13 `vgf2p8affineqb` on Port 0 per byte-pair.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+#[inline]
+pub(crate) unsafe fn build_sf_vpermb_luts(
+    mats: &[[u64; 128]],
+    count: usize,
+    luts: *mut VpermbTileLut,
+) {
+    use core::arch::x86_64::*;
+    debug_assert!(count <= 4 && mats.len() >= count);
+    unsafe {
+        let idx = _mm512_load_si512(VPERMB_IDX_0_63.0.as_ptr().cast::<__m512i>());
+        for slot in 0..count {
+            let m = mats.get_unchecked(slot);
+            let dst = (*luts.add(slot)).0.as_mut_ptr().cast::<__m512i>();
+            for b in 0..8usize {
+                let a0 = *m.get_unchecked(80 + b);
+                let a1 = *m.get_unchecked(96 + b);
+                let a2 = *m.get_unchecked(112 + b);
+                let a3 = ((a0 >> 6) & 0x0303_0303_0303_0303)
+                    | ((a1 >> 4) & 0x0c0c_0c0c_0c0c_0c0c)
+                    | ((a2 >> 2) & 0x3030_3030_3030_3030);
+                _mm512_store_si512(
+                    dst.add(4 * b),
+                    _mm512_gf2p8affine_epi64_epi8::<0>(idx, _mm512_set1_epi64(a0 as i64)),
+                );
+                _mm512_store_si512(
+                    dst.add(4 * b + 1),
+                    _mm512_gf2p8affine_epi64_epi8::<0>(idx, _mm512_set1_epi64(a1 as i64)),
+                );
+                _mm512_store_si512(
+                    dst.add(4 * b + 2),
+                    _mm512_gf2p8affine_epi64_epi8::<0>(idx, _mm512_set1_epi64(a2 as i64)),
+                );
+                _mm512_store_si512(
+                    dst.add(4 * b + 3),
+                    _mm512_gf2p8affine_epi64_epi8::<0>(idx, _mm512_set1_epi64(a3 as i64)),
+                );
+            }
+        }
+    }
+}
+
+macro_rules! sf_dp_unit {
+    ($b:literal, $b8:literal, $mb:literal, $mb8:literal, $lb:literal, $pf:literal) => {
+        concat!(
+            "vgf2p8affineqb zmm25, zmm16, [rsi + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm27, zmm21, [r10 + ", $lb, "]\n",
+            "vgf2p8affineqb zmm26, zmm17, [rsi + 128 + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm28, zmm22, [r10 + 64 + ", $lb, "]\n",
+            "vpternlogq zmm", $b, ", zmm25, zmm26, 0x96\n",
+            "vgf2p8affineqb zmm29, zmm18, [rsi + 256 + ", $mb, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b, ", zmm27, zmm28, 0x96\n",
+            "vgf2p8affineqb zmm30, zmm19, [rsi + 384 + ", $mb, "]{{1to8}}, 0\n",
+            $pf,
+            "vpermb zmm25, zmm23, [r10 + 128 + ", $lb, "]\n",
+            "vpternlogq zmm", $b, ", zmm29, zmm30, 0x96\n",
+            "vgf2p8affineqb zmm27, zmm20, [rsi + 512 + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm26, zmm24, [r10 + 192 + ", $lb, "]\n",
+            "vgf2p8affineqb zmm28, zmm16, [rsi + ", $mb8, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b, ", zmm25, zmm26, 0x96\n",
+            "vgf2p8affineqb zmm29, zmm17, [rsi + 128 + ", $mb8, "]{{1to8}}, 0\n",
+            "vpxorq zmm", $b, ", zmm", $b, ", zmm27\n",
+            "vpternlogq zmm", $b8, ", zmm28, zmm29, 0x96\n",
+            "vgf2p8affineqb zmm25, zmm18, [rsi + 256 + ", $mb8, "]{{1to8}}, 0\n",
+            "vgf2p8affineqb zmm26, zmm19, [rsi + 384 + ", $mb8, "]{{1to8}}, 0\n",
+            "vgf2p8affineqb zmm27, zmm20, [rsi + 512 + ", $mb8, "]{{1to8}}, 0\n",
+            "vgf2p8affineqb zmm28, zmm21, [rsi + 640 + ", $mb8, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b8, ", zmm25, zmm26, 0x96\n",
+            "vgf2p8affineqb zmm29, zmm22, [rsi + 768 + ", $mb8, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b8, ", zmm27, zmm28, 0x96\n",
+            "vgf2p8affineqb zmm30, zmm23, [rsi + 896 + ", $mb8, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b8, ", zmm29, zmm30, 0x96\n",
+        )
+    };
+}
+
+/// Dual-port GFNI (Port 0) + 6-bit VPERMB (Port 5) shift-free all-181-block root fold.
+/// Cuts Golden Cove throughput floor from 128.0c/tile (Port-0 bound, Port 5 idle) to
+/// 107.0c/tile (-16.4%, exact P0 = 13 == (P0+P5+P05)/2 = 13 per output byte-pair).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+#[inline(never)]
+pub(crate) unsafe fn gfni_fold_word_tiles4_all_blocks_sf_dualport(
+    source: *const u8,
+    mats: *const u64,
+    luts: *const u8,
+    planes: *mut u8,
+    count: usize,
+    seed_zero: bool,
+) {
+    debug_assert!((1..=4).contains(&count));
+    const BLOCKS: usize = crate::lincheck::SHIFT_FREE_BLOCKS; // 181
+    const PAIR_STRIDE: usize = BLOCKS * 128; // 23168
+    const TILE_STRIDE: usize = BLOCKS * 512; // 92672
+    let masks_ptr = VPERMB_UNPACK_MASKS.0.as_ptr();
+    unsafe {
+        core::arch::asm!(
+            "6:",
+            "mov rdi, {block_src}",
+            "mov rsi, {mats_base}",
+            "mov r10, {luts_base}",
+            "mov r8, {count_orig}",
+            "lea r11, [rdx + 1024]",
+            "cmp {block_rem}, 1",
+            "cmove r11, rdx",
+            "test r9, r9",
+            "jz 2f",
+            "vpxord zmm0, zmm0, zmm0",
+            "vpxord zmm1, zmm1, zmm1",
+            "vpxord zmm2, zmm2, zmm2",
+            "vpxord zmm3, zmm3, zmm3",
+            "vpxord zmm4, zmm4, zmm4",
+            "vpxord zmm5, zmm5, zmm5",
+            "vpxord zmm6, zmm6, zmm6",
+            "vpxord zmm7, zmm7, zmm7",
+            "vpxord zmm8, zmm8, zmm8",
+            "vpxord zmm9, zmm9, zmm9",
+            "vpxord zmm10, zmm10, zmm10",
+            "vpxord zmm11, zmm11, zmm11",
+            "vpxord zmm12, zmm12, zmm12",
+            "vpxord zmm13, zmm13, zmm13",
+            "vpxord zmm14, zmm14, zmm14",
+            "vpxord zmm15, zmm15, zmm15",
+            "jmp 3f",
+            "2:",
+            "vmovdqu64 zmm0, [rdx + 0]",
+            "vmovdqu64 zmm1, [rdx + 64]",
+            "vmovdqu64 zmm2, [rdx + 128]",
+            "vmovdqu64 zmm3, [rdx + 192]",
+            "vmovdqu64 zmm4, [rdx + 256]",
+            "vmovdqu64 zmm5, [rdx + 320]",
+            "vmovdqu64 zmm6, [rdx + 384]",
+            "vmovdqu64 zmm7, [rdx + 448]",
+            "vmovdqu64 zmm8, [rdx + 512]",
+            "vmovdqu64 zmm9, [rdx + 576]",
+            "vmovdqu64 zmm10, [rdx + 640]",
+            "vmovdqu64 zmm11, [rdx + 704]",
+            "vmovdqu64 zmm12, [rdx + 768]",
+            "vmovdqu64 zmm13, [rdx + 832]",
+            "vmovdqu64 zmm14, [rdx + 896]",
+            "vmovdqu64 zmm15, [rdx + 960]",
+            "3:",
+            "vmovdqu64 zmm16, [rdi + 0]",
+            "vmovdqu64 zmm17, [rdi + 64]",
+            "vmovdqu64 zmm18, [rdi + {ps}]",
+            "vmovdqu64 zmm19, [rdi + {ps} + 64]",
+            "vmovdqu64 zmm20, [rdi + {ps2}]",
+            "vmovdqu64 zmm21, [rdi + {ps2} + 64]",
+            "vmovdqu64 zmm22, [rdi + {ps3}]",
+            "vmovdqu64 zmm23, [rdi + {ps3} + 64]",
+            "vpsrlw zmm24, zmm21, 6",
+            "vpsrlw zmm25, zmm22, 4",
+            "vpsrlw zmm26, zmm23, 2",
+            "vpternlogd zmm24, zmm25, dword ptr [{masks_ptr}]{{1to16}}, 0xD8",
+            "vpternlogd zmm24, zmm26, dword ptr [{masks_ptr} + 4]{{1to16}}, 0xD8",
+            sf_dp_unit!("0", "8",  "0",  "64",  "0",    "prefetcht0 [rdi + 128]\nprefetcht0 [rdi + 192]\n"),
+            sf_dp_unit!("1", "9",  "8",  "72",  "256",  "prefetcht0 [r11 + 0]\n"),
+            sf_dp_unit!("2", "10", "16", "80",  "512",  "prefetcht0 [rdi + {ps} + 128]\nprefetcht0 [rdi + {ps} + 192]\n"),
+            sf_dp_unit!("3", "11", "24", "88",  "768",  "prefetcht0 [r11 + 64]\n"),
+            sf_dp_unit!("4", "12", "32", "96",  "1024", "prefetcht0 [rdi + {ps2} + 128]\nprefetcht0 [rdi + {ps2} + 192]\n"),
+            sf_dp_unit!("5", "13", "40", "104", "1280", "prefetcht0 [r11 + 128]\n"),
+            sf_dp_unit!("6", "14", "48", "112", "1536", "prefetcht0 [rdi + {ps3} + 128]\nprefetcht0 [rdi + {ps3} + 192]\n"),
+            sf_dp_unit!("7", "15", "56", "120", "1792", "prefetcht0 [r11 + 192]\n"),
+            "dec r8",
+            "jz 5f",
+            "add rdi, {ts}",
+            "add rsi, 1024",
+            "add r10, 2048",
+            "add r11, 256",
+            "jmp 3b",
+            "5:",
+            "vmovdqu64 [rdx + 0], zmm0",
+            "vmovdqu64 [rdx + 64], zmm1",
+            "vmovdqu64 [rdx + 128], zmm2",
+            "vmovdqu64 [rdx + 192], zmm3",
+            "vmovdqu64 [rdx + 256], zmm4",
+            "vmovdqu64 [rdx + 320], zmm5",
+            "vmovdqu64 [rdx + 384], zmm6",
+            "vmovdqu64 [rdx + 448], zmm7",
+            "vmovdqu64 [rdx + 512], zmm8",
+            "vmovdqu64 [rdx + 576], zmm9",
+            "vmovdqu64 [rdx + 640], zmm10",
+            "vmovdqu64 [rdx + 704], zmm11",
+            "vmovdqu64 [rdx + 768], zmm12",
+            "vmovdqu64 [rdx + 832], zmm13",
+            "vmovdqu64 [rdx + 896], zmm14",
+            "vmovdqu64 [rdx + 960], zmm15",
+            "add {block_src}, 128",
+            "add rdx, 1024",
+            "dec {block_rem}",
+            "jnz 6b",
+            ps = const PAIR_STRIDE,
+            ps2 = const 2 * PAIR_STRIDE,
+            ps3 = const 3 * PAIR_STRIDE,
+            ts = const TILE_STRIDE,
+            block_src = inout(reg) source => _,
+            mats_base = in(reg) mats,
+            luts_base = in(reg) luts,
+            count_orig = in(reg) count,
+            block_rem = inout(reg) BLOCKS => _,
+            masks_ptr = in(reg) masks_ptr,
+            inout("rdx") planes => _,
+            in("r9") usize::from(seed_zero),
+            out("rdi") _,
+            out("rsi") _,
+            out("r8") _,
+            out("r10") _,
+            out("r11") _,
+            out("zmm0") _,
+            out("zmm1") _,
+            out("zmm2") _,
+            out("zmm3") _,
+            out("zmm4") _,
+            out("zmm5") _,
+            out("zmm6") _,
+            out("zmm7") _,
+            out("zmm8") _,
+            out("zmm9") _,
+            out("zmm10") _,
+            out("zmm11") _,
+            out("zmm12") _,
+            out("zmm13") _,
+            out("zmm14") _,
+            out("zmm15") _,
+            out("zmm16") _,
+            out("zmm17") _,
+            out("zmm18") _,
+            out("zmm19") _,
+            out("zmm20") _,
+            out("zmm21") _,
+            out("zmm22") _,
+            out("zmm23") _,
+            out("zmm24") _,
+            out("zmm25") _,
+            out("zmm26") _,
+            out("zmm27") _,
+            out("zmm28") _,
+            out("zmm29") _,
+            out("zmm30") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Exact 13-cycle dual-port (1:1 P0 GFNI : P5/P05 VPERMB+tree-XOR) unit for Slice O15.
+/// Uses all 7 scratch ZMMs (zmm25..zmm31) so every consumer sits 4-8 instructions
+/// behind its reg-mem producer, tree-reducing byte `b` in parallel without stalling `zmm{b}`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+macro_rules! sf_dp_unit_v2 {
+    ($b:literal, $b8:literal, $mb:literal, $mb8:literal, $lb:literal, $pf:literal) => {
+        concat!(
+            // cyc 0: G0 (P0) + V0 (P5)
+            "vgf2p8affineqb zmm25, zmm16, [rsi + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm29, zmm21, [r10 + ", $lb, "]\n",
+            // cyc 1: G1 (P0) + V1 (P5)
+            "vgf2p8affineqb zmm26, zmm17, [rsi + 128 + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm30, zmm22, [r10 + 64 + ", $lb, "]\n",
+            // cyc 2: G2 (P0) + V2 (P5)
+            "vgf2p8affineqb zmm27, zmm18, [rsi + 256 + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm31, zmm23, [r10 + 128 + ", $lb, "]\n",
+            // cyc 3: G3 (P0) + T0 (P5: acc_b ^= G0 ^ V0)
+            "vgf2p8affineqb zmm28, zmm19, [rsi + 384 + ", $mb, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b, ", zmm25, zmm29, 0x96\n",
+            // cyc 4: G4 (P0) + V3 (P5)
+            "vgf2p8affineqb zmm25, zmm20, [rsi + 512 + ", $mb, "]{{1to8}}, 0\n",
+            "vpermb zmm29, zmm24, [r10 + 192 + ", $lb, "]\n",
+            $pf,
+            // cyc 5: T1 (P5: G1^G2^V1 -> z26) + H0 (P0 -> z27)
+            "vpternlogq zmm26, zmm27, zmm30, 0x96\n",
+            "vgf2p8affineqb zmm27, zmm16, [rsi + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 6: T2 (P5: G3^V2^G4 -> z28) + H1 (P0 -> z30)
+            "vpternlogq zmm28, zmm31, zmm25, 0x96\n",
+            "vgf2p8affineqb zmm30, zmm17, [rsi + 128 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 7: T3 (P5: acc_b ^= T1 ^ V3) + H2 (P0 -> z31)
+            "vpternlogq zmm", $b, ", zmm26, zmm29, 0x96\n",
+            "vgf2p8affineqb zmm31, zmm18, [rsi + 256 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 8: T4 (P5: acc_b ^= T2) + H3 (P0 -> z25)
+            "vpxorq zmm", $b, ", zmm", $b, ", zmm28\n",
+            "vgf2p8affineqb zmm25, zmm19, [rsi + 384 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 9: U0 (P5: acc_b8 ^= H0 ^ H1) + H4 (P0 -> z26)
+            "vpternlogq zmm", $b8, ", zmm27, zmm30, 0x96\n",
+            "vgf2p8affineqb zmm26, zmm20, [rsi + 512 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 10: U1 (P5: acc_b8 ^= H2 ^ H3) + H5 (P0 -> z28)
+            "vpternlogq zmm", $b8, ", zmm31, zmm25, 0x96\n",
+            "vgf2p8affineqb zmm28, zmm21, [rsi + 640 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 11: U2 (P5: acc_b8 ^= H4 ^ H5) + H6 (P0 -> z29)
+            "vpternlogq zmm", $b8, ", zmm26, zmm28, 0x96\n",
+            "vgf2p8affineqb zmm29, zmm22, [rsi + 768 + ", $mb8, "]{{1to8}}, 0\n",
+            // cyc 12: H7 (P0 -> z27) + U3 (P5: acc_b8 ^= H6 ^ H7)
+            "vgf2p8affineqb zmm27, zmm23, [rsi + 896 + ", $mb8, "]{{1to8}}, 0\n",
+            "vpternlogq zmm", $b8, ", zmm29, zmm27, 0x96\n",
+        )
+    };
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+#[inline]
+unsafe fn gfni_fold_sf_dp_v2_strip<const FIRST_WRITE: bool>(
+    src: *const u8,
+    mats: *const u64,
+    luts: *const u8,
+    planes: *mut u8,
+    n_blocks: usize,
+) {
+    const BLOCKS: usize = crate::lincheck::SHIFT_FREE_BLOCKS; // 181
+    const PAIR_STRIDE: usize = BLOCKS * 128; // 23168
+    let masks_ptr = VPERMB_UNPACK_MASKS.0.as_ptr();
+    unsafe {
+        if FIRST_WRITE {
+            core::arch::asm!(
+                "3:",
+                "vpxord zmm0, zmm0, zmm0",
+                "vpxord zmm1, zmm1, zmm1",
+                "vpxord zmm2, zmm2, zmm2",
+                "vpxord zmm3, zmm3, zmm3",
+                "vpxord zmm4, zmm4, zmm4",
+                "vpxord zmm5, zmm5, zmm5",
+                "vpxord zmm6, zmm6, zmm6",
+                "vpxord zmm7, zmm7, zmm7",
+                "vpxord zmm8, zmm8, zmm8",
+                "vpxord zmm9, zmm9, zmm9",
+                "vpxord zmm10, zmm10, zmm10",
+                "vpxord zmm11, zmm11, zmm11",
+                "vpxord zmm12, zmm12, zmm12",
+                "vpxord zmm13, zmm13, zmm13",
+                "vpxord zmm14, zmm14, zmm14",
+                "vpxord zmm15, zmm15, zmm15",
+                // Early u3 unpack overlapped with source loads zmm16..20
+                "vmovdqu64 zmm21, [rdi + {ps2} + 64]",
+                "vmovdqu64 zmm22, [rdi + {ps3}]",
+                "vmovdqu64 zmm23, [rdi + {ps3} + 64]",
+                "vpsrlw zmm24, zmm21, 6",
+                "vmovdqu64 zmm16, [rdi + 0]",
+                "vpsrlw zmm25, zmm22, 4",
+                "vmovdqu64 zmm17, [rdi + 64]",
+                "vpsrlw zmm26, zmm23, 2",
+                "vmovdqu64 zmm18, [rdi + {ps}]",
+                "vpternlogd zmm24, zmm25, dword ptr [{masks_ptr}]{{1to16}}, 0xD8",
+                "vmovdqu64 zmm19, [rdi + {ps} + 64]",
+                "vpternlogd zmm24, zmm26, dword ptr [{masks_ptr} + 4]{{1to16}}, 0xD8",
+                "vmovdqu64 zmm20, [rdi + {ps2}]",
+                sf_dp_unit_v2!("0", "8",  "0",  "64",  "0",    "prefetcht0 [rdi + 256]\n"),
+                sf_dp_unit_v2!("1", "9",  "8",  "72",  "256",  "prefetcht0 [rdi + 320]\n"),
+                sf_dp_unit_v2!("2", "10", "16", "80",  "512",  "prefetcht0 [rdi + {ps} + 256]\n"),
+                sf_dp_unit_v2!("3", "11", "24", "88",  "768",  "prefetcht0 [rdi + {ps} + 320]\n"),
+                sf_dp_unit_v2!("4", "12", "32", "96",  "1024", "prefetcht0 [rdi + {ps2} + 256]\n"),
+                sf_dp_unit_v2!("5", "13", "40", "104", "1280", "prefetcht0 [rdi + {ps2} + 320]\n"),
+                sf_dp_unit_v2!("6", "14", "48", "112", "1536", "prefetcht0 [rdi + {ps3} + 256]\n"),
+                sf_dp_unit_v2!("7", "15", "56", "120", "1792", "prefetcht0 [rdi + {ps3} + 320]\n"),
+                "vmovdqu64 [rdx + 0], zmm0",
+                "vmovdqu64 [rdx + 64], zmm1",
+                "vmovdqu64 [rdx + 128], zmm2",
+                "vmovdqu64 [rdx + 192], zmm3",
+                "vmovdqu64 [rdx + 256], zmm4",
+                "vmovdqu64 [rdx + 320], zmm5",
+                "vmovdqu64 [rdx + 384], zmm6",
+                "vmovdqu64 [rdx + 448], zmm7",
+                "vmovdqu64 [rdx + 512], zmm8",
+                "vmovdqu64 [rdx + 576], zmm9",
+                "vmovdqu64 [rdx + 640], zmm10",
+                "vmovdqu64 [rdx + 704], zmm11",
+                "vmovdqu64 [rdx + 768], zmm12",
+                "vmovdqu64 [rdx + 832], zmm13",
+                "vmovdqu64 [rdx + 896], zmm14",
+                "vmovdqu64 [rdx + 960], zmm15",
+                "add rdi, 128",
+                "add rdx, 1024",
+                "dec rcx",
+                "jnz 3b",
+                ps = const PAIR_STRIDE,
+                ps2 = const 2 * PAIR_STRIDE,
+                ps3 = const 3 * PAIR_STRIDE,
+                masks_ptr = in(reg) masks_ptr,
+                inout("rdi") src => _,
+                in("rsi") mats,
+                in("r10") luts,
+                inout("rdx") planes => _,
+                inout("rcx") n_blocks => _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!(
+                "3:",
+                "vmovdqu64 zmm0, [rdx + 0]",
+                "vmovdqu64 zmm1, [rdx + 64]",
+                "vmovdqu64 zmm2, [rdx + 128]",
+                "vmovdqu64 zmm3, [rdx + 192]",
+                "vmovdqu64 zmm4, [rdx + 256]",
+                "vmovdqu64 zmm5, [rdx + 320]",
+                "vmovdqu64 zmm6, [rdx + 384]",
+                "vmovdqu64 zmm7, [rdx + 448]",
+                "vmovdqu64 zmm8, [rdx + 512]",
+                "vmovdqu64 zmm9, [rdx + 576]",
+                "vmovdqu64 zmm10, [rdx + 640]",
+                "vmovdqu64 zmm11, [rdx + 704]",
+                "vmovdqu64 zmm12, [rdx + 768]",
+                "vmovdqu64 zmm13, [rdx + 832]",
+                "vmovdqu64 zmm14, [rdx + 896]",
+                "vmovdqu64 zmm15, [rdx + 960]",
+                // Early u3 unpack overlapped with source loads zmm16..20
+                "vmovdqu64 zmm21, [rdi + {ps2} + 64]",
+                "vmovdqu64 zmm22, [rdi + {ps3}]",
+                "vmovdqu64 zmm23, [rdi + {ps3} + 64]",
+                "vpsrlw zmm24, zmm21, 6",
+                "vmovdqu64 zmm16, [rdi + 0]",
+                "vpsrlw zmm25, zmm22, 4",
+                "vmovdqu64 zmm17, [rdi + 64]",
+                "vpsrlw zmm26, zmm23, 2",
+                "vmovdqu64 zmm18, [rdi + {ps}]",
+                "vpternlogd zmm24, zmm25, dword ptr [{masks_ptr}]{{1to16}}, 0xD8",
+                "vmovdqu64 zmm19, [rdi + {ps} + 64]",
+                "vpternlogd zmm24, zmm26, dword ptr [{masks_ptr} + 4]{{1to16}}, 0xD8",
+                "vmovdqu64 zmm20, [rdi + {ps2}]",
+                sf_dp_unit_v2!("0", "8",  "0",  "64",  "0",    "prefetcht0 [rdi + 256]\n"),
+                sf_dp_unit_v2!("1", "9",  "8",  "72",  "256",  "prefetcht0 [rdi + 320]\n"),
+                sf_dp_unit_v2!("2", "10", "16", "80",  "512",  "prefetcht0 [rdi + {ps} + 256]\n"),
+                sf_dp_unit_v2!("3", "11", "24", "88",  "768",  "prefetcht0 [rdi + {ps} + 320]\n"),
+                sf_dp_unit_v2!("4", "12", "32", "96",  "1024", "prefetcht0 [rdi + {ps2} + 256]\n"),
+                sf_dp_unit_v2!("5", "13", "40", "104", "1280", "prefetcht0 [rdi + {ps2} + 320]\n"),
+                sf_dp_unit_v2!("6", "14", "48", "112", "1536", "prefetcht0 [rdi + {ps3} + 256]\n"),
+                sf_dp_unit_v2!("7", "15", "56", "120", "1792", "prefetcht0 [rdi + {ps3} + 320]\n"),
+                "vmovdqu64 [rdx + 0], zmm0",
+                "vmovdqu64 [rdx + 64], zmm1",
+                "vmovdqu64 [rdx + 128], zmm2",
+                "vmovdqu64 [rdx + 192], zmm3",
+                "vmovdqu64 [rdx + 256], zmm4",
+                "vmovdqu64 [rdx + 320], zmm5",
+                "vmovdqu64 [rdx + 384], zmm6",
+                "vmovdqu64 [rdx + 448], zmm7",
+                "vmovdqu64 [rdx + 512], zmm8",
+                "vmovdqu64 [rdx + 576], zmm9",
+                "vmovdqu64 [rdx + 640], zmm10",
+                "vmovdqu64 [rdx + 704], zmm11",
+                "vmovdqu64 [rdx + 768], zmm12",
+                "vmovdqu64 [rdx + 832], zmm13",
+                "vmovdqu64 [rdx + 896], zmm14",
+                "vmovdqu64 [rdx + 960], zmm15",
+                "add rdi, 128",
+                "add rdx, 1024",
+                "dec rcx",
+                "jnz 3b",
+                ps = const PAIR_STRIDE,
+                ps2 = const 2 * PAIR_STRIDE,
+                ps3 = const 3 * PAIR_STRIDE,
+                masks_ptr = in(reg) masks_ptr,
+                inout("rdi") src => _,
+                in("rsi") mats,
+                in("r10") luts,
+                inout("rdx") planes => _,
+                inout("rcx") n_blocks => _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                options(nostack),
+            );
+        }
+    }
+}
+
+/// Slice O15 (`LC_SF_DUALPORT_V2`): 8-block strip-tiled + exact 1:1 P0/P5 tree-reduced
+/// dual-port shift-free root fold. Cuts active mats+LUT L1D footprint 4x (24 KiB -> 6 KiB/core,
+/// eliminating 4-slot power-of-2 set aliasing), cuts active source DTLB streams 4x (32 -> 8 pages/core),
+/// and fixes O11's P0-stealing & serial `zmm{b}` chain via `sf_dp_unit_v2!`.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,gfni")]
+#[inline(never)]
+pub(crate) unsafe fn gfni_fold_word_tiles4_all_blocks_sf_dualport_v2(
+    source: *const u8,
+    mats: *const u64,
+    luts: *const u8,
+    planes: *mut u8,
+    count: usize,
+    seed_zero: bool,
+) {
+    debug_assert!((1..=4).contains(&count));
+    const BLOCKS: usize = crate::lincheck::SHIFT_FREE_BLOCKS; // 181
+    const TILE_STRIDE: usize = BLOCKS * 512; // 92672
+    const STRIP: usize = 8;
+    unsafe {
+        let mut b0 = 0usize;
+        while b0 < BLOCKS {
+            let n_blocks = (BLOCKS - b0).min(STRIP);
+            let pl = planes.add(b0 * 1024);
+            let mut slot = 0usize;
+            while slot < count {
+                let src = source.add(slot * TILE_STRIDE + b0 * 128);
+                let mat = mats.add(slot * 128);
+                let lut = luts.add(slot * 2048);
+                if seed_zero && slot == 0 {
+                    gfni_fold_sf_dp_v2_strip::<true>(src, mat, lut, pl, n_blocks);
+                } else {
+                    gfni_fold_sf_dp_v2_strip::<false>(src, mat, lut, pl, n_blocks);
+                }
+                slot += 1;
+            }
+            b0 += STRIP;
+        }
+    }
+}

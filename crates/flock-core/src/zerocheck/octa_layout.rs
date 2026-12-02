@@ -34,7 +34,11 @@ impl OctaTail {
         } else {
             0
         };
-        Self { full: groups - tail, octas, tasks: groups + 3 * tail }
+        Self {
+            full: groups - tail,
+            octas,
+            tasks: groups + 3 * tail,
+        }
     }
 
     /// Original group, first octa within it, and number of octas.

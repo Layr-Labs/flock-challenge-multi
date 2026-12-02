@@ -154,23 +154,23 @@ unsafe fn run_sequence<const COLS: usize>(cq: bool, cached: bool, rw: usize) {
                     // Actual production dispatch: non-null pending, cross-quarter
                     // (aligned slots unless FLOCK_NO_PROJ_PIPE is set).
                     (true, _, true) => project(&proj, blk, rows, arp, brp, rw, &tables),
-                    (true, true, false) => project_policy::<true, true, COLS, true, true, false, false, false, false, false>(
+                    (true, true, false) => project_policy::<true, true, COLS, true, true, false, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
-                    (true, false, false) => project_policy::<false, true, COLS, true, true, false, false, false, false, false>(
+                    (true, false, false) => project_policy::<false, true, COLS, true, true, false, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
                     // Small-layout check of the same constant deferred kernel.
-                    (false, true, true) => project_policy::<true, false, COLS, true, true, true, false, false, false, false>(
+                    (false, true, true) => project_policy::<true, false, COLS, true, true, true, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
-                    (false, true, false) => project_policy::<true, false, COLS, true, true, false, false, false, false, false>(
+                    (false, true, false) => project_policy::<true, false, COLS, true, true, false, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
-                    (false, false, true) => project_policy::<false, false, COLS, true, true, true, false, false, false, false>(
+                    (false, false, true) => project_policy::<false, false, COLS, true, true, true, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
-                    (false, false, false) => project_policy::<false, false, COLS, true, true, false, false, false, false, false>(
+                    (false, false, false) => project_policy::<false, false, COLS, true, true, false, false, false, false>(
                         &proj, blk, rows, arp, brp, rw, &tables,
                     ),
                 }
@@ -269,112 +269,4 @@ fn deferred_projection_sequence_matches_scalar_and_publication() {
     println!(
         "PASS deferred complete/partial/final octas: scalar AB, pending reuse, row7 drain, window29, idempotent/end flush, compact/global Z, both ring halves and CPU lane layouts"
     );
-}
-
-/// One full octa (windows 2..=29) through the ranked OCTA instantiation with
-/// the spill fix on or off; returns every byte the octa writes (z lines, a
-/// blocks, b stream, ab_inner lines, compact z, pending state).
-unsafe fn run_octa<const COLS: usize, const EZ: bool>(rw_base: usize) -> Vec<u8> {
-    unsafe {
-        use flock_core::zerocheck::octa_layout::B_OCTA_BYTES;
-        let ns = AdditiveNttGf8::new(6, F8::ZERO);
-        let nl = AdditiveNttGf8::new(6, F8(64));
-        let table = InvNttTableByteSingleGf8::new(&ns, &nl);
-        let tables = Tables::new(&table);
-        let plan_bytes = Compact([0; 8 * 16 * 16]);
-        let plan = flock_core::zerocheck::univariate_skip_optimized::prepare_round1_ab_window_plan(
-            &table, &plan_bytes.0, true,
-        );
-        let stride = 29 * 64;
-        let bias = 128;
-        let cq = true;
-        let mut out = SparseRows::new(stride, cq);
-        let _ = &mut out;
-        let ab_len = (super::super::tc2_lane_offset(7) + 1) * stride;
-        let ab_layout = Layout::from_size_align(ab_len, 64).unwrap();
-        let ab = alloc_zeroed(ab_layout);
-        if ab.is_null() { handle_alloc_error(ab_layout); }
-        let mut a = SparseRows::new(28 * 512 + 512, cq);
-        let mut z = SparseRows::new(BYTES_PER_BLOCK, cq);
-        let b_layout = Layout::from_size_align(B_OCTA_BYTES + 64, 64).unwrap();
-        let b = alloc_zeroed(b_layout);
-        let stage_layout = Layout::from_size_align(576, 64).unwrap();
-        let stage = alloc_zeroed(stage_layout);
-        let mut compact = Compact([0xa5; 8 * 16 * 16]);
-        let mut pending = AbPend::new();
-        pending.tc2_base = ab;
-        let mut seed = 0x51d3_9be1_20c7_a4f9u64;
-        for blk in 2..30usize {
-            let rw = if blk % 2 == 0 { rw_base } else { 16 - rw_base };
-            let mut ar = Ring([[0xdeadbeef; 8]; 32]);
-            let mut br = Ring([[0xdeadbeef; 8]; 32]);
-            for j in 0..8 {
-                for w in 0..16 {
-                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                    ar.0[rw + w][j] = seed as u32;
-                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-                    br.0[rw + w][j] = seed as u32;
-                }
-            }
-            let proj = StreamProj {
-                octa_ab: true, octa_b_stage: stage, compact_z_tile_words: COLS * 4,
-                seed_window: None,
-                cross_quarter: cq,
-                compact_z: if COLS == 0 { core::ptr::null_mut() } else { compact.0.as_mut_ptr().cast() },
-                elide_z: COLS != 0,
-                stage: core::ptr::null_mut(),
-                out: out.p,
-                out_stride: stride,
-                out_bias: bias,
-                ab_pend: &mut pending,
-                inv_table: &table,
-                plan,
-                one_rows_elided: true,
-                w30_elided: true,
-            };
-            let rows = RankedRows::<COLS>::new(
-                z.p.add(blk * 64).cast(),
-                a.p.add(blk * 512).cast(),
-                b.cast(),
-            )
-            .with_cached_z(false)
-            .with_cross_quarter(cq)
-            .with_compact_z(proj.compact_z, blk * 16, COLS * 4)
-            .with_elide_z(COLS != 0)
-            .with_octa(true);
-            project_policy::<false, true, COLS, true, true, true, true, true, true, EZ>(
-                &proj, blk, rows, ar.0.as_ptr().cast(), br.0.as_ptr().cast(), rw, &tables,
-            );
-            _mm_sfence();
-        }
-        flush_ab_pend(&mut pending);
-        _mm_sfence();
-        let mut snap = Vec::new();
-        for j in 0..8 {
-            snap.extend_from_slice(z.row_mut(j));
-            snap.extend_from_slice(a.row_mut(j));
-        }
-        snap.extend_from_slice(std::slice::from_raw_parts(b, B_OCTA_BYTES));
-        for c in 0..8 {
-            let o = super::super::tc2_lane_offset(c) * stride;
-            snap.extend_from_slice(std::slice::from_raw_parts(ab.add(o), stride));
-        }
-        snap.extend_from_slice(&compact.0);
-        dealloc(ab, ab_layout);
-        dealloc(b, b_layout);
-        dealloc(stage, stage_layout);
-        snap
-    }
-}
-
-/// The octa spill fix publishes z straight out of the transpose; every byte
-/// the octa writes must equal the original per-row publication.
-#[test]
-fn octa_spillfix_matches_original_publication() {
-    for rw in [0, 16] {
-        unsafe {
-            assert!(run_octa::<0, false>(rw) == run_octa::<0, true>(rw), "COLS=0 rw={rw}");
-            assert!(run_octa::<16, false>(rw) == run_octa::<16, true>(rw), "COLS=16 rw={rw}");
-        }
-    }
 }

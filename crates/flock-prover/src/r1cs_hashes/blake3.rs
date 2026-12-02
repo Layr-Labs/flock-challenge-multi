@@ -1412,7 +1412,7 @@ unsafe fn inject_alpha_e_x4(
 // Every ADD's folded carry-in at bit i is the XOR of carry_aux[0..i].
 // The two consecutive ADDs producing A1 (and A2) only need the XOR of
 // their two prefixes. No multiplication of folded wire values is involved.
-fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
+fn reconstruct_folded_blake3_scalar(roots: &[F128]) -> Vec<F128> {
     type Word = [F128; WORD_BITS];
     const CARRIES: usize = ADDS_PER_G * CARRY_BITS_PER_ADD;
     const HEAD: usize = GS_BASE - SLOT_BITS;
@@ -1426,7 +1426,11 @@ fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
     state[..8].copy_from_slice(&cv);
     for i in 0..4 {
         state[8 + i] = std::array::from_fn(|j| {
-            if BLAKE3_IV[i] >> j & 1 == 1 { z[Z_CONST_POS] } else { F128::ZERO }
+            if BLAKE3_IV[i] >> j & 1 == 1 {
+                z[Z_CONST_POS]
+            } else {
+                F128::ZERO
+            }
         });
         state[12 + i] = word(T_LO_BASE + i * WORD_BITS);
     }
@@ -1450,7 +1454,10 @@ fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
         let [pa, pc, qa, qc] = prefix;
         let a1: Word = std::array::from_fn(|i| state[la][i] + state[lb][i] + msg[mx][i] + pa[i]);
         let rotated = |x: &Word, y: &Word, by: usize| -> Word {
-            std::array::from_fn(|i| { let j = (i + by) % WORD_BITS; x[j] + y[j] })
+            std::array::from_fn(|i| {
+                let j = (i + by) % WORD_BITS;
+                x[j] + y[j]
+            })
         };
         let d1 = rotated(&state[ld], &a1, 16);
         let c1: Word = std::array::from_fn(|i| state[lc][i] + d1[i] + pc[i]);
@@ -1475,6 +1482,288 @@ fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
     z
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn reconstruct_folded_blake3_avx512(roots: &[F128]) -> Vec<F128> {
+    use core::arch::x86_64::*;
+
+    type WordZ = [__m512i; 8];
+    const CARRIES: usize = ADDS_PER_G * CARRY_BITS_PER_ADD;
+    const HEAD: usize = GS_BASE - SLOT_BITS;
+    assert!(roots.len() >= HEAD + N_G * CARRIES);
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn load_word(p: *const F128) -> WordZ {
+        let q = p.cast::<__m512i>();
+        unsafe {
+            [
+                _mm512_loadu_si512(q),
+                _mm512_loadu_si512(q.add(1)),
+                _mm512_loadu_si512(q.add(2)),
+                _mm512_loadu_si512(q.add(3)),
+                _mm512_loadu_si512(q.add(4)),
+                _mm512_loadu_si512(q.add(5)),
+                _mm512_loadu_si512(q.add(6)),
+                _mm512_loadu_si512(q.add(7)),
+            ]
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn store_word(p: *mut F128, w: &WordZ) {
+        let q = p.cast::<__m512i>();
+        unsafe {
+            _mm512_storeu_si512(q, w[0]);
+            _mm512_storeu_si512(q.add(1), w[1]);
+            _mm512_storeu_si512(q.add(2), w[2]);
+            _mm512_storeu_si512(q.add(3), w[3]);
+            _mm512_storeu_si512(q.add(4), w[4]);
+            _mm512_storeu_si512(q.add(5), w[5]);
+            _mm512_storeu_si512(q.add(6), w[6]);
+            _mm512_storeu_si512(q.add(7), w[7]);
+        }
+    }
+
+    // Load 31-element carry stream shifted by +1 F128 ([0, x[0], ..., x[30]])
+    // without reading past index 30.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn load_carry_shifted(p: *const F128, zero: __m512i) -> WordZ {
+        unsafe {
+            let c0 = _mm512_loadu_si512(p.cast::<__m512i>());
+            [
+                _mm512_alignr_epi64(c0, zero, 6),
+                _mm512_loadu_si512(p.add(3).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(7).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(11).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(15).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(19).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(23).cast::<__m512i>()),
+                _mm512_loadu_si512(p.add(27).cast::<__m512i>()),
+            ]
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn load_carry_xor_shifted(p: *const F128, q: *const F128, zero: __m512i) -> WordZ {
+        unsafe {
+            let c0 = _mm512_xor_si512(
+                _mm512_loadu_si512(p.cast::<__m512i>()),
+                _mm512_loadu_si512(q.cast::<__m512i>()),
+            );
+            [
+                _mm512_alignr_epi64(c0, zero, 6),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(3).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(3).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(7).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(7).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(11).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(11).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(15).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(15).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(19).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(19).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(23).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(23).cast::<__m512i>()),
+                ),
+                _mm512_xor_si512(
+                    _mm512_loadu_si512(p.add(27).cast::<__m512i>()),
+                    _mm512_loadu_si512(q.add(27).cast::<__m512i>()),
+                ),
+            ]
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn prefix_xor_4(
+        a: &mut WordZ,
+        b: &mut WordZ,
+        c: &mut WordZ,
+        d: &mut WordZ,
+        zero: __m512i,
+    ) {
+        // In-ZMM Hillis-Steele prefix XOR across all 4 independent streams.
+        for k in 0..8 {
+            let ta = _mm512_xor_si512(a[k], _mm512_alignr_epi64(a[k], zero, 6));
+            let tb = _mm512_xor_si512(b[k], _mm512_alignr_epi64(b[k], zero, 6));
+            let tc = _mm512_xor_si512(c[k], _mm512_alignr_epi64(c[k], zero, 6));
+            let td = _mm512_xor_si512(d[k], _mm512_alignr_epi64(d[k], zero, 6));
+            a[k] = _mm512_xor_si512(ta, _mm512_alignr_epi64(ta, zero, 4));
+            b[k] = _mm512_xor_si512(tb, _mm512_alignr_epi64(tb, zero, 4));
+            c[k] = _mm512_xor_si512(tc, _mm512_alignr_epi64(tc, zero, 4));
+            d[k] = _mm512_xor_si512(td, _mm512_alignr_epi64(td, zero, 4));
+        }
+        // Propagate lane 3 across the 8 ZMMs with 4x ILP.
+        for k in 1..8 {
+            let ca = _mm512_shuffle_i64x2(a[k - 1], a[k - 1], 0xff);
+            let cb = _mm512_shuffle_i64x2(b[k - 1], b[k - 1], 0xff);
+            let cc = _mm512_shuffle_i64x2(c[k - 1], c[k - 1], 0xff);
+            let cd = _mm512_shuffle_i64x2(d[k - 1], d[k - 1], 0xff);
+            a[k] = _mm512_xor_si512(a[k], ca);
+            b[k] = _mm512_xor_si512(b[k], cb);
+            c[k] = _mm512_xor_si512(c[k], cc);
+            d[k] = _mm512_xor_si512(d[k], cd);
+        }
+    }
+
+    let zero = _mm512_setzero_si512();
+    let mut z: Vec<F128> = Vec::with_capacity(K);
+    let zp = z.as_mut_ptr();
+    let rp = roots.as_ptr();
+    unsafe {
+        core::ptr::copy_nonoverlapping(rp, zp, OUT_LO_BASE);
+        core::ptr::copy_nonoverlapping(rp.add(OUT_LO_BASE), zp.add(Z_CONST_POS), HEAD - OUT_LO_BASE);
+
+        let cv: [WordZ; 8] = core::array::from_fn(|w| load_word(zp.add(cv_bit(w, 0))));
+        let msg: [WordZ; 16] = core::array::from_fn(|w| load_word(zp.add(m_bit(w, 0))));
+        let mut state: [WordZ; 16] = [[zero; 8]; 16];
+        state[..8].copy_from_slice(&cv);
+        let z_const = *zp.add(Z_CONST_POS);
+        for i in 0..4 {
+            let mut iv_word = [F128::ZERO; WORD_BITS];
+            for j in 0..WORD_BITS {
+                if (BLAKE3_IV[i] >> j) & 1 == 1 {
+                    iv_word[j] = z_const;
+                }
+            }
+            state[8 + i] = load_word(iv_word.as_ptr());
+            state[12 + i] = load_word(zp.add(T_LO_BASE + i * WORD_BITS));
+        }
+
+        static MSG: std::sync::LazyLock<[[[usize; 2]; N_G_PER_ROUND]; N_ROUNDS]> =
+            std::sync::LazyLock::new(per_round_msg_idx);
+        for g in 0..N_G {
+            let [la, lb, lc, ld] = G_LANES[g % N_G_PER_ROUND];
+            let [mx, my] = MSG[g / N_G_PER_ROUND][g % N_G_PER_ROUND];
+            let base = g_add_carry_bit(g, 0, 0);
+            let cp = rp.add(HEAD + g * CARRIES);
+            core::ptr::copy_nonoverlapping(cp, zp.add(base), CARRIES);
+
+            let mut pa = load_carry_xor_shifted(
+                cp.add(ADD_TMP0 * CARRY_BITS_PER_ADD),
+                cp.add(ADD_A1 * CARRY_BITS_PER_ADD),
+                zero,
+            );
+            let mut pc = load_carry_shifted(cp.add(ADD_C1 * CARRY_BITS_PER_ADD), zero);
+            let mut qa = load_carry_xor_shifted(
+                cp.add(ADD_TMP1 * CARRY_BITS_PER_ADD),
+                cp.add(ADD_A2 * CARRY_BITS_PER_ADD),
+                zero,
+            );
+            let mut qc = load_carry_shifted(cp.add(ADD_C2 * CARRY_BITS_PER_ADD), zero);
+            prefix_xor_4(&mut pa, &mut pc, &mut qa, &mut qc, zero);
+
+            let sa = state[la];
+            let sb = state[lb];
+            let sc = state[lc];
+            let sd = state[ld];
+            let m0 = msg[mx];
+            let m1 = msg[my];
+
+            let mut a1 = [zero; 8];
+            for k in 0..8 {
+                a1[k] = _mm512_ternarylogic_epi64(
+                    sa[k],
+                    sb[k],
+                    _mm512_xor_si512(m0[k], pa[k]),
+                    0x96,
+                );
+            }
+            // d1 = rot(sd ^ a1, 16) = ZMM shift by 4
+            let mut d1 = [zero; 8];
+            for k in 0..8 {
+                let j = (k + 4) & 7;
+                d1[k] = _mm512_xor_si512(sd[j], a1[j]);
+            }
+            let mut c1 = [zero; 8];
+            for k in 0..8 {
+                c1[k] = _mm512_ternarylogic_epi64(sc[k], d1[k], pc[k], 0x96);
+            }
+            // b1 = rot(sb ^ c1, 12) = ZMM shift by 3
+            let mut b1 = [zero; 8];
+            for k in 0..8 {
+                let j = (k + 3) & 7;
+                b1[k] = _mm512_xor_si512(sb[j], c1[j]);
+            }
+            let mut a2 = [zero; 8];
+            for k in 0..8 {
+                a2[k] = _mm512_ternarylogic_epi64(
+                    a1[k],
+                    b1[k],
+                    _mm512_xor_si512(m1[k], qa[k]),
+                    0x96,
+                );
+            }
+            // d2 = rot(d1 ^ a2, 8) = ZMM shift by 2
+            let mut d2 = [zero; 8];
+            for k in 0..8 {
+                let j = (k + 2) & 7;
+                d2[k] = _mm512_xor_si512(d1[j], a2[j]);
+            }
+            let mut c2 = [zero; 8];
+            for k in 0..8 {
+                c2[k] = _mm512_ternarylogic_epi64(c1[k], d2[k], qc[k], 0x96);
+            }
+            // b2 = rot(b1 ^ c2, 7) = 1 ZMM + 3 F128s -> valignq(s[(k+2)&7], s[(k+1)&7], 6)
+            let mut s = [zero; 8];
+            for k in 0..8 {
+                s[k] = _mm512_xor_si512(b1[k], c2[k]);
+            }
+            let mut b2 = [zero; 8];
+            for k in 0..8 {
+                b2[k] = _mm512_alignr_epi64(s[(k + 2) & 7], s[(k + 1) & 7], 6);
+            }
+
+            store_word(zp.add(base + CARRIES), &b2);
+            store_word(zp.add(base + CARRIES + WORD_BITS), &d2);
+            state[la] = a2;
+            state[lb] = b2;
+            state[lc] = c2;
+            state[ld] = d2;
+        }
+
+        for w in 0..8 {
+            let mut lo = [zero; 8];
+            let mut hi = [zero; 8];
+            for k in 0..8 {
+                lo[k] = _mm512_xor_si512(state[w][k], state[w + 8][k]);
+                hi[k] = _mm512_xor_si512(state[w + 8][k], cv[w][k]);
+            }
+            store_word(zp.add(out_lo_bit(w, 0)), &lo);
+            store_word(zp.add(out_hi_bit(w, 0)), &hi);
+        }
+        core::ptr::write_bytes(zp.add(USEFUL_BITS), 0, K - USEFUL_BITS);
+        z.set_len(K);
+    }
+    z
+}
+
+fn reconstruct_folded_blake3(roots: &[F128]) -> Vec<F128> {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    {
+        static SIMD_ON: crate::KFlag = crate::KFlag(true);
+        if *SIMD_ON {
+            return unsafe { reconstruct_folded_blake3_avx512(roots) };
+        }
+    }
+    reconstruct_folded_blake3_scalar(roots)
+}
+
 impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
     fn n_cols(&self) -> usize {
         K
@@ -1493,9 +1782,9 @@ impl flock_core::lincheck::LincheckCircuit for Blake3AdjointPlan {
     }
 
     fn root_reconstruct(&self) -> Option<fn(&[F128]) -> Vec<F128>> {
-        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             cfg!(target_arch = "x86_64") && std::env::var_os("FLOCK_NO_OVL_WORDS").is_none()
-        );
+        });
         (*ENABLED).then_some(reconstruct_folded_blake3)
     }
 
@@ -3165,8 +3454,7 @@ mod octa_scratch {
 
     /// Diagnostic only (`FLOCK_OCTA_DEBUG=1`): print each pass's layout.
     pub(super) fn debug() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_OCTA_DEBUG").is_some());
+        static ON: crate::KFlag = crate::KFlag(false);
         *ON
     }
 }
@@ -7485,6 +7773,51 @@ mod chain_e2e_tests {
                 flock_core::scratch::give_f128(b);
             }
         });
+    }
+
+    #[test]
+    fn reconstruct_folded_blake3_matches_plan_and_avx512() {
+        let plan = BLAKE3_ADJOINT_PLAN
+            .linear_fold
+            .get_or_init(|| BLAKE3_ADJOINT_PLAN.linear_fold_plan());
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next_f128 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let lo = state;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            F128::new(lo, state)
+        };
+        for pad in [0usize, 15] {
+            let roots: Vec<F128> = (0..plan.roots.len() + pad).map(|_| next_f128()).collect();
+            let got_scalar = reconstruct_folded_blake3_scalar(&roots);
+            let got = reconstruct_folded_blake3(&roots);
+            assert_eq!(got, got_scalar, "pad={pad}");
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            {
+                let got_simd = unsafe { reconstruct_folded_blake3_avx512(&roots) };
+                assert_eq!(got_simd, got_scalar, "avx512 mismatch pad={pad}");
+            }
+        }
+        let blocks = crate::seed_pipe::BlockSource::closed(4, 0x1337_beef);
+        let (z, a, b, _ab) = generate_witness_with_ab_packed_and_round1_inner_from(blocks, 4);
+        let point: Vec<F128> = (0..4).map(|_| next_f128()).collect();
+        let src_plan = flock_core::lincheck::RootFoldSource::with_reconstruct(&z, K_LOG, plan, None);
+        let src_words = flock_core::lincheck::RootFoldSource::with_reconstruct(
+            &z,
+            K_LOG,
+            plan,
+            Some(reconstruct_folded_blake3),
+        );
+        let ref_v = src_plan.fold(&z, K_LOG + 4, &point);
+        let got_v = src_words.fold(&z, K_LOG + 4, &point);
+        assert_eq!(got_v, ref_v, "RootFoldSource mismatch");
+        flock_core::scratch::give_f128(z);
+        flock_core::scratch::give_f128(a);
+        flock_core::scratch::give_f128(b);
     }
 
 }

@@ -1,5 +1,6 @@
-//! Whole partial row with eight register-carried accumulators.
-//! Scalar preparation replaces the compiler XMM packing; all clobbers are explicit.
+//! Whole partial-B row for modes 3 and 10 with register-carried accumulators.
+//! Zero GPR clobbers; scratch strictly within zmm0..zmm20; ZMM24..31 hold accumulators.
+//! FIRST clears ZMM24..31 via rename-zero idioms and falls through into NEXT.
 use super::*;
 core::arch::global_asm!(include_str!("blake3_witgen8_xor_partial3.S"),options(raw));
 unsafe extern "C"{fn flock_partial_gpr_free3_first();fn flock_partial_gpr_free3_next();}
@@ -9,14 +10,9 @@ let[mut a0,mut a1,mut a2,mut a3,mut a4,mut a5,mut a6,mut a7]=acc;
 if FIRST{
 core::arch::asm!("call {kernel}",kernel=sym flock_partial_gpr_free3_first,
 in("rdi")ap,
-inout("rsi")bp=>_,
+in("rsi")bp,
 in("rdx")ma,
 in("rcx")mb,
-lateout("r10")_,
-lateout("r11")_,
-lateout("r8")_,
-lateout("r9")_,
-lateout("rax")_,
 out("zmm24")a0,
 out("zmm25")a1,
 out("zmm26")a2,
@@ -50,14 +46,9 @@ options(pure,readonly));
 }else{
 core::arch::asm!("call {kernel}",kernel=sym flock_partial_gpr_free3_next,
 in("rdi")ap,
-inout("rsi")bp=>_,
+in("rsi")bp,
 in("rdx")ma,
 in("rcx")mb,
-lateout("r10")_,
-lateout("r11")_,
-lateout("r8")_,
-lateout("r9")_,
-lateout("rax")_,
 inout("zmm24")a0,
 inout("zmm25")a1,
 inout("zmm26")a2,

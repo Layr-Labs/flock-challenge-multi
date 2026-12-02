@@ -10,8 +10,7 @@ const NEON_TILE_T: usize = 8;
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn lincheck_qform_enabled() -> bool {
-    static QFORM: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LINCHECK_QFORM").is_none());
+    static QFORM: crate::KFlag = crate::KFlag(true);
     *QFORM
 }
 

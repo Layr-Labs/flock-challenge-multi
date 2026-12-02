@@ -9,8 +9,6 @@
 use super::F128;
 use core::arch::global_asm;
 global_asm!(include_str!("ab_leaf_accum.S"), options(raw));
-// Lane ab1: pair-major copies of the merged banks (window stride one row).
-global_asm!(include_str!("ab_leaf_accum_pmaj.S"), options(raw));
 global_asm!(include_str!("ab_leaf_accum_ns.S"), options(raw));
 global_asm!(include_str!("ab_poly_finalize_f128.S"), options(raw));
 // FLOCK_AB_NOVZU=1 alternates: interpolate kernels without the trailing vzeroupper.
@@ -411,48 +409,12 @@ unsafe extern "C" {
     fn flock_ab_merged_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_merged_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_pmaj_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns32_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_ns16_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsh_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
     fn flock_ab_ns32p_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nsla_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank0_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank0_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank0_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank2_m0(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank2_m1(source: *const u8, matrices: *const u64, leaves: *mut u8);
-    fn flock_ab_nshp_bank2_m2(source: *const u8, matrices: *const u64, leaves: *mut u8);
 }
 
 #[unsafe(no_mangle)]
@@ -487,43 +449,11 @@ unsafe extern "C" fn flock_ab_poly_band(
         // contiguous 59 KiB span and the band is read as ONE sequential stream.
         let (bank0, bank2, pair_bytes, half): (Bank, Bank, usize, usize) = match layout {
             0 => (bank0, bank2, 1856, 896),
-            1 => match mode {
-                0 => (flock_ab_pmaj_bank0_m0, flock_ab_pmaj_bank2_m0, 32 * 1856, 896),
-                1 => (flock_ab_pmaj_bank0_m1, flock_ab_pmaj_bank2_m1, 32 * 1856, 896),
-                _ => (flock_ab_pmaj_bank0_m2, flock_ab_pmaj_bank2_m2, 32 * 1856, 896),
-            },
-            32 => match mode {
-                0 => (flock_ab_ns32_bank0_m0, flock_ab_ns32_bank2_m0, 1792, 896),
-                1 => (flock_ab_ns32_bank0_m1, flock_ab_ns32_bank2_m1, 1792, 896),
-                _ => (flock_ab_ns32_bank0_m2, flock_ab_ns32_bank2_m2, 1792, 896),
-            },
-            16 => match mode {
-                0 => (flock_ab_ns16_bank0_m0, flock_ab_ns16_bank2_m0, 2 * 1792, 2 * 896),
-                1 => (flock_ab_ns16_bank0_m1, flock_ab_ns16_bank2_m1, 2 * 1792, 2 * 896),
-                _ => (flock_ab_ns16_bank0_m2, flock_ab_ns16_bank2_m2, 2 * 1792, 2 * 896),
-            },
-            // split halves: 64 streams of 896 B per pair
-            64 => match mode {
-                0 => (flock_ab_nsh_bank0_m0, flock_ab_nsh_bank2_m0, 896, 32 * 64 * 896),
-                1 => (flock_ab_nsh_bank0_m1, flock_ab_nsh_bank2_m1, 896, 32 * 64 * 896),
-                _ => (flock_ab_nsh_bank0_m2, flock_ab_nsh_bank2_m2, 896, 32 * 64 * 896),
-            },
-            65 => match mode {
-                0 => (flock_ab_nshp_bank0_m0, flock_ab_nshp_bank2_m0, 896, 32 * 15 * 4096 + 2048),
-                1 => (flock_ab_nshp_bank0_m1, flock_ab_nshp_bank2_m1, 896, 32 * 15 * 4096 + 2048),
-                _ => (flock_ab_nshp_bank0_m2, flock_ab_nshp_bank2_m2, 896, 32 * 15 * 4096 + 2048),
-            },
             // 32 streams, hole-free 1792 B pairs, stream stride 29 pages
             33 => match mode {
                 0 => (flock_ab_ns32p_bank0_m0, flock_ab_ns32p_bank2_m0, 1792, 896),
                 1 => (flock_ab_ns32p_bank0_m1, flock_ab_ns32p_bank2_m1, 1792, 896),
                 _ => (flock_ab_ns32p_bank0_m2, flock_ab_ns32p_bank2_m2, 1792, 896),
-            },
-            // incumbent layout, software prefetch one half-row ahead
-            2 => match mode {
-                0 => (flock_ab_nsla_bank0_m0, flock_ab_nsla_bank2_m0, 1856, 896),
-                1 => (flock_ab_nsla_bank0_m1, flock_ab_nsla_bank2_m1, 1856, 896),
-                _ => (flock_ab_nsla_bank0_m2, flock_ab_nsla_bank2_m2, 1856, 896),
             },
             _ => unreachable!(),
         };
@@ -1609,6 +1539,10 @@ mod tests {
             false,
         );
         let prep = Prepared::new(&mats).expect("valid mats");
+        let prep_direct = Prepared::from_scales(&scales);
+        assert_eq!(prep_direct.m0, prep.m0, "from_scales m0 mismatch");
+        assert_eq!(prep_direct.m2, prep.m2, "from_scales m2 mismatch");
+        assert_eq!(prep_direct.merged, prep.merged, "from_scales merged mismatch");
         let mut scratch = vec![0u8; SCRATCH_DATA_BYTES + 63];
         let mut out_plane = vec![0xa5u8; 128 * 1024];
         let mut out_f128 = vec![0x5au8; 128 * 1024];
