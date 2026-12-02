@@ -550,6 +550,22 @@ fn v2_dsteal_mode() -> u8 {
     *M
 }
 
+/// Locality-first shared drain (default on): while a pair's producer is
+/// still running, only its own SMT-sibling hasher (shared L1/L2 with the
+/// producer that just wrote the 128 KiB block) takes blocks from that ring;
+/// other workers take from it only when the ring is backed up (>= 2 queued)
+/// or its producer is finished. Without this, an idle hasher scanning all
+/// eight rings wins roughly seven of eight blocks and pulls each from a
+/// remote core's modified lines. Which worker hashes a block never changes
+/// its leaves or parents, so the bytes are identical.
+/// `FLOCK_NO_DEEP_BAL=1` restores the any-ring-any-time drain.
+#[cfg(target_os = "linux")]
+fn deep_bal_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DEEP_BAL").is_none());
+    *ON
+}
+
 #[cfg(target_os = "linux")]
 fn deep_split_depth() -> usize {
     static D: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
@@ -749,6 +765,13 @@ impl DeepQueue {
     fn is_empty(&self) -> bool {
         use std::sync::atomic::Ordering;
         self.head.load(Ordering::Acquire) <= self.tail.load(Ordering::Acquire)
+    }
+    /// Blocks currently queued (racy snapshot; scheduling heuristics only).
+    fn queued(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.head
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.tail.load(Ordering::Relaxed))
     }
     fn pop(&self) -> Option<DeepBlock> {
         use std::sync::atomic::Ordering;
@@ -5598,6 +5621,7 @@ impl AdditiveNttF128 {
             };
             // Shared drain: own ring first, then every other pair's, until
             // all producers are done and every ring is empty.
+            let bal = deep_bal_enabled();
             let steal_here = dsteal == 2 || (dsteal == 1 && producer);
             let help = |own: usize| loop {
                 if steal_here {
@@ -5644,7 +5668,11 @@ impl AdditiveNttF128 {
                 }
                 let mut got = false;
                 for k in 1..n_pairs {
-                    if let Some(b) = queues[(own + k) % n_pairs].try_pop() {
+                    let oq = &queues[(own + k) % n_pairs];
+                    if bal && !oq.done.load(Ordering::Acquire) && oq.queued() < 2 {
+                        continue;
+                    }
+                    if let Some(b) = oq.try_pop() {
                         run(b);
                         got = true;
                         break;
