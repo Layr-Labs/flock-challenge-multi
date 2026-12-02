@@ -766,25 +766,28 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
         let cfold8 = &cfold8;
         let b_kappa8 = kernels::x86_64::OctaBC8Kappa::new(cfold8);
         let b_kappa8 = &*b_kappa8;
-        let leaf8 = |g: usize| -> R345Sums {
+        let tail = crate::zerocheck::octa_layout::OctaTail::new(groups, cpc);
+        let leaf8 = |task: usize| -> R345Sums {
+            let (g, first_octa, count) = tail.range(task);
+            let low = first_octa * 16;
+            let width = count * 16;
             let (kpair, t) = (g / per_k, g % per_k);
-            let stream = kpair * 1024 + t * cpc;
+            let stream = kpair * 1024 + t * cpc + first_octa;
             let c0 = 2048 * kpair + t * cpc;
             let x_hi: [usize; 8] =
                 core::array::from_fn(|lane| (c0 + 65536 * (lane / 2) + 1024 * (lane % 2)) / cpc);
-            if rec {
+            if rec && first_octa == 0 {
                 let th = rayon::current_thread_index().map_or(u8::MAX, |t| t.min(250) as u8);
                 for x in x_hi {
                     crate::flat_par::SL1_OWN[x].store(th, core::sync::atomic::Ordering::Relaxed);
                 }
             }
-            // SAFETY: the eight chunks of a leaf are distinct incumbent
-            // chunks and every incumbent chunk belongs to exactly one leaf,
-            // so all writes are disjoint; both tables outlive the join.
+            // Each task writes a disjoint octa range of eight distinct
+            // output chunks. A31 partitions only at four-octa boundaries.
             let outs: [(*mut F128, *mut F128); 8] = core::array::from_fn(|lane| unsafe {
                 (
-                    (ao as *mut F128).add(x_hi[lane] * chunk_a),
-                    (bo as *mut F128).add(x_hi[lane] * chunk_b),
+                    (ao as *mut F128).add(x_hi[lane] * chunk_a + first_octa * (chunk_a / cpc)),
+                    (bo as *mut F128).add(x_hi[lane] * chunk_b + first_octa * (chunk_b / cpc)),
                 )
             });
             let (ap, bp) = unsafe {
@@ -798,7 +801,7 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
                 ($nt:literal, $b7:literal, $a31:literal) => {
                     unsafe {
                         kernels::x86_64::fold3_octa_blocks_casc_x86::<$nt, $b7, $a31>(
-                            ap, bp, &outs, &eq_h, lo_size, cfold8, b_kappa8, wt_casc, bc, kappa6,
+                            ap, bp, &outs, &eq_h, width, cfold8, b_kappa8, &wt_casc[low..low + width], bc, kappa6,
                         )
                     }
                 };
@@ -814,9 +817,9 @@ pub(crate) fn fold3_from_packed_and_round_pair_lookahead_casc(
             (out[0], out[1], [out[2], out[3], out[4], out[5], out[6], out[7]], la7)
         };
         if crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
-            crate::flat_par::team_map_reduce(groups, leaf8, id, op)
+            crate::flat_par::team_map_reduce(tail.tasks, leaf8, id, op)
         } else {
-            (0..groups).into_par_iter().map(leaf8).reduce(id, op)
+            (0..tail.tasks).into_par_iter().map(leaf8).reduce(id, op)
         }
     });
     #[cfg(not(all(
