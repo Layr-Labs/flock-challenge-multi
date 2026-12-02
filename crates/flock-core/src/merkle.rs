@@ -286,6 +286,30 @@ const BLAKE3_IV: [u32; 8] = [
 #[path = "merkle_contiguous.rs"]
 mod contiguous;
 
+/// The three transient edges of a ranked 128-leaf L0 slab.
+#[inline]
+pub(crate) fn try_cut3_1k(data: &[u8], out: &mut [Hash], kind: HashKind) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux",
+              target_feature = "avx512f", target_feature = "avx512vl"))]
+    if kind == HashKind::Blake3 && data.len() == 128 * 1024 && out.len() == 16 {
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var_os("FLOCK_NO_MK2_PARENT_PLANES").is_none());
+        if *ENABLED {
+            contiguous::cut3_1k(data, out);
+            #[cfg(feature = "hash-count")]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                hash_count::LEAF_CALLS.fetch_add(128, Relaxed);
+                hash_count::LEAF_COMPRESSIONS.fetch_add(128 * 16, Relaxed);
+                hash_count::PAIR_CALLS.fetch_add(64 + 32 + 16, Relaxed);
+            }
+            return true;
+        }
+    }
+    let _ = (data, out, kind);
+    false
+}
+
 const BLAKE3_CHUNK_START: u8 = 1;
 const BLAKE3_CHUNK_END: u8 = 2;
 const BLAKE3_PARENT: u8 = 4;
