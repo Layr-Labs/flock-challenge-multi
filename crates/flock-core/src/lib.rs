@@ -2039,3 +2039,5 @@ fn linux_physical_cores() -> Option<usize> {
 // d6 re-run 045405
 // d6 B 045713
 // d6 AB-snipe 045857
+// refile-after-cancel 1 2026-12-02T01:30:18Z
+// refile-after-cancel 2 2026-12-02T01:36:27Z
