@@ -4495,6 +4495,27 @@ fn transpose_forward_ntt_sparse_inner_dead(
             .zip(win_run.par_chunks(wins_per_chunk))
             .enumerate()
             .for_each_init(Vec::<F128>::new, |scratch, (c, (chunk, wr_chunk))| {
+                if fuse_pass_a && sparse_trie {
+                    if let Some(&(rs, _)) = wr_chunk.iter().find(|&&(s, e)| s != e) {
+                        let &(_, re) = wr_chunk.iter().rfind(|&&(s, e)| s != e).unwrap();
+                        if (re - rs) as usize <= wr_chunk.len() / 2 {
+                            sparse_window::expand(
+                                ntt,
+                                log_d,
+                                log_d - split,
+                                c,
+                                positions,
+                                values,
+                                &order[rs as usize..re as usize],
+                                chunk,
+                            );
+                            return;
+                        }
+                    } else {
+                        chunk.fill(F128::ZERO);
+                        return;
+                    }
+                }
                 let w_base = c << wins_per_chunk_log;
                 for (wi, (dst, &(rs, re))) in chunk
                     .chunks_exact_mut(1usize << k)
@@ -17906,6 +17927,5 @@ mod tests {
         }
     }
 }
-
 
 
