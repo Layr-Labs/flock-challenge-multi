@@ -1731,6 +1731,40 @@ unsafe fn fold32_oct_regs_to_4(
     }
 }
 
+/// Interpolate at the eight Boolean corners. The eight equality weights sum
+/// to one, so the corner at zero can be added directly after the seven
+/// weighted differences have been reduced.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline(always)]
+unsafe fn fold32_oct_barycentric(
+    x: [core::arch::x86_64::__m512i; 8],
+    weights: &[core::arch::x86_64::__m512i; 7],
+    mixed_weights: &[core::arch::x86_64::__m512i; 7],
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::*;
+    unsafe {
+        let product = |i: usize| {
+            let d = _mm512_xor_si512(x[0], x[i + 1]);
+            let mixed = _mm512_xor_si512(d, _mm512_shuffle_epi32::<0x4e>(d));
+            WideGhashX4 {
+                lo: _mm512_clmulepi64_epi128::<0x00>(d, weights[i]),
+                hi: _mm512_clmulepi64_epi128::<0x11>(d, weights[i]),
+                mid: _mm512_clmulepi64_epi128::<0x00>(mixed, mixed_weights[i]),
+            }
+        };
+        let mut acc = product(0);
+        for i in [1, 3, 5] {
+            let p = product(i);
+            let q = product(i + 1);
+            acc.lo = _mm512_ternarylogic_epi64::<0x96>(acc.lo, p.lo, q.lo);
+            acc.hi = _mm512_ternarylogic_epi64::<0x96>(acc.hi, p.hi, q.hi);
+            acc.mid = _mm512_ternarylogic_epi64::<0x96>(acc.mid, p.mid, q.mid);
+        }
+        acc.mid = _mm512_ternarylogic_epi64::<0x96>(acc.mid, acc.lo, acc.hi);
+        _mm512_xor_si512(x[0], acc.reduce_lanes())
+    }
+}
+
 /// Deeper-cascade plain level: folds `X_a, X_b, X_c` of octet-layout inputs
 /// (eight inputs per output) and accumulates the next round's message plus its
 /// deferred quadratic exactly like [`fold2_and_message_lookahead_defer_wtab_x86`]
@@ -1763,6 +1797,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
     const OUT_LM: bool,
     const B7: bool,
     const A31: bool,
+    const KARA: bool,
 >(
     a_in: *const F128,
     b_in: *const F128,
@@ -1793,6 +1828,25 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
             bc(rb * rc),
             bc(ra * rb * rc),
         ];
+        let weights = if KARA {
+            core::array::from_fn(|i| {
+                let corner = i + 1;
+                let coordinate = |bit: usize, v: F128| {
+                    if (corner & (1usize << bit)) != 0usize { v } else { F128::ONE + v }
+                };
+                bc(coordinate(0, ra) * coordinate(1, rb) * coordinate(2, rc))
+            })
+        } else {
+            [_mm512_setzero_si512(); 7]
+        };
+        let mixed = weights.map(|w| _mm512_xor_si512(w, _mm512_shuffle_epi32::<0x4e>(w)));
+        let fold = |x| {
+            if KARA {
+                fold32_oct_barycentric(x, &weights, &mixed)
+            } else {
+                fold32_oct_regs_to_4(x, &r)
+            }
+        };
         let mut acc = [WideGhashX4::zero(); 8];
         let wt_ptr = wt.as_ptr();
         const PF_OFF: usize = 2 * ZC_TAIL_PF_TILES * 64 * core::mem::size_of::<F128>();
@@ -1815,7 +1869,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                     let x: [__m512i; 8] = core::array::from_fn(|j| {
                         if j == 7 { z7 } else { _mm512_loadu_si512(p.add(4 * j).cast::<__m512i>()) }
                     });
-                    fold32_oct_regs_to_4(x, &r)
+                    fold(x)
                 };
                 let (oa0, oa1, oa2, oa3) = if A31 {
                     let z7 = a31_unpack(a_src.add(112));
@@ -1837,7 +1891,7 @@ pub(crate) unsafe fn fold3_oct_and_message_lookahead_wtab_x86<
                         _mm_prefetch(pb.wrapping_add(64 * (step * k + j)), _MM_HINT_T0);
                     }
                     if B7 {
-                        fold32_oct_regs_to_4(b7_unpack(b_src.add(28 * k), kv, kv6, kv7), &r)
+                        fold(b7_unpack(b_src.add(28 * k), kv, kv6, kv7))
                     } else {
                         fold32_oct_to_4(b_src.add(32 * k), &r)
                     }
@@ -9254,6 +9308,7 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
@@ -9261,9 +9316,9 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
     use crate::field::gf2_128::x86_64::{f128x4_extract, ghash_mul_x4_split, ghash_shift64_x4};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
-    debug_assert!(bk.b_mats.len() >= lo_size / 32);
+    debug_assert!(bk.b_mats.len() >= 4 * first_octa + lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
-    assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
+    assert!(bk.b_kappa.len() >= 32 * first_octa + lo_size / 4, "octa-major round two needs the B constants");
     use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
     unsafe {
         // [lane half][row-quad h][accumulator]: both windows of a 16-row set
@@ -9272,8 +9327,8 @@ unsafe fn round2_octa_blocks_r4_red_schoolbook(
         let mut acc4 = [[WideGhashX4::zero(); 10]; 2];
         let a_even = bk.a_mats.as_ptr().cast::<u64>();
         let a_odd = bk.a_odd.as_ptr().cast::<u64>();
-        let b_mats = bk.b_mats.as_ptr();
-        let b_kappa = bk.b_kappa.as_ptr();
+        let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
+        let b_kappa = bk.b_kappa.as_ptr().add(32 * first_octa);
         let zero = _mm512_setzero_si512();
         // [window parity][row-group][lane half]
         let mut ra = [[[zero; 2]; 8]; 2];
@@ -9807,6 +9862,7 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
@@ -9815,17 +9871,17 @@ unsafe fn round2_octa_blocks_r4_red_kara_v2(
     use crate::zerocheck::octa_layout::{A_OCTA_BYTES, B_OCTA_BYTES, B_WIN_OFF};
     use core::arch::x86_64::*;
     debug_assert!(lo_size >= 128 && lo_size.is_multiple_of(128));
-    debug_assert!(bk.b_mats.len() >= lo_size / 32);
+    debug_assert!(bk.b_mats.len() >= 4 * first_octa + lo_size / 32);
     assert_eq!(bk.a_odd.len(), 4, "octa-major round two needs the odd-window matrix sets");
-    assert!(bk.b_kappa.len() >= lo_size / 4, "octa-major round two needs the B constants");
+    assert!(bk.b_kappa.len() >= 32 * first_octa + lo_size / 4, "octa-major round two needs the B constants");
     unsafe {
         let zero = _mm512_setzero_si512();
         let mut acc = [[[[zero; 2]; 8]; 2]; 3];
         let mut acc4 = [[[zero; 2]; 10]; 3];
         let a_even = bk.a_mats.as_ptr().cast::<u64>();
         let a_odd = bk.a_odd.as_ptr().cast::<u64>();
-        let b_mats = bk.b_mats.as_ptr();
-        let b_kappa = bk.b_kappa.as_ptr();
+        let b_mats = bk.b_mats.as_ptr().add(4 * first_octa);
+        let b_kappa = bk.b_kappa.as_ptr().add(32 * first_octa);
         let n_octas = lo_size / 128;
         if n_octas > 0 {
             let bt = _mm512_loadu_si512(OCTA_PLANE_OUT.as_ptr().cast::<__m512i>());
@@ -9939,6 +9995,7 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
     a_blk: *const u8,
     b_blk: *const u8,
     lo_size: usize,
+    first_octa: usize,
     bk: &R2EqBake,
     eq_hi: &[F128; 8],
 ) -> ([core::arch::x86_64::__m512i; 8], [core::arch::x86_64::__m512i; 10]) {
@@ -9946,9 +10003,9 @@ pub(crate) unsafe fn round2_octa_blocks_r4_red_x86(
         std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R2_KARA_V2").is_none());
     unsafe {
         if *USE_KARA_V2 {
-            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, bk, eq_hi)
+            round2_octa_blocks_r4_red_kara_v2(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         } else {
-            round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, bk, eq_hi)
+            round2_octa_blocks_r4_red_schoolbook(a_blk, b_blk, lo_size, first_octa, bk, eq_hi)
         }
     }
 }
@@ -10092,9 +10149,9 @@ mod octa_round2_tests {
                         for i in 0..10 { want4[i] = _mm512_xor_si512(want4[i], ghash_mul_x4_split(red4[i], w, w64)); }
                     }
                 }
-                let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                let (got, got4) = round2_octa_blocks_r4_red_schoolbook(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
                 assert_eq!(r2_r4_finish(&got, &got4, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "schoolbook case={case}");
-                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, &bk, &eq_hi);
+                let (got_v2, got4_v2) = round2_octa_blocks_r4_red_kara_v2(blk_a.as_ptr(), blk_b.as_ptr(), lo, 0, &bk, &eq_hi);
                 assert_eq!(r2_r4_finish(&got_v2, &got4_v2, &bk, &lw), r2_r4_finish(&want, &want4, &bk, &lw), "kara_v2 case={case}");
             }
         }
@@ -10186,7 +10243,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($bb:expr, $w:expr) => {{
                 let w = $w;
                 if (2..30).contains(&w) {
-                    let wf = w + 4;
+                    let wf = w + 1;
                     let pf_off = if wf >= 30 { B_OCTA_BYTES + B_WIN_OFF[wf - 30] } else { B_WIN_OFF[wf - 2] };
                     for l in 0..7usize {
                         _mm_prefetch($bb.wrapping_add(pf_off + 64 * l).cast::<i8>(), _MM_HINT_T0);
@@ -10204,7 +10261,7 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
             ($ab:expr, $bb:expr, $w0:expr) => {{
                 let w0 = $w0;
                 for l in 0..16usize {
-                    _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                    _mm_prefetch($ab.wrapping_add((w0 + 2) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                 }
                 let [a0, a1, a2, a3] = gfni_fold_octa_block_pair2_c8_registers($ab.add(w0 * 512), cfold8);
                 ra[w0] = [a0, a1];
@@ -10213,14 +10270,14 @@ pub(crate) unsafe fn fold3_octa_blocks_casc_x86<const NT_OUT: bool, const B7: bo
                 fold_b_win!($bb, w0 + 1);
                 if w0 + 3 < 31 {
                     for l in 0..16usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     let [a4, a5, a6, a7] = gfni_fold_octa_block_pair2_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                     ra[w0 + 2] = [a4, a5];
                     ra[w0 + 3] = [a6, a7];
                 } else {
                     for l in 0..8usize {
-                        _mm_prefetch($ab.wrapping_add((w0 + 6) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch($ab.wrapping_add((w0 + 4) * 512 + 64 * l).cast::<i8>(), _MM_HINT_T0);
                     }
                     ra[w0 + 2] = gfni_fold_octa_block_g0_c8_registers($ab.add((w0 + 2) * 512), cfold8);
                 }
@@ -10579,10 +10636,10 @@ mod r4_canonical_pair_tests {
                 let mut bo = vec![F128::ZERO; 2 * lo];
                 let sums = unsafe {
                     if b7 {
-                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, true, false>(
+                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, true, false, false>(
                             a.as_ptr(), b7_ref.as_ptr(), ao.as_mut_ptr(), bo.as_mut_ptr(), rho, lo, &wt, &kc)
                     } else {
-                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, false, false>(
+                        fold3_oct_and_message_lookahead_wtab_x86::<false, false, false, false, false>(
                             a.as_ptr(), b.as_ptr(), ao.as_mut_ptr(), bo.as_mut_ptr(), rho, lo, &wt, &kc)
                     }
                 };
