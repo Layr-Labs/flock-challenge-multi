@@ -5,6 +5,21 @@
 .byte 57,49,41,33,25,17,9,1, 61,53,45,37,29,21,13,5
 .byte 58,50,42,34,26,18,10,2, 62,54,46,38,30,22,14,6
 .byte 59,51,43,35,27,19,11,3, 63,55,47,39,31,23,15,7
+/* The last group has five rows. Each selector takes the four low rows
+ * from their packed half and the fifth directly from its source vector.
+ * Opmask bits clear the three absent rows in each eight-byte matrix. */
+.Lpf_eq_tail_idx:
+/* Within a qword, GFNI reads rows 7 down to 0. Row 4 comes from the
+ * second table, whose byte indices begin at 64. Rows 3..0 occupy
+ * qword offsets 40, 32, 8 and 0 in the first table. The upper four
+ * chunks select the odd 128-bit lanes of that table, 16 bytes later. */
+.irp chunk,0,1,2,3,4,5,6,7
+    .irp col,0,4,1,5,2,6,3,7
+        .byte 0, 0, 0, 64+8*\chunk+\col
+        .byte 40+16*(\chunk/4)+\col, 32+16*(\chunk/4)+\col
+        .byte 8+16*(\chunk/4)+\col, 16*(\chunk/4)+\col
+    .endr
+.endr
 .p2align 4
 .Lpf_eq_mask_q0:
 .quad 0x00000000ffffffff, 0
@@ -16,6 +31,13 @@ vshufi64x2 \reg, \h0, \h1, \imm
 vpermb \reg, zmm24, \reg
 vgf2p8affineqb \reg, zmm25, \reg, 0
 vmovdqa64 [rcx + (\chunk)*256 + (\q)*64], \reg
+.endm
+
+.macro ab_pf_eq_tail_chunk half, chunk
+vmovdqa64 zmm8, [rip + .Lpf_eq_tail_idx + (\chunk)*64]
+vpermi2b zmm8 {k1} {z}, \half, zmm4
+vgf2p8affineqb zmm8, zmm25, zmm8, 0
+vmovdqa64 [rcx + (\chunk)*256 + 192], zmm8
 .endm
 
 .macro ab_pf_eq_grp q
@@ -106,7 +128,6 @@ ab_pf_eq_grp 0
 ab_pf_eq_grp 1
 ab_pf_eq_grp 2
 /* Group 3: rows 24..28 only (rows 29..31 are identically zero) */
-vpxorq zmm26, zmm26, zmm26
 vmovdqu64 zmm0, [rdi + 24*64]
 vmovdqu64 zmm1, [rdi + 25*64]
 vmovdqu64 zmm2, [rdi + 26*64]
@@ -116,24 +137,20 @@ vpunpcklqdq zmm8,  zmm0, zmm1
 vpunpckhqdq zmm9,  zmm0, zmm1
 vpunpcklqdq zmm10, zmm2, zmm3
 vpunpckhqdq zmm11, zmm2, zmm3
-vpunpcklqdq zmm12, zmm4, zmm26
-vpunpckhqdq zmm13, zmm4, zmm26
 vshufi64x2 zmm0, zmm8,  zmm10, 0x88
 vshufi64x2 zmm2, zmm8,  zmm10, 0xDD
 vshufi64x2 zmm1, zmm9,  zmm11, 0x88
 vshufi64x2 zmm3, zmm9,  zmm11, 0xDD
-vshufi64x2 zmm4, zmm12, zmm26, 0x88
-vshufi64x2 zmm6, zmm12, zmm26, 0xDD
-vshufi64x2 zmm5, zmm13, zmm26, 0x88
-vshufi64x2 zmm7, zmm13, zmm26, 0xDD
-ab_pf_eq_bt_store zmm8,  zmm0, zmm4, 0x88, 0, 3
-ab_pf_eq_bt_store zmm9,  zmm1, zmm5, 0x88, 1, 3
-ab_pf_eq_bt_store zmm10, zmm2, zmm6, 0x88, 2, 3
-ab_pf_eq_bt_store zmm11, zmm3, zmm7, 0x88, 3, 3
-ab_pf_eq_bt_store zmm12, zmm0, zmm4, 0xDD, 4, 3
-ab_pf_eq_bt_store zmm13, zmm1, zmm5, 0xDD, 5, 3
-ab_pf_eq_bt_store zmm14, zmm2, zmm6, 0xDD, 6, 3
-ab_pf_eq_bt_store zmm15, zmm3, zmm7, 0xDD, 7, 3
+mov rax, 0xf8f8f8f8f8f8f8f8
+kmovq k1, rax
+ab_pf_eq_tail_chunk zmm0, 0
+ab_pf_eq_tail_chunk zmm1, 1
+ab_pf_eq_tail_chunk zmm2, 2
+ab_pf_eq_tail_chunk zmm3, 3
+ab_pf_eq_tail_chunk zmm0, 4
+ab_pf_eq_tail_chunk zmm1, 5
+ab_pf_eq_tail_chunk zmm2, 6
+ab_pf_eq_tail_chunk zmm3, 7
 vbroadcasti32x4 zmm24, XMMWORD PTR [rsi + 0]
 vbroadcasti32x4 zmm25, XMMWORD PTR [rsi + 16]
 vbroadcasti32x4 zmm26, XMMWORD PTR [rsi + 32]
@@ -238,6 +255,7 @@ vmovdqa64 [rdx - 64], zmm21
 ret
 .size flock_ab_poly_finalize_f128_eq_rs,.-flock_ab_poly_finalize_f128_eq_rs
 
+.purgem ab_pf_eq_tail_chunk
 .purgem ab_pf_eq_bt_store
 .purgem ab_pf_eq_grp
 .purgem ab_pf_eq_half
