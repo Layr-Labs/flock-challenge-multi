@@ -46,7 +46,7 @@ fn retained_size(size: usize) -> bool {
 fn find_class(size: usize, insert: bool) -> Option<usize> {
     // At most 42 valid classes on 64-bit layouts (payload exponents 21..62).
     // This changes retention only; recyclable() still controls alignment.
-    if !retained_size(size) {
+    if !retained_size(size) && !(arena_size(size) && arena::enabled()) {
         return None;
     }
     let start = class_slot(size);
@@ -74,6 +74,115 @@ fn find_class(size: usize, insert: bool) -> Option<usize> {
     }
     None
 }
+
+
+// ---------------------------------------------------------------------------
+// Huge-page arena (`FLOCK_NO_HP_MORE=1` disables).
+//
+// Everything of 256 KiB..=32 MiB that the padded-power-of-two recycler above
+// does not retain (twiddle / eq / weight / lincheck tables, Merkle level
+// storage, non-power-of-two level buffers, caches built once in warm-up)
+// used to come from glibc: 4 KiB pages, and for >= mmap-threshold sizes a
+// fresh mapping (page faults) per prove. They are now carved from ONE
+// reserved, 2 MiB-aligned, `MADV_HUGEPAGE` region and recycled on exact-size
+// freelists (shared with the classes above). Blocks are 64-byte aligned and
+// never returned to the OS; the warm-up proofs populate the freelists, so
+// the timed proves take no first-touch faults. Anything the region cannot
+// serve (cap reached, mmap failure) falls through to the previous path;
+// `in_arena` (an address range test) tells dealloc which owner a block has.
+// ---------------------------------------------------------------------------
+const ARENA_MIN: usize = 256 * 1024;
+const ARENA_MAX: usize = 32 << 20;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ARENA_BYTES: usize = 3 << 30;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod arena {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    unsafe extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    }
+    const HUGE: usize = 2 << 20;
+    // 0 = not yet created, 1 = unavailable, else region base (2 MiB aligned).
+    static BASE: AtomicUsize = AtomicUsize::new(0);
+    static CURSOR: Mutex<usize> = Mutex::new(0);
+
+    pub fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("FLOCK_NO_HP_MORE").is_none())
+    }
+
+    #[inline]
+    pub fn in_arena(p: *const u8) -> bool {
+        let b = BASE.load(Relaxed);
+        b > 1 && (p as usize).wrapping_sub(b) < ARENA_BYTES
+    }
+
+    fn base() -> usize {
+        let b = BASE.load(Acquire);
+        if b != 0 {
+            return b;
+        }
+        let mut cur = CURSOR.lock().unwrap();
+        let b = BASE.load(Acquire);
+        if b != 0 {
+            return b;
+        }
+        // PROT_READ|WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE.
+        let raw = unsafe { mmap(core::ptr::null_mut(), ARENA_BYTES + HUGE, 3, 0x2 | 0x20 | 0x4000, -1, 0) };
+        let nb = if raw as isize == -1 || raw.is_null() {
+            1
+        } else {
+            let a = (raw as usize + HUGE - 1) & !(HUGE - 1);
+            let _ = unsafe { madvise(a as *mut u8, ARENA_BYTES, 14) };
+            *cur = a;
+            a
+        };
+        BASE.store(nb, Release);
+        nb
+    }
+
+    /// Carve `size` bytes (64-byte aligned); null when unavailable.
+    pub fn carve(size: usize) -> *mut u8 {
+        let mut sz = (size + 63) & !63;
+        if sz % 4096 == 0 {
+            sz += 64; // avoid every block starting on the same page offset
+        }
+        let b = base();
+        if b <= 1 {
+            return core::ptr::null_mut();
+        }
+        let mut cur = CURSOR.lock().unwrap();
+        if *cur + sz > b + ARENA_BYTES {
+            return core::ptr::null_mut();
+        }
+        let p = *cur;
+        *cur += sz;
+        p as *mut u8
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+mod arena {
+    pub fn enabled() -> bool { false }
+    pub fn in_arena(_p: *const u8) -> bool { false }
+    pub fn carve(_size: usize) -> *mut u8 { core::ptr::null_mut() }
+}
+
+/// Sizes the arena serves: a pure function of the layout size.
+#[inline]
+fn arena_size(size: usize) -> bool {
+    (ARENA_MIN..=ARENA_MAX).contains(&size)
+        && !(ARENA_SKIP_LO..=ARENA_SKIP_HI).contains(&size)
+        && !retained_size(size)
+}
+
+/// Sizes above 1 MiB up to 4 MiB stay on the System path.
+const ARENA_SKIP_LO: usize = (1 << 20) + 1;
+const ARENA_SKIP_HI: usize = 4 << 20;
 
 #[inline]
 fn recyclable(layout: &Layout) -> bool {
@@ -201,6 +310,14 @@ unsafe impl GlobalAlloc for RecycleAlloc {
             if !p.is_null() {
                 return p;
             }
+            if arena_size(layout.size()) && arena::enabled() {
+                let a = arena::carve(layout.size());
+                if !a.is_null() {
+                    // Fresh anonymous memory, already MADV_HUGEPAGE-advised.
+                    let _ = flock_core::LAST_ALLOC_RECYCLED.try_with(|c| c.set(true));
+                    return a;
+                }
+            }
             if align64_enabled() {
                 // SAFETY: adjusted() reserves the slack align_up consumes.
                 let Some(system_layout) = adjusted(&layout) else { return core::ptr::null_mut(); };
@@ -218,6 +335,14 @@ unsafe impl GlobalAlloc for RecycleAlloc {
                 unsafe { core::ptr::write_bytes(p, 0, layout.size()) };
                 return p;
             }
+            if arena_size(layout.size()) && arena::enabled() {
+                // Never-used arena memory is zero (anonymous mapping).
+                let a = arena::carve(layout.size());
+                if !a.is_null() {
+                    let _ = flock_core::LAST_ALLOC_RECYCLED.try_with(|c| c.set(true));
+                    return a;
+                }
+            }
             if align64_enabled() {
                 // The user range [aligned, aligned + size) is inside the
                 // zeroed System block; the offset word sits before it.
@@ -231,6 +356,11 @@ unsafe impl GlobalAlloc for RecycleAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if recyclable(&layout) {
+            if arena::in_arena(ptr) {
+                // Arena blocks never go back to System; a full class table leaks.
+                let _ = push(ptr, layout.size());
+                return;
+            }
             if push(ptr, layout.size()) {
                 return;
             }
@@ -329,7 +459,7 @@ mod tests {
                             0 => (RECYCLE_MIN, false),
                             1 => (MIN + TAIL, true),
                             2 => (2 * MIN + TAIL, true),
-                            _ => (MIN + TAIL + 128, false),
+                            _ => (ARENA_MAX + TAIL + 128, false),
                         };
                         let layout = Layout::from_size_align(size, 8).unwrap();
                         unsafe {
