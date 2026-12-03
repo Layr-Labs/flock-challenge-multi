@@ -1548,20 +1548,7 @@ pub(crate) fn induce_sumcheck_poly(
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn open_clmul_clean_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_OPEN_CLMUL_CLEAN").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -5708,17 +5695,7 @@ unsafe fn msg_acc_finish(mut acc: crate::field::gf2_128::x86_64::WideGhashX4) ->
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn o27b_open_zerospill_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O27B_OPEN_ZEROSPILL").is_none();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = STATE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O29b (`FLOCK_NO_O29B_F8B_PIPE_MSG=1`): software-pipeline the previous
@@ -5730,7 +5707,7 @@ fn o27b_open_zerospill_enabled() -> bool {
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn o29b_f8b_pipe_msg_enabled() -> bool {
-    false
+    true
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -6003,10 +5980,9 @@ unsafe fn glue_block_x4(acc: &mut [F128], src: &[F128], alpha: F128) {
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline(always)]
 fn open_ood_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_OOD_X4").is_none());
-    *ON
+    true
 }
 
 #[cfg(all(
@@ -6019,29 +5995,7 @@ fn open_ood_x4_enabled() -> bool {
 /// reductions (`-44..-66` uops/16 slots, `0 vxorpd`, `0` spills, `-5.5..-8.2%` SPR cycles).
 #[inline(always)]
 fn open_lv_fold_mode() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        let mode = if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_GFNI").is_some() {
-            0
-        } else if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_KSTAR").is_some() {
-            1
-        } else if std::env::var_os("FLOCK_NO_O28B_OPEN_FOLD_CLMUL").is_some() {
-            2
-        } else {
-            3
-        };
-        CACHE.store(mode + 1, Ordering::Relaxed);
-        mode
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 {
-        v - 1
-    } else {
-        init()
-    }
+    3
 }
 
 #[cfg(all(
@@ -6660,35 +6614,24 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
     build_eq_table(point)
 }
 
+#[inline(always)]
 fn open_team_caps_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TEAM_CAPS").is_none());
-    *ON
+    true
 }
 
+#[inline(always)]
 fn c4_fold_team_max() -> usize {
-    static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        let default_max = if open_team_caps_enabled() { 128 } else { 8 };
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default_max)
-    });
-    *MAX
+    64
 }
 
+#[inline(always)]
 fn c4_small_sub() -> usize {
-    static SUB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_SMALL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
-    });
-    *SUB
+    512
 }
 
 #[inline]
 fn c4_fold_team(n_chunks: usize) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
-    *ON && n_chunks >= 2
+    n_chunks >= 2
         && n_chunks <= c4_fold_team_max()
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
@@ -6704,21 +6647,14 @@ fn c4_fold_wants_team(f_len: usize) -> bool {
     }
 }
 
+#[inline(always)]
 fn c4_join_swap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_JOINSWAP").is_none());
-    *ON
+    true
 }
 
+#[inline(always)]
 fn open_nt_min_half_x86() -> usize {
-    static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os("FLOCK_OPEN_NT_17").is_some() {
-            1usize << 17
-        } else {
-            1usize << 21
-        }
-    });
-    *MIN
+    1usize << 21
 }
 
 fn open_defer_one_xor_enabled() -> bool {
