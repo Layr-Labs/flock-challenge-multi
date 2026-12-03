@@ -1999,6 +1999,25 @@ fn transpose_tile_pair<const ZERO: bool>(
     }
 }
 
+// After two top-only layers the surviving quarter is A + B + C + D.
+// The sparse caller discards the other three quarters after the transform.
+fn transpose_quarter_prefix(a: &mut [F128], b: &[F128], c: &[F128], d: &[F128]) {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), c.len());
+    debug_assert_eq!(a.len(), d.len());
+    for (((dst, &b), &c), &d) in a.iter_mut().zip(b).zip(c).zip(d) {
+        *dst = (*dst + b) + (c + d);
+    }
+}
+
+fn transpose_contiguous_quarter_prefix(data: &mut [F128]) {
+    let quarter = data.len() / 4;
+    let (ab, cd) = data.split_at_mut(2 * quarter);
+    let (a, b) = ab.split_at_mut(quarter);
+    let (c, d) = cd.split_at(quarter);
+    transpose_quarter_prefix(a, b, c, d);
+}
+
 fn transpose_forward_ntt_dense_layers_blocked_dead(
     ntt: &AdditiveNttF128,
     data: &mut [F128],
@@ -2014,6 +2033,10 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
     let block_zero_xor = tnt_pass_b_zero_enabled();
     if log_d <= 10 {
         for layer in (0..top).rev() {
+            if layer == 1 && dead_top >= 2 {
+                transpose_contiguous_quarter_prefix(data);
+                return;
+            }
             let num_blocks = 1usize << layer;
             let block_size = 1usize << (log_d - layer);
             let bsh = block_size >> 1;
@@ -2071,6 +2094,10 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
         if ntiles == 1 {
             for b in 0..split {
                 let layer = split - 1 - b;
+                if layer == 1 && dead_top >= 2 {
+                    transpose_contiguous_quarter_prefix(data);
+                    return;
+                }
                 let num_blocks = 1usize << layer;
                 let block_size = 1usize << (log_d - layer);
                 let bsh = block_size >> 1;
@@ -2118,6 +2145,15 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
             while b < split {
                 let layer = split - 1 - b;
                 let stride = 1usize << b;
+                if layer == 1 && dead_top >= 2 {
+                    let (ab, cd) = cols.split_at_mut(2 * stride);
+                    let (a, b) = ab.split_at_mut(stride);
+                    let (c, d) = cd.split_at(stride);
+                    for i in 0..stride {
+                        transpose_quarter_prefix(a[i], b[i], c[i], d[i]);
+                    }
+                    return;
+                }
                 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                 if tile >= 4 && layer > dead_top && *PAIR {
                     for (i, group) in cols.chunks_exact_mut(4 * stride).enumerate() {

@@ -1993,55 +1993,112 @@ pub mod hot_pool {
     /// at once when it has nothing (left) to do; registration and removal
     /// bump a generation so each spinner re-reads the list only on change.
     pub mod side {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, LazyLock, RwLock, TryLockError};
 
         pub type Task = Arc<dyn Fn(bool) + Send + Sync>;
 
         static GEN: AtomicUsize = AtomicUsize::new(0);
-        static LIST: std::sync::Mutex<Vec<Task>> = std::sync::Mutex::new(Vec::new());
+        static LIST: LazyLock<RwLock<Arc<[Task]>>> =
+            LazyLock::new(|| RwLock::new(Arc::from([])));
 
-        std::thread_local! {
-            static CACHE: core::cell::RefCell<(usize, Vec<Task>)> =
-                const { core::cell::RefCell::new((0, Vec::new())) };
+        fn update(make_list: impl FnOnce(&[Task]) -> Arc<[Task]>) {
+            let old = {
+                let mut list = LIST.write().unwrap_or_else(|e| e.into_inner());
+                let next = make_list(&list);
+                let old = std::mem::replace(&mut *list, next);
+                GEN.fetch_add(1, Ordering::Release);
+                old
+            };
+            // A removed callback can own arbitrary data. Run its destructor
+            // after releasing the registry write lock.
+            drop(old);
         }
 
-        pub fn register(t: Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).push(t);
-            GEN.fetch_add(1, Ordering::AcqRel);
+        pub fn register(task: Task) {
+            update(|list| list.iter().cloned().chain(std::iter::once(task)).collect());
         }
 
-        /// Remove several tasks with one generation bump (each bump makes
-        /// every spinner re-read the list).
-        pub fn unregister_many(ts: &[Task]) {
-            if ts.is_empty() {
-                return;
+        pub fn unregister_many(tasks: &[Task]) {
+            if !tasks.is_empty() {
+                update(|list| {
+                    list.iter()
+                        .filter(|entry| !tasks.iter().any(|t| Arc::ptr_eq(entry, t)))
+                        .cloned()
+                        .collect()
+                });
             }
-            LIST.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|x| !ts.iter().any(|t| Arc::ptr_eq(x, t)));
-            GEN.fetch_add(1, Ordering::AcqRel);
         }
 
-        pub fn unregister(t: &Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, t));
-            GEN.fetch_add(1, Ordering::AcqRel);
+        pub fn unregister(task: &Task) {
+            unregister_many(std::slice::from_ref(task));
         }
 
-        /// Run every registered task once (spinners only).
+        /// Owned by one spinner invocation. Stable rounds borrow the slice
+        /// directly; a refresh takes one shared reference for the entire list.
+        #[derive(Default)]
+        pub(super) struct Poller {
+            generation: usize,
+            snapshot: Option<Arc<[Task]>>,
+        }
+
+        impl Poller {
+            #[inline]
+            pub(super) fn poll(&mut self, is_owner_sibling: bool) {
+                if self.generation != GEN.load(Ordering::Acquire) {
+                    let list = match LIST.try_read() {
+                        Ok(list) => list,
+                        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                        Err(TryLockError::WouldBlock) => return,
+                    };
+                    // Writers update both under the write lock. A reader
+                    // that missed several generations adopts the newest one.
+                    self.generation = GEN.load(Ordering::Relaxed);
+                    let next = (!list.is_empty()).then(|| Arc::clone(&list));
+                    drop(list);
+                    self.snapshot = next;
+                }
+                if let Some(list) = &self.snapshot {
+                    for task in list.iter() {
+                        task(is_owner_sibling);
+                    }
+                }
+            }
+        }
+    }
+
+    fn steal_limit() -> usize {
+        static LIMIT: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("FLOCK_HOT_STEAL_EVERY")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (1..=64).contains(n))
+                .unwrap_or(16)
+        });
+        *LIMIT
+    }
+
+    struct StealInterval {
+        limit: usize,
+        interval: usize,
+        skip: usize,
+    }
+
+    impl StealInterval {
+        fn new(limit: usize) -> Self {
+            Self { limit, interval: 1, skip: 0 }
+        }
+
         #[inline]
-        pub(crate) fn poll(is_owner_sibling: bool) {
-            let g = GEN.load(Ordering::Acquire);
-            CACHE.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.0 != g {
-                    let list = LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    *c = (g, list);
-                }
-                for t in c.1.iter() {
-                    t(is_owner_sibling);
-                }
-            });
+        fn poll(&mut self, sweep: impl FnOnce() -> bool) -> bool {
+            if self.skip != 0 {
+                self.skip -= 1;
+                return false;
+            }
+            let executed = sweep();
+            self.interval = if executed { 1 } else { (2 * self.interval).min(self.limit) };
+            self.skip = self.interval - 1;
+            executed
         }
     }
 
@@ -2053,13 +2110,15 @@ pub mod hot_pool {
             return;
         };
         let mut team_last = 0u64;
+        let mut sides = side::Poller::default();
+        let mut steals = StealInterval::new(steal_limit());
         for _ in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
                 return;
             }
             crate::flat_par::team_poll(&mut team_last);
-            side::poll(backoff == 64);
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+            sides.poll(backoff == 64);
+            if !steals.poll(|| matches!(rayon::yield_now(), Some(rayon::Yield::Executed))) {
                 for _ in 0..backoff {
                     core::hint::spin_loop();
                 }
