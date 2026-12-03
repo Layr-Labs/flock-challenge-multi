@@ -7,6 +7,7 @@ use crate::merkle::{self, Hash, HashKind};
 use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
 
+mod compact_opening;
 mod sparse_window;
 
 pub(crate) fn open_timing() -> bool {
@@ -11954,29 +11955,37 @@ fn merkle_multi_proof_for_l0_with_par(
         queries.len(),
         kind,
     ) {
-        let leaf_siblings = indices.partition_point(|&i| i < block_len);
         let below_cut = indices.partition_point(|&i| i < off);
-        debug_assert!(indices[leaf_siblings..].iter().all(|&i| i >= block_len));
         let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
-        debug_assert_eq!(leaf_size, 1024);
-        let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
-        let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
-        let leaf_indices = &indices[..leaf_siblings];
-        let mid_indices = &indices[leaf_siblings..below_cut];
+        let (rebuilt, stored_out) = proof.split_at_mut(below_cut);
         let stored_indices = &indices[below_cut..];
-        // One indexed batch for every leaf this proof hashes: the level-0
-        // siblings first, then the 2^j leaves under each level-1..cut sibling.
-        // `par` is honoured for the whole batch (the deferred side job passes
-        // false and must not inject nested pool work).
-        let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
-        rows.extend(leaf_indices.iter().map(|&i| l0_layout.row(i)));
-        let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
-        for &i in mid_indices {
-            let (j, p) = level_pos(i);
-            spans.push((rows.len() as u32, j as u8));
-            rows.extend(((p << j)..((p + 1) << j)).map(|leaf| l0_layout.row(leaf)));
-        }
-        let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
+        let mut rebuild = || {
+            compact_opening::rebuild(
+                block_len,
+                &indices[..below_cut],
+                rebuilt,
+                kind,
+                |rows, range| {
+                    // A page-blocked L0 row permutation leaves the low 7 bits
+                    // untouched. Each aligned subtree of up to 128 leaves is
+                    // therefore one contiguous run in physical memory.
+                    let len = range.len();
+                    if len <= 128 {
+                        let start = l0_layout.aligned_run(range.start, len);
+                        rows.extend(start..start + len);
+                    } else {
+                        rows.extend(range.map(|i| l0_layout.row(i)));
+                    }
+                },
+                |rows, out| {
+                    if par {
+                        merkle::hash_indexed_blake3_1k(bytes, rows, out);
+                    } else {
+                        merkle::hash_indexed_blake3_1k_serial(bytes, rows, out);
+                    }
+                },
+            );
+        };
         let gather_stored = |stored_out: &mut [Hash]| {
             if par && serial_par_enabled() && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS {
                 stored_out
@@ -11991,30 +12000,10 @@ fn merkle_multi_proof_for_l0_with_par(
             }
         };
         if par {
-            rayon::join(
-                || merkle::hash_indexed_blake3_1k(bytes, &rows, &mut hashes),
-                || gather_stored(stored_out),
-            );
+            rayon::join(rebuild, || gather_stored(stored_out));
         } else {
-            merkle::hash_indexed_blake3_1k_serial(bytes, &rows, &mut hashes);
+            rebuild();
             gather_stored(stored_out);
-        }
-        leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
-        for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
-            let (first, j) = (first as usize, j as usize);
-            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
-            let mut n = 1usize << j;
-            debug_assert!(n <= 16);
-            buf[..n].copy_from_slice(&hashes[first..first + n]);
-            while n > 1 {
-                let (src, dst) = buf.split_at_mut(n);
-                let _ = dst;
-                let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
-                merkle::hash_pairs_level_serial(&src[..n], &mut tmp[..n / 2], kind);
-                n /= 2;
-                buf[..n].copy_from_slice(&tmp[..n]);
-            }
-            *out = buf[0];
         }
         return proof;
     }
@@ -12100,15 +12089,6 @@ fn multi_proof_gather_witness(
     );
     let off = 2 * block_len - 2 * stored;
     assert_eq!(mat.len(), block_len * num_interleaved);
-    let level_pos = |i: usize| -> (usize, usize) {
-        let (mut base, mut len, mut j) = (0usize, block_len, 0usize);
-        while i >= base + len {
-            base += len;
-            len >>= 1;
-            j += 1;
-        }
-        (j, i - base)
-    };
     let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
     let leaf_size = num_interleaved * core::mem::size_of::<F128>();
     let bytes = unsafe {
@@ -12117,36 +12097,22 @@ fn multi_proof_gather_witness(
             mat.len() * core::mem::size_of::<F128>(),
         )
     };
-    let leaf_siblings = indices.partition_point(|&i| i < block_len);
     let below_cut = indices.partition_point(|&i| i < off);
     let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
-    let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
-    let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
-    let leaf_indices = &indices[..leaf_siblings];
-    let mid_indices = &indices[leaf_siblings..below_cut];
+    let (rebuilt, stored_out) = proof.split_at_mut(below_cut);
     let stored_indices = &indices[below_cut..];
-
-    let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
-    rows.extend_from_slice(leaf_indices);
-    let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
-    for &i in mid_indices {
-        let (j, p) = level_pos(i);
-        spans.push((rows.len() as u32, j as u8));
-        rows.extend((p << j)..((p + 1) << j));
-    }
-    let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
-    let hash_rows = |hashes: &mut [Hash]| {
+    let hash_rows = |rows: &[usize], hashes: &mut [Hash]| {
         if kind == HashKind::Blake3 && leaf_size == 128 {
             if par {
-                merkle::hash_indexed_blake3_128(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_128(bytes, rows, hashes);
             } else {
-                merkle::hash_indexed_blake3_128_serial(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_128_serial(bytes, rows, hashes);
             }
         } else if kind == HashKind::Blake3 && leaf_size == 1024 {
             if par {
-                merkle::hash_indexed_blake3_1k(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_1k(bytes, rows, hashes);
             } else {
-                merkle::hash_indexed_blake3_1k_serial(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_1k_serial(bytes, rows, hashes);
             }
         } else {
             for (dst, &leaf) in hashes.iter_mut().zip(rows.iter()) {
@@ -12155,41 +12121,26 @@ fn multi_proof_gather_witness(
             }
         }
     };
+    let mut rebuild = || {
+        compact_opening::rebuild(
+            block_len,
+            &indices[..below_cut],
+            rebuilt,
+            kind,
+            |rows, range| rows.extend(range),
+            hash_rows,
+        );
+    };
     let gather_stored = |stored_out: &mut [Hash]| {
         for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
             *out = tree[i - off];
         }
     };
     if par {
-        rayon::join(|| hash_rows(&mut hashes), || gather_stored(stored_out));
+        rayon::join(rebuild, || gather_stored(stored_out));
     } else {
-        hash_rows(&mut hashes);
+        rebuild();
         gather_stored(stored_out);
-    }
-    leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
-    for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
-        let (first, j) = (first as usize, j as usize);
-        let n = 1usize << j;
-        if n <= 16 {
-            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
-            let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
-            buf[..n].copy_from_slice(&hashes[first..first + n]);
-            let mut cur_n = n;
-            while cur_n > 1 {
-                merkle::hash_pairs_level_serial(&buf[..cur_n], &mut tmp[..cur_n / 2], kind);
-                cur_n /= 2;
-                buf[..cur_n].copy_from_slice(&tmp[..cur_n]);
-            }
-            *out = buf[0];
-        } else {
-            let mut cur = hashes[first..first + n].to_vec();
-            while cur.len() > 1 {
-                let mut nxt = vec![[0u8; 32]; cur.len() / 2];
-                merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                cur = nxt;
-            }
-            *out = cur[0];
-        }
     }
     proof
 }
