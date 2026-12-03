@@ -6161,9 +6161,9 @@ struct Ring64Row([__m512i; 32]);
     target_feature = "gfni",
     target_feature = "vpclmulqdq"
 ))]
+#[inline(always)]
 fn witgen_row_ring_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROW_RING").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

@@ -333,15 +333,9 @@ fn pubnt_core_fix_enabled() -> bool {
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-#[inline]
+#[inline(always)]
 pub(super) fn pub2_block_fast_active() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        publish_nt_hot_enabled()
-            && pubnt_prep_enabled()
-            && pubnt_core_fix_enabled()
-            && std::env::var_os("FLOCK_NO_PUB2_BLOCK").is_none()
-    });
-    *ON
+    publish_nt_hot_enabled() && pubnt_prep_enabled() && pubnt_core_fix_enabled()
 }
 
 #[cfg(all(
@@ -359,6 +353,23 @@ pub(super) unsafe fn publish2_block_aligned(
     lanes2: usize,
 ) {
     unsafe { x86_64::publish2_block_aligned(region, tw2_block, dst0, lanes2) }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_natural(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe { x86_64::publish2_block_natural(region, tw2_block, dst0, lanes2) }
 }
 
 #[cfg(all(

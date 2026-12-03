@@ -194,26 +194,26 @@
 .endm
 
 // Folded-IV Round-0 first half-round for 1-block parents (kind = 2, 3, 4):
-//   [rsp+0]     = PARENT (4), [rsp+4] = LEN (64)
-//   [rsp+8..20] = IV0..IV3, [rsp+24..36] = IV0+IV4 .. IV3+IV7 (saves 4 vpaddd + 4 vpbroadcastd!)
-.macro v6_mix_r0_h0_parent m0,m1,m2,m3,kind
-    vpaddd zmm0, zmm\m0, dword ptr [rsp + 24]{1to16}
-    vpaddd zmm1, zmm\m1, dword ptr [rsp + 28]{1to16}
-    vpaddd zmm2, zmm\m2, dword ptr [rsp + 32]{1to16}
-    vpaddd zmm3, zmm\m3, dword ptr [rsp + 36]{1to16}
+//   [cbase+0]     = PARENT (4), [cbase+4] = LEN (64)
+//   [cbase+8..20] = IV0..IV3, [cbase+24..36] = IV0+IV4 .. IV3+IV7 (saves 4 vpaddd + 4 vpbroadcastd!)
+.macro v6_mix_r0_h0_parent m0,m1,m2,m3,kind,cbase=rsp
+    vpaddd zmm0, zmm\m0, dword ptr [\cbase + 24]{1to16}
+    vpaddd zmm1, zmm\m1, dword ptr [\cbase + 28]{1to16}
+    vpaddd zmm2, zmm\m2, dword ptr [\cbase + 32]{1to16}
+    vpaddd zmm3, zmm\m3, dword ptr [\cbase + 36]{1to16}
     v6_aux 0, 0, \kind
-    vpxord zmm14, zmm2, dword ptr [rsp + 4]{1to16}
-    vpxord zmm15, zmm3, dword ptr [rsp]{1to16}
+    vpxord zmm14, zmm2, dword ptr [\cbase + 4]{1to16}
+    vpxord zmm15, zmm3, dword ptr [\cbase]{1to16}
     vprord zmm12, zmm0, 16
     vprord zmm13, zmm1, 16
     v6_aux 0, 1, \kind
     vprord zmm14, zmm14, 16
     vprord zmm15, zmm15, 16
     v6_aux 0, 2, \kind
-    vpaddd zmm8,  zmm12, dword ptr [rsp + 8]{1to16}
-    vpaddd zmm9,  zmm13, dword ptr [rsp + 12]{1to16}
-    vpaddd zmm10, zmm14, dword ptr [rsp + 16]{1to16}
-    vpaddd zmm11, zmm15, dword ptr [rsp + 20]{1to16}
+    vpaddd zmm8,  zmm12, dword ptr [\cbase + 8]{1to16}
+    vpaddd zmm9,  zmm13, dword ptr [\cbase + 12]{1to16}
+    vpaddd zmm10, zmm14, dword ptr [\cbase + 16]{1to16}
+    vpaddd zmm11, zmm15, dword ptr [\cbase + 20]{1to16}
     v6_aux 0, 3, \kind
     vpxord zmm4, zmm4, zmm8
     vpxord zmm5, zmm5, zmm9
@@ -268,9 +268,9 @@
     v6_aux \pos, 5, \kind
 .endm
 
-.macro v5_round0 x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,kind
+.macro v5_round0 x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15,kind,cbase=rsp
     .if (\kind) >= 2
-        v6_mix_r0_h0_parent \x0,\x2,\x4,\x6,\kind
+        v6_mix_r0_h0_parent \x0,\x2,\x4,\x6,\kind,\cbase
     .else
         v5_mix_r0_h0 \x0,\x2,\x4,\x6,\kind
     .endif
@@ -286,8 +286,8 @@
     v5_mix 5,6,7,4,10,11,8,9,15,12,13,14,\x9,\x11,\x13,\x15,8,7,(4*\round+3),\kind
 .endm
 
-.macro v6_compress_7r kind
-    v5_round0 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,\kind
+.macro v6_compress_7r kind,cbase=rsp
+    v5_round0 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,\kind,\cbase
     v5_round  18,22,19,26,23,16,20,29,17,27,28,21,25,30,31,24,1,\kind
     v5_round  19,20,26,28,29,18,23,30,22,21,25,16,27,31,24,17,2,\kind
     v5_round  26,23,28,25,30,19,29,31,20,16,27,18,21,24,17,22,3,\kind
@@ -800,32 +800,15 @@ flock_parent_planes16_v6_fast:
 
 // =============================================================================
 // 5. flock_cut3_parents_v6(planes, iv, out) — fused L0 cut-3 64->32->16 parents
-//    Single prologue/vzeroupper, folded IV0..3+IV4..7, 0-disp32 hot loop.
+//    Zero stack frame, zero callee saves, folded IV0..3+IV4..7 from .rodata.
 // =============================================================================
 .p2align 6
 .globl flock_cut3_parents_v6
 .hidden flock_cut3_parents_v6
 .type flock_cut3_parents_v6,@function
 flock_cut3_parents_v6:
-    mov rax, rsp
-    sub rsp, 256
-    and rsp, -64
-    mov qword ptr [rsp + 192], rax
-    mov dword ptr [rsp + 0],  4
-    mov dword ptr [rsp + 4],  64
-    mov dword ptr [rsp + 8],  0x6A09E667
-    mov dword ptr [rsp + 12], 0xBB67AE85
-    mov dword ptr [rsp + 16], 0x3C6EF372
-    mov dword ptr [rsp + 20], 0xA54FF53A
-    mov dword ptr [rsp + 24], 0xBB1838E6
-    mov dword ptr [rsp + 28], 0x566D1711
-    mov dword ptr [rsp + 32], 0x5BF2CD1D
-    mov dword ptr [rsp + 36], 0x0130C253
-    vmovdqa32 zmm8, zmmword ptr [.Lv5_EVEN + rip]
-    vmovdqa32 zmm9, zmmword ptr [.Lv5_ODD + rip]
-    vmovdqa32 zmmword ptr [rsp + 64],  zmm8
-    vmovdqa32 zmmword ptr [rsp + 128], zmm9
     // rdi = planes base (kept in r10), rsi = iv, rdx = final canonical out (kept in r11)
+    lea r9, [rip + .Lv5_C3_CONSTS]
     mov r10, rdi
     mov r11, rdx
     mov rcx, rdi
@@ -833,8 +816,8 @@ flock_cut3_parents_v6:
 
 .p2align 5
 .Lv6_c3_loop:
-    vmovdqa32 zmm8, zmmword ptr [rsp + 64]
-    vmovdqa32 zmm9, zmmword ptr [rsp + 128]
+    vmovdqa32 zmm8, zmmword ptr [.Lv5_EVEN + rip]
+    vmovdqa32 zmm9, zmmword ptr [.Lv5_ODD + rip]
     v6_p16_deint 0,16,24
     v6_p16_deint 1,17,25
     v6_p16_deint 2,18,26
@@ -847,7 +830,7 @@ flock_cut3_parents_v6:
     vpbroadcastd zmm5, dword ptr [rsi + 20]
     vpbroadcastd zmm6, dword ptr [rsi + 24]
     vpbroadcastd zmm7, dword ptr [rsi + 28]
-    v6_compress_7r 4
+    v6_compress_7r 4, r9
     cmp eax, 1
     je .Lv6_c3_final
     .irp i,0,1,2,3,4,5,6,7
@@ -868,7 +851,6 @@ flock_cut3_parents_v6:
     .irp i,0,1,2,3,4,5,6,7
         vmovdqu32 zmmword ptr [r11 + 64*\i], zmm\i
     .endr
-    mov rsp, qword ptr [rsp + 192]
     vzeroupper
     ret
 .size flock_cut3_parents_v6,.-flock_cut3_parents_v6
@@ -897,4 +879,7 @@ flock_cut3_parents_v6:
     .long 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30
 .Lv5_ODD:
     .long 1,3,5,7,9,11,13,15,17,19,21,23,25,27,29,31
+.Lv5_C3_CONSTS:
+    .long 4, 64, 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A
+    .long 0xBB1838E6, 0x566D1711, 0x5BF2CD1D, 0x0130C253
 .section .note.GNU-stack,"",@progbits

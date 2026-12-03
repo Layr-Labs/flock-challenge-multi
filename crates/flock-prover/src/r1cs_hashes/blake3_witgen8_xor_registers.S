@@ -133,13 +133,19 @@ ret
 .purgem f19_leg_body
 .macro f19_fin m, a, r, o
 .if \m == 0
-vmovdqa64 \a,\r
 .elseif \m == 1
 vpxorq \a,\a,\r
 .elseif \m == 2
 vmovdqa64 [r10+\o],\r
 .else
 vpternlogq \a,\r,[r10+\o],0x96
+.endif
+.endm
+.macro f19_xm m, acc, dst, a, b
+.if \m == 0
+xm \acc,\a,\b
+.else
+xm \dst,\a,\b
 .endif
 .endm
 .macro f19_rs_body m
@@ -165,20 +171,20 @@ xc 3,3,0x440;xc 22,9,0x7c0;xx 9,0,15;xt 6,10,13
 xc 23,9,0x400;xt 23,3,19;xc 6,6,0x5c0;xc 3,15,0x600
 xc 13,13,0x540;xt 2,14,23;xc 14,15,0x800;xt 15,10,0
 xc 15,15,0x4c0;xc 10,10,0x840;xt 6,3,23;xc 3,9,0x6c0
-xc 0,0,0x680;xt 15,22,6;xm 1,1,15;xt 22,14,2
+xc 0,0,0x680;xt 15,22,6;f19_xm \m,26,1,1,15;xt 22,14,2
 xt 10,20,2
 f19_fin \m,zmm26,zmm1,0x80
 xc 2,9,0x480;xt 20,3,6;xt 2,0,20;xc 1,9,0x500
-xm 2,4,2;xc 6,9,0x740;xt 14,1,13;xt 0,13,22
+f19_xm \m,30,2,4,2;xc 6,9,0x740;xt 14,1,13;xt 0,13,22
 f19_fin \m,zmm30,zmm2,0x180
-xm 0,11,0;xt 1,7,22;xm 1,17,1;xt 3,10,14
+f19_xm \m,31,0,11,0;xt 1,7,22;f19_xm \m,25,1,17,1;xt 3,10,14
 f19_fin \m,zmm31,zmm0,0x1c0
 f19_fin \m,zmm25,zmm1,0x40
-xm 0,16,3;xt 20,13,8;xt 14,8,15;xm 1,5,14
+f19_xm \m,27,0,16,3;xt 20,13,8;xt 14,8,15;f19_xm \m,28,1,5,14
 f19_fin \m,zmm27,zmm0,0xc0
-xm 0,12,20;xt 7,6,10
+f19_xm \m,24,0,12,20;xt 7,6,10
 f19_fin \m,zmm28,zmm1,0x100
-xm 1,18,7
+f19_xm \m,29,1,18,7
 f19_fin \m,zmm24,zmm0,0x0
 f19_fin \m,zmm29,zmm1,0x140
 .endm
@@ -216,6 +222,7 @@ ret
 .size flock_family19_mixedp20_tern_rs,.-flock_family19_mixedp20_tern_rs
 .purgem f19_rs_body
 .purgem f19_fin
+.purgem f19_xm
 .macro p_a_leg
 xl 0,[rdx+0x580];xb 1,[rdi+0x38];xb 2,[rdi];xa 1,1,0
 xd 3,2,0x480;xb 4,[rdi+0x18];xd 5,4,0x640;xt 3,1,5

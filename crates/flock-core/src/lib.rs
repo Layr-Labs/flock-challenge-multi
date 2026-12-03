@@ -1926,10 +1926,10 @@ pub mod hot_pool {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[inline(always)]
     fn enabled() -> bool {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT_POOL").is_some());
-        !*OFF
+        static ON: crate::KFlag = crate::KFlag(true);
+        *ON
     }
 
     std::thread_local! {
@@ -1993,22 +1993,41 @@ pub mod hot_pool {
     /// at once when it has nothing (left) to do; registration and removal
     /// bump a generation so each spinner re-reads the list only on change.
     pub mod side {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, LazyLock, RwLock, TryLockError};
 
         pub type Task = Arc<dyn Fn(bool) + Send + Sync>;
 
         static GEN: AtomicUsize = AtomicUsize::new(0);
-        static LIST: std::sync::Mutex<Vec<Task>> = std::sync::Mutex::new(Vec::new());
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static LIST: LazyLock<RwLock<Arc<[Task]>>> =
+            LazyLock::new(|| RwLock::new(Arc::from([])));
 
         std::thread_local! {
-            static CACHE: core::cell::RefCell<(usize, Vec<Task>)> =
-                const { core::cell::RefCell::new((0, Vec::new())) };
+            static CACHE: core::cell::RefCell<(usize, Arc<[Task]>)> =
+                core::cell::RefCell::new((0, Arc::from([])));
+        }
+
+        fn update(make_list: impl FnOnce(&[Task]) -> Arc<[Task]>) {
+            let old = {
+                let mut list = LIST.write().unwrap_or_else(|e| e.into_inner());
+                let next = make_list(&list);
+                let len = next.len();
+                let old = core::mem::replace(&mut *list, next);
+                ACTIVE.store(len, Ordering::Release);
+                GEN.fetch_add(1, Ordering::AcqRel);
+                old
+            };
+            drop(old);
         }
 
         pub fn register(t: Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).push(t);
-            GEN.fetch_add(1, Ordering::AcqRel);
+            update(|list| {
+                let mut next = Vec::with_capacity(list.len() + 1);
+                next.extend_from_slice(list);
+                next.push(t);
+                Arc::from(next)
+            });
         }
 
         /// Remove several tasks with one generation bump (each bump makes
@@ -2017,25 +2036,44 @@ pub mod hot_pool {
             if ts.is_empty() {
                 return;
             }
-            LIST.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|x| !ts.iter().any(|t| Arc::ptr_eq(x, t)));
-            GEN.fetch_add(1, Ordering::AcqRel);
+            update(|list| {
+                let mut next = Vec::with_capacity(list.len());
+                for x in list {
+                    if !ts.iter().any(|t| Arc::ptr_eq(x, t)) {
+                        next.push(x.clone());
+                    }
+                }
+                Arc::from(next)
+            });
         }
 
         pub fn unregister(t: &Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, t));
-            GEN.fetch_add(1, Ordering::AcqRel);
+            update(|list| {
+                let mut next = Vec::with_capacity(list.len());
+                for x in list {
+                    if !Arc::ptr_eq(x, t) {
+                        next.push(x.clone());
+                    }
+                }
+                Arc::from(next)
+            });
         }
 
         /// Run every registered task once (spinners only).
         #[inline]
         pub(crate) fn poll(is_owner_sibling: bool) {
+            if ACTIVE.load(Ordering::Relaxed) == 0 {
+                return;
+            }
             let g = GEN.load(Ordering::Acquire);
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.0 != g {
-                    let list = LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let list = match LIST.try_read() {
+                        Ok(guard) => Arc::clone(&*guard),
+                        Err(TryLockError::Poisoned(e)) => Arc::clone(&*e.into_inner()),
+                        Err(TryLockError::WouldBlock) => return,
+                    };
                     *c = (g, list);
                 }
                 for t in c.1.iter() {
@@ -2052,17 +2090,30 @@ pub mod hot_pool {
         let Some(_callback) = CallbackGuard::enter() else {
             return;
         };
+        let is_owner_sibling = backoff == 64;
+        // Fixed steal-sweep cadence normalized by per-round pause count:
+        // owner sibling (`backoff=64`) sweeps every 2 rounds (128 pauses),
+        // other workers (`backoff=8`) sweep every 16 rounds (128 pauses).
+        // `team_poll` and `side::poll` still run every round.
+        let steal_every: usize = if is_owner_sibling { 2 } else { 16 };
+        let mut until_steal: usize = 0;
         let mut team_last = 0u64;
         for _ in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
                 return;
             }
             crate::flat_par::team_poll(&mut team_last);
-            side::poll(backoff == 64);
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                for _ in 0..backoff {
-                    core::hint::spin_loop();
+            side::poll(is_owner_sibling);
+            if until_steal == 0 {
+                if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                    continue;
                 }
+                until_steal = steal_every - 1;
+            } else {
+                until_steal -= 1;
+            }
+            for _ in 0..backoff {
+                core::hint::spin_loop();
             }
         }
         if run.load(Ordering::Acquire) {
@@ -2138,8 +2189,7 @@ pub mod hot_pool {
             // sleeping worker (one futex wake each, 0.02-0.03 ms on the owner,
             // which is on the serial path). Hand it to one woken worker
             // instead: the owner pays a single spawn + wake.
-            static DEFER: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_HOT_DEFER").is_none());
+            static DEFER: crate::KFlag = crate::KFlag(true);
             if *DEFER {
                 rayon::spawn(bcast);
             } else {
@@ -2277,10 +2327,9 @@ macro_rules! sl2_env_set {
 }
 
 #[doc(hidden)]
+#[inline(always)]
 pub fn sl2_env_live() -> bool {
-    static LIVE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_ENV").is_some());
-    *LIVE
+    false
 }
 
 /// A/B switch: `FLOCK_MAH_ASM=1` calls the `*_m` copies of Mahmoud514's

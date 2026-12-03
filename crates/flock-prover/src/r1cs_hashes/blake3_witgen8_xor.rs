@@ -730,10 +730,8 @@ const BYTE_TR: [u8; 64] = [
 // band x back to byte 16q+d with eq_hi[(x & 31) + 32k]
 // (flock_core::zerocheck::univariate_skip_optimized, `tc` fold).
 // `FLOCK_NO_TC=1` keeps the incumbent layout and fold.
-static TC_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TC").is_none());
-static TC2_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TC2").is_none());
+static TC_ON: crate::KFlag = crate::KFlag(true);
+static TC2_ON: crate::KFlag = crate::KFlag(true);
 pub(super) fn tc2_layout_active() -> bool {
     tc_layout_active() && *TC2_ON
 }
@@ -1382,16 +1380,11 @@ unsafe fn project_policy<const CACHED_Z: bool, const CROSS_QUARTER: bool,const C
     }
 }
 
-/// Single cached gate for the zero-spill octa+TC2 pure-uop fast path (`FLOCK_NO_PROJ_UOP=1` disables).
+/// Single cached gate for the zero-spill octa+TC2 pure-uop fast path.
+#[inline(always)]
 pub(super) fn octa_tc2_uop_active() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        *RPPRUNE_ON
-            && *PROJ_PIPE_ON
-            && *TC_ON
-            && *TC2_ON
-            && std::env::var_os("FLOCK_NO_PROJ_UOP").is_none()
-    });
-    *ON
+    static ON: crate::KFlag = crate::KFlag(true);
+    *ON && *RPPRUNE_ON && *PROJ_PIPE_ON && *TC_ON && *TC2_ON
 }
 
 #[inline(always)]
@@ -1624,15 +1617,12 @@ unsafe fn ring_prepared_pack_partial_row<const TC: bool>(v: __m512i, subsets_u64
 }
 
 #[cfg(target_os = "linux")]
-static TERN_ACC_PAIR_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TERN_ACC_PAIR").is_none());
+static TERN_ACC_PAIR_ON: crate::KFlag = crate::KFlag(true);
 
 #[cfg(target_os = "linux")]
-static SEED_XOR_RS_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_XOR_RS").is_none());
+static SEED_XOR_RS_ON: crate::KFlag = crate::KFlag(true);
 
-static B_STAGE_HOIST_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_B_STAGE_HOIST").is_none());
+static B_STAGE_HOIST_ON: crate::KFlag = crate::KFlag(true);
 
 const OP_SKIP: u8 = 0;
 const OP_FIRST: u8 = 1;
@@ -1998,8 +1988,66 @@ unsafe fn project_octa_tc2_uop_row_cold<const TERN_PAIR: bool, const HOIST_B: bo
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+core::arch::global_asm!(include_str!("blake3_witgen8_tc2s.S"), options(raw));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[repr(C)]
+struct Tc2sExtra {
+    compact_z: *mut u32,
+    z_stride_bytes: usize,
+    b_stage: *mut u8,
+    ab_pend: *mut AbPend,
+    m: *const u64,
+    out_bias: usize,
+    out_stride: usize,
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+unsafe extern "C" {
+    fn flock_tc2s_row(
+        blk: usize,
+        a_dst: *mut u32,
+        b_dst: *mut u32,
+        ar_row: *const u8,
+        br_row: *const u8,
+        extra: *const Tc2sExtra,
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+static TC2S_ASM: crate::KFlag = crate::KFlag(true);
+
 /// Row-interleaved + slimmed octa+TC2 projection fast path.
-#[inline(never)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: bool, const RS: bool>(
     proj: &StreamProj<'_>,
@@ -2012,6 +2060,49 @@ unsafe fn project_octa_tc2_uop_row_inner<const TERN_PAIR: bool, const HOIST_B: b
     t: &Tables,
 ) {
     unsafe {
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni"
+        ))]
+        if const { TERN_PAIR && HOIST_B && RS } && *TC2S_ASM && *WITGEN_UNINIT {
+            const {
+                assert!(core::mem::offset_of!(AbPend, v) == 0);
+                assert!(core::mem::offset_of!(AbPend, base) == 512);
+                assert!(core::mem::offset_of!(AbPend, stride) == 520);
+                assert!(core::mem::offset_of!(AbPend, cq) == 528);
+                assert!(core::mem::offset_of!(AbPend, live) == 529);
+                assert!(core::mem::offset_of!(AbPend, tc2) == 530);
+                assert!(core::mem::offset_of!(AbPend, tc2_base) == 536);
+                assert!(core::mem::offset_of!(Tc2sExtra, compact_z) == 0);
+                assert!(core::mem::offset_of!(Tc2sExtra, z_stride_bytes) == 8);
+                assert!(core::mem::offset_of!(Tc2sExtra, b_stage) == 16);
+                assert!(core::mem::offset_of!(Tc2sExtra, ab_pend) == 24);
+                assert!(core::mem::offset_of!(Tc2sExtra, m) == 32);
+                assert!(core::mem::offset_of!(Tc2sExtra, out_bias) == 40);
+                assert!(core::mem::offset_of!(Tc2sExtra, out_stride) == 48);
+                assert!(BANK_STRIDE * 8 == 1152);
+                assert!(PARTIAL_FWD_U64 * 8 == 10240);
+                assert!(PARTIAL_REV_U64 * 8 == 13376);
+            }
+            let p = proj.ab_pend;
+            if (blk >= 3) == (*p).live && (2..=29).contains(&blk) {
+                let extra = Tc2sExtra {
+                    compact_z,
+                    z_stride_bytes: proj.compact_z_tile_words * 4,
+                    b_stage: proj.octa_b_stage,
+                    ab_pend: p,
+                    m: t.0.as_ptr(),
+                    out_bias: proj.out_bias,
+                    out_stride: proj.out_stride,
+                };
+                flock_tc2s_row(blk, a_dst, b_dst, ar_row.cast::<u8>(), br_row.cast::<u8>(), &extra);
+                return;
+            }
+        }
         let ap_aligned = pretranspose_ring_row_aligned(ar_row);
         let ap = &ap_aligned.0;
         let z = super::tr8x16_and_row_zmm(ar_row, br_row, 0);

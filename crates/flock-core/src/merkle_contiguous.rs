@@ -155,28 +155,17 @@ struct AlignedPlanes([u8; 128 * 32]);
 
 static LEAF_V3_ON: crate::KFlag = crate::KFlag(true);
 static PARENT_PLANES_V3_ON: crate::KFlag = crate::KFlag(true);
-static LEAF_V5_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    std::env::var_os("FLOCK_USE_LEAF_V5").is_some()
-});
-/// Bitmask for Wave-5 v6 Port-5-neutral Merkle kernels (default 15 = all ON;
-/// `FLOCK_NO_MERKLE_V6=1` -> 0):
-///   bit 0 (1): `flock_leaf_v6_128` (L1..L4 128 B leaves -> word-planes)
-///   bit 1 (2): `flock_parent_contig16_v6` (upper contiguous 64 B parents)
-///   bit 2 (4): `flock_parent_planes16_v6_fast` (multi-iter canonical planes parents)
-///   bit 3 (8): `flock_cut3_parents_v6` (fused L0 cut-3 64->32->16 parents)
-static MERKLE_V6_MASK: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
-    if std::env::var_os("FLOCK_NO_MERKLE_V6").is_some() {
-        return 0;
-    }
-    std::env::var("FLOCK_MERKLE_V6_MASK")
-        .ok()
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(15)
-});
+static LEAF_V5_ON: crate::KFlag = crate::KFlag(true);
+/// Bitmask for Wave-5 v6 Port-5-neutral Merkle kernels:
+///   bit 0 (1): `flock_leaf_v6_128` (OFF: scalar stack transpose regresses L1..L4 leaves)
+///   bit 1 (2): `flock_parent_contig16_v6` (OFF: scalar transpose+drain regresses 64 B parents)
+///   bit 2 (4): `flock_parent_planes16_v6_fast` (OFF: scalar drain regresses planes parents)
+///   bit 3 (8): `flock_cut3_parents_v6` (ON: pure-SIMD folded-IV fused L0 cut-3 64->32->16)
+const MERKLE_V6_MASK: u8 = 8;
 
 #[inline(always)]
 pub(super) fn v6_parent_contig_enabled() -> bool {
-    (*MERKLE_V6_MASK & 2) != 0
+    (MERKLE_V6_MASK & 2) != 0
 }
 
 #[inline(always)]
@@ -207,7 +196,7 @@ pub(super) fn cut3_1k_fast(data: &[u8], out: &mut [Hash]) {
         } else {
             flock_leaf_scalar_pipe16(data.as_ptr(), 128, iv, planes);
         }
-        if (*MERKLE_V6_MASK & 8) != 0 {
+        if (MERKLE_V6_MASK & 8) != 0 {
             flock_cut3_parents_v6(planes, iv, out.as_mut_ptr().cast());
         } else {
             flock_parent_planes16_keep(planes, 64, iv, planes);
@@ -232,9 +221,9 @@ pub(super) fn hash_leaf_pairs<const N: usize>(data: &[u8], out: &mut [Hash]) {
         _ => unreachable!("unsupported plane leaf size"),
     };
     let leaf_v3 = N == 1024 && *LEAF_V3_ON;
-    let leaf_128_v6 = N == 128 && (*MERKLE_V6_MASK & 1) != 0;
+    let leaf_128_v6 = N == 128 && (MERKLE_V6_MASK & 1) != 0;
     let parent_v3 = *PARENT_PLANES_V3_ON;
-    let parent_fast_v6 = parent_v3 && (*MERKLE_V6_MASK & 4) != 0;
+    let parent_fast_v6 = parent_v3 && (MERKLE_V6_MASK & 4) != 0;
     // At most 128 leaves / 64 parents. No typed initialized scratch reference
     // exists before the assembly has written every byte the parent reads.
     let mut scratch = core::mem::MaybeUninit::<AlignedPlanes>::uninit();

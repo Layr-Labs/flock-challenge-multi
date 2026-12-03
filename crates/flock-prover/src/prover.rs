@@ -297,7 +297,7 @@ fn in_zerocheck_phase_pool<R: Send>(m: usize, op: impl FnOnce() -> R + Send) -> 
 /// all-available pool. The pool's platform and large-instance guards remain
 /// centralized in `zerocheck_phase_pool`; this adds only a phase-local opt-out.
 pub(crate) fn in_witness_phase_pool<R: Send>(m: usize, op: impl FnOnce() -> R + Send) -> R {
-    if std::env::var_os(WITNESS_PHASE_POOL_DISABLE_ENV).is_some() {
+    if flock_core::sl2_env_set!(WITNESS_PHASE_POOL_DISABLE_ENV) {
         return op();
     }
     in_zerocheck_phase_pool(m, op)

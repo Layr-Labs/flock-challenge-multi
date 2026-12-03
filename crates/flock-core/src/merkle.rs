@@ -1111,6 +1111,75 @@ pub fn verify_merkle_proof(
 /// smaller (siblings shared across multiple paths are emitted once).
 ///
 /// Verify with [`verify_merkle_multi_proof`].
+#[inline]
+fn merkle_multi_proof_plan(num_leaves: usize, sorted_unique: &[usize]) -> ([usize; 64], usize) {
+    let depth = num_leaves.trailing_zeros() as usize;
+    let mut joins = [0usize; 64];
+    for w in sorted_unique.windows(2) {
+        let diff = w[0] ^ w[1];
+        let lca = (usize::BITS - 1 - diff.leading_zeros()) as usize;
+        joins[lca] += 1;
+    }
+    let mut offsets = [0usize; 64];
+    let mut active = sorted_unique.len();
+    let mut total = 0usize;
+    for h in 0..depth {
+        let j = joins[h];
+        offsets[h] = total;
+        total += active - 2 * j;
+        active -= j;
+    }
+    (offsets, total)
+}
+
+#[inline]
+fn mask_below(lim: usize) -> usize {
+    if lim >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        (1usize << lim) - 1
+    }
+}
+
+#[inline]
+fn merkle_multi_proof_walk(
+    num_leaves: usize,
+    sorted_unique: &[usize],
+    mut cursors: [usize; 64],
+    mut emit: impl FnMut(usize, usize),
+) {
+    let depth = num_leaves.trailing_zeros() as usize;
+    let mut level_starts = [0usize; 64];
+    let mut level_start = 0usize;
+    let mut level_len = num_leaves;
+    for h in 0..depth {
+        level_starts[h] = level_start;
+        level_start += level_len;
+        level_len >>= 1;
+    }
+    let m = sorted_unique.len();
+    let mut prev_lca = depth;
+    for i in 0..m {
+        let p = sorted_unique[i];
+        let left_lim = prev_lca;
+        let right_lim = if i + 1 < m {
+            let diff = p ^ sorted_unique[i + 1];
+            (usize::BITS - 1 - diff.leading_zeros()) as usize
+        } else {
+            depth
+        };
+        prev_lca = right_lim;
+        let mut emit_mask = (p & mask_below(left_lim)) | ((!p) & mask_below(right_lim));
+        while emit_mask != 0 {
+            let h = emit_mask.trailing_zeros() as usize;
+            emit_mask &= emit_mask - 1;
+            let slot = cursors[h];
+            cursors[h] = slot + 1;
+            emit(slot, level_starts[h] + ((p >> h) ^ 1));
+        }
+    }
+}
+
 pub fn merkle_multi_proof(tree: &[Hash], num_leaves: usize, positions: &[usize]) -> Vec<Hash> {
     assert!(num_leaves.is_power_of_two() && num_leaves > 0);
     assert_eq!(tree.len(), 2 * num_leaves - 1);
@@ -1119,44 +1188,25 @@ pub fn merkle_multi_proof(tree: &[Hash], num_leaves: usize, positions: &[usize])
         return Vec::new();
     }
 
-    let mut active: Vec<usize> = positions.to_vec();
-    active.sort_unstable();
-    active.dedup();
-    debug_assert!(active.iter().all(|&p| p < num_leaves));
+    let mut owned;
+    let sorted_unique: &[usize] = if positions.windows(2).all(|w| w[0] < w[1]) {
+        positions
+    } else {
+        owned = positions.to_vec();
+        owned.sort_unstable();
+        owned.dedup();
+        &owned
+    };
+    debug_assert!(sorted_unique.iter().all(|&p| p < num_leaves));
 
-    let mut proof = Vec::new();
-    let mut level_start = 0usize;
-    let mut level_len = num_leaves;
-
-    while level_len > 1 {
-        let mut written = 0;
-        let mut i = 0;
-        while i < active.len() {
-            let p = active[i];
-            let sib_active = i + 1 < active.len() && active[i + 1] == (p ^ 1);
-            if sib_active {
-                // Both children active — no sibling hash needed; both fold into
-                // the same parent.
-                i += 2;
-            } else {
-                // Sibling not in active set; emit it.
-                proof.push(tree[level_start + (p ^ 1)]);
-                i += 1;
-            }
-            // Each parent consumes at least one child. The write index is
-            // therefore strictly behind the next unread child, so one buffer
-            // can hold both the current frontier and its compacted parents.
-            active[written] = p >> 1;
-            written += 1;
-        }
-        // The compacted prefix is sorted-unique: the input was sorted-unique;
-        // consecutive sibling pairs (handled above) collapse to one; otherwise
-        // p >> 1 preserves strict ordering.
-        active.truncate(written);
-        level_start += level_len;
-        level_len >>= 1;
+    let (offsets, total) = merkle_multi_proof_plan(num_leaves, sorted_unique);
+    if total == 0 {
+        return Vec::new();
     }
-
+    let mut proof = vec![[0u8; 32]; total];
+    merkle_multi_proof_walk(num_leaves, sorted_unique, offsets, |slot, idx| {
+        proof[slot] = tree[idx];
+    });
     proof
 }
 
@@ -1172,38 +1222,25 @@ pub fn merkle_multi_proof_sibling_indices(num_leaves: usize, positions: &[usize]
         return Vec::new();
     }
 
-    let mut active: Vec<usize> = positions.to_vec();
-    active.sort_unstable();
-    active.dedup();
-    debug_assert!(active.iter().all(|&p| p < num_leaves));
+    let mut owned;
+    let sorted_unique: &[usize] = if positions.windows(2).all(|w| w[0] < w[1]) {
+        positions
+    } else {
+        owned = positions.to_vec();
+        owned.sort_unstable();
+        owned.dedup();
+        &owned
+    };
+    debug_assert!(sorted_unique.iter().all(|&p| p < num_leaves));
 
-    let mut indices = Vec::new();
-    let mut level_start = 0usize;
-    let mut level_len = num_leaves;
-
-    while level_len > 1 {
-        let mut written = 0;
-        let mut i = 0;
-        while i < active.len() {
-            let p = active[i];
-            let sib_active = i + 1 < active.len() && active[i + 1] == (p ^ 1);
-            if sib_active {
-                i += 2;
-            } else {
-                indices.push(level_start + (p ^ 1));
-                i += 1;
-            }
-            // Each parent consumes at least one child. The write index is
-            // therefore strictly behind the next unread child, so one buffer
-            // can hold both the current frontier and its compacted parents.
-            active[written] = p >> 1;
-            written += 1;
-        }
-        active.truncate(written);
-        level_start += level_len;
-        level_len >>= 1;
+    let (offsets, total) = merkle_multi_proof_plan(num_leaves, sorted_unique);
+    if total == 0 {
+        return Vec::new();
     }
-
+    let mut indices = vec![0usize; total];
+    merkle_multi_proof_walk(num_leaves, sorted_unique, offsets, |slot, idx| {
+        indices[slot] = idx;
+    });
     indices
 }
 

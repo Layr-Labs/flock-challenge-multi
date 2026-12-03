@@ -301,7 +301,7 @@ fn finalize_commit(
     z_packed: &[F128],
     params: &PcsParams,
 ) -> (Commitment, ProverData) {
-    let timing = std::env::var_os("FLOCK_COMMIT_TIMING").is_some();
+    let timing = crate::sl2_env_set!("FLOCK_COMMIT_TIMING");
     let ntt = AdditiveNttF128::standard(params.k_code());
     let merkle_cut_depth = ranked_l0_merkle_cut_depth(params);
 
