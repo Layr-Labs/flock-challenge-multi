@@ -5003,14 +5003,17 @@ pub(crate) unsafe fn gfni_fold64_two_maps_to_mats(
     use core::arch::x86_64::*;
 
     unsafe {
+        // Store the eight input columns of each plane in descending order.
+        // All map applications operate bytewise and the qword transposes move
+        // complete groups, so this order persists up to matrix emission.
         #[rustfmt::skip]
-        const BT: [i8; 64] = [
-            0, 8, 16, 24, 32, 40, 48, 56, 1, 9, 17, 25, 33, 41, 49, 57,
-            2, 10, 18, 26, 34, 42, 50, 58, 3, 11, 19, 27, 35, 43, 51, 59,
-            4, 12, 20, 28, 36, 44, 52, 60, 5, 13, 21, 29, 37, 45, 53, 61,
-            6, 14, 22, 30, 38, 46, 54, 62, 7, 15, 23, 31, 39, 47, 55, 63,
+        const INPUT_ORDER: [u8; 64] = [
+            56, 48, 40, 32, 24, 16, 8, 0, 57, 49, 41, 33, 25, 17, 9, 1,
+            58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3,
+            60, 52, 44, 36, 28, 20, 12, 4, 61, 53, 45, 37, 29, 21, 13, 5,
+            62, 54, 46, 38, 30, 22, 14, 6, 63, 55, 47, 39, 31, 23, 15, 7,
         ];
-        let bt = _mm512_loadu_si512(BT.as_ptr().cast::<__m512i>());
+        let input_order = _mm512_loadu_si512(INPUT_ORDER.as_ptr().cast::<__m512i>());
         let s2_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
         let s2_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
         let s3_lo = _mm512_setr_epi64(0, 1, 2, 3, 8, 9, 10, 11);
@@ -5046,7 +5049,7 @@ pub(crate) unsafe fn gfni_fold64_two_maps_to_mats(
         let input_planes = |rows: *const u8| -> [__m512i; 8] {
             let z: [__m512i; 8] =
                 core::array::from_fn(|i| _mm512_loadu_si512(rows.add(64 * i).cast()));
-            let t = z.map(|v| _mm512_permutexvar_epi8(bt, v));
+            let t = z.map(|v| _mm512_permutexvar_epi8(input_order, v));
             qword_transpose(t)
         };
         let map_plane = |p: &[__m512i; 8], mats: &[u64; 128], k: usize| {
@@ -5062,26 +5065,11 @@ pub(crate) unsafe fn gfni_fold64_two_maps_to_mats(
             _mm512_xor_si512(v2, v3)
         };
 
-        #[rustfmt::skip]
-        const I: [u8; 64] = [
-            56, 48, 40, 32, 24, 16, 8, 0, 57, 49, 41, 33, 25, 17, 9, 1,
-            58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3,
-            60, 52, 44, 36, 28, 20, 12, 4, 61, 53, 45, 37, 29, 21, 13, 5,
-            62, 54, 46, 38, 30, 22, 14, 6, 63, 55, 47, 39, 31, 23, 15, 7,
-        ];
-        #[rustfmt::skip]
-        const BSWAP: [u8; 64] = [
-            7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
-            23, 22, 21, 20, 19, 18, 17, 16, 31, 30, 29, 28, 27, 26, 25, 24,
-            39, 38, 37, 36, 35, 34, 33, 32, 47, 46, 45, 44, 43, 42, 41, 40,
-            55, 54, 53, 52, 51, 50, 49, 48, 63, 62, 61, 60, 59, 58, 57, 56,
-        ];
-
         let p0 = input_planes(rows0);
         let p1 = input_planes(rows1);
-        let perm_i = _mm512_loadu_si512(I.as_ptr().cast::<__m512i>());
-        let bswap = _mm512_loadu_si512(BSWAP.as_ptr().cast::<__m512i>());
-        let id = _mm512_set1_epi64(0x8040201008040201u64 as i64);
+        // In little-endian byte order these unit vectors select bits 7..0.
+        // GFNI therefore emits each matrix directly in the consumer's order.
+        let output_bits = _mm512_set1_epi64(0x0102_0408_1020_4080);
         let dst = out.as_mut_ptr().cast::<__m512i>();
 
         let acc_lo: [__m512i; 8] =
@@ -5089,10 +5077,10 @@ pub(crate) unsafe fn gfni_fold64_two_maps_to_mats(
         let lo_half = qword_transpose(acc_lo);
         for group in 0..8 {
             let t_lo = _mm512_gf2p8affine_epi64_epi8::<0>(
-                id,
-                _mm512_permutexvar_epi8(perm_i, _mm512_permutexvar_epi8(bt, lo_half[group])),
+                output_bits,
+                lo_half[group],
             );
-            _mm512_storeu_si512(dst.add(2 * group), _mm512_shuffle_epi8(t_lo, bswap));
+            _mm512_storeu_si512(dst.add(2 * group), t_lo);
         }
 
         let acc_hi: [__m512i; 8] =
@@ -5100,10 +5088,10 @@ pub(crate) unsafe fn gfni_fold64_two_maps_to_mats(
         let hi_half = qword_transpose(acc_hi);
         for group in 0..8 {
             let t_hi = _mm512_gf2p8affine_epi64_epi8::<0>(
-                id,
-                _mm512_permutexvar_epi8(perm_i, _mm512_permutexvar_epi8(bt, hi_half[group])),
+                output_bits,
+                hi_half[group],
             );
-            _mm512_storeu_si512(dst.add(2 * group + 1), _mm512_shuffle_epi8(t_hi, bswap));
+            _mm512_storeu_si512(dst.add(2 * group + 1), t_hi);
         }
     }
 }
