@@ -362,6 +362,71 @@ pub(super) unsafe fn publish2_block_aligned(
 }
 
 #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+core::arch::global_asm!(include_str!("kernels/ntt2_pub.S"));
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+unsafe extern "C" {
+    fn flock_ntt2_publish2_block_natural(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+}
+
+/// NTT2 (`FLOCK_NO_NTT2_PUB=1` restores the per-quad path): one hand-written
+/// leaf call per block for the fused-two NT publish on the natural-order
+/// ranked codeword (see `kernels/ntt2_pub.S`).
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) fn ntt2_pub_active() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        pub2_block_fast_active() && std::env::var_os("FLOCK_NO_NTT2_PUB").is_none()
+    });
+    *ON
+}
+
+/// # Safety
+/// `region`: one block's 64 stage-permuted staging rows of 64 F128 with the
+/// fused-four layers applied through `lanes2`; `dst0`: 64-byte-aligned
+/// natural-order codeword row `block * 2^17 + r` (rows `k` at `+k * 2^11`
+/// rows, `k < 64`), disjoint from `region`.
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_natural(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe { flock_ntt2_publish2_block_natural(region, tw2_block.as_ptr(), dst0, lanes2) }
+}
+
+#[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "vpclmulqdq"

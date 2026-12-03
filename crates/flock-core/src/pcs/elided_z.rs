@@ -90,7 +90,7 @@ pub fn ensure_dense(z: &mut [F128], site: &str) {
         let t = std::time::Instant::now();
         regen.materialize(z);
         crate::gaptime::mark("elided z materialized");
-        if std::env::var_os("FLOCK_ZR_TRACE").is_some() {
+        if *crate::KFlag(false) {
             eprintln!(
                 "[zr] fallback materialize at {site}: {:.3} ms",
                 t.elapsed().as_secs_f64() * 1e3

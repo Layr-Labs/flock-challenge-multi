@@ -608,8 +608,8 @@ fn prove_packed_padded_inner<C: Challenger>(
     // environment): rebuild canonical rows and run the incumbent reader for
     // round two (`FLOCK_OCTA_R2_CANON=1`) and/or rounds 3+4+5
     // (`FLOCK_OCTA_R345_CANON=1`), to bisect a mismatch between the layouts.
-    let octa_r2_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R2_CANON").is_some();
-    let octa_r345_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R345_CANON").is_some();
+    let octa_r2_canon = false && octa_blocks.is_some();
+    let octa_r345_canon = false && octa_blocks.is_some();
     let octa_canon = octa_blocks.filter(|_| octa_r2_canon || octa_r345_canon).map(|(oa, ob)| {
         assert_eq!(m, 32, "octa-major packed rows are the ranked 2^18-compression shape");
         (octa_blocks_to_canonical(oa, false), octa_blocks_to_canonical(ob, true))

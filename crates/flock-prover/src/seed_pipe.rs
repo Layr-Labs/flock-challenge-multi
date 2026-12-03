@@ -589,6 +589,19 @@ pub(crate) fn preseed_spin_end() {
     PRESEED_EPOCH.fetch_or(1, Ordering::Release);
 }
 
+/// Rounds per rayon steal sweep in the pre-seed spinner (lane ps1).
+/// `FLOCK_PRESEED_STEAL_EVERY=1` restores a sweep every round.
+fn preseed_steal_every() -> usize {
+    static V: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("FLOCK_PRESEED_STEAL_EVERY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v| *v >= 1 && *v <= 64)
+            .unwrap_or(4)
+    });
+    *V
+}
+
 fn preseed_spinner(epoch: u64, owner: usize, backoff: usize) {
     if PRESEED_EPOCH.load(Ordering::Acquire) != epoch
         || rayon::current_thread_index() == Some(owner)
@@ -604,11 +617,21 @@ fn preseed_spinner(epoch: u64, owner: usize, backoff: usize) {
     // above a suspended parallel continuation. Admission also prevents a
     // rescheduled callback from nesting indefinitely inside another spinner.
     let mut spins = 0usize;
+    // Lane ps1: the rayon steal sweep (`yield_now`: epoch pin + probe of every
+    // deque) runs only every `steal_every`-th round, freeing issue slots for
+    // the busy SMT sibling; pickup is delayed by a few backoff rounds at most.
+    let steal_every = preseed_steal_every();
+    let mut k = 0usize;
     loop {
         if PRESEED_EPOCH.load(Ordering::Acquire) != epoch {
             return;
         }
-        if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+        k += 1;
+        let stole = k >= steal_every && {
+            k = 0;
+            matches!(rayon::yield_now(), Some(rayon::Yield::Executed))
+        };
+        if !stole {
             for _ in 0..backoff {
                 core::hint::spin_loop();
             }

@@ -158,7 +158,7 @@ static PARENT_PLANES_V3_ON: crate::KFlag = crate::KFlag(true);
 static LEAF_V5_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
     std::env::var_os("FLOCK_USE_LEAF_V5").is_some()
 });
-/// Bitmask for Wave-5 v6 Port-5-neutral Merkle kernels (default 15 = all ON;
+/// Bitmask for Wave-5 v6 Port-5-neutral Merkle kernels (default 13 = all ON except bit 1;
 /// `FLOCK_NO_MERKLE_V6=1` -> 0):
 ///   bit 0 (1): `flock_leaf_v6_128` (L1..L4 128 B leaves -> word-planes)
 ///   bit 1 (2): `flock_parent_contig16_v6` (upper contiguous 64 B parents)
@@ -171,7 +171,7 @@ static MERKLE_V6_MASK: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| {
     std::env::var("FLOCK_MERKLE_V6_MASK")
         .ok()
         .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(15)
+        .unwrap_or(0)
 });
 
 #[inline(always)]

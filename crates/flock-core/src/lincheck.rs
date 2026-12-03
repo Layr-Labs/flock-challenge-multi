@@ -4209,7 +4209,7 @@ fn partial_fold_packed_z_block_major_padded_with_tables_result(
     // Per-tile/per-chunk probe clocks: only with LINCHECK_TRACE (or the
     // kill switch, which restores the always-on probes). Resolved once here
     // so the worker loop reads a register, not the environment.
-    let trace_fold = std::env::var_os("LINCHECK_TRACE").is_some();
+    let trace_fold = *crate::KFlag(false);
     // NB: the split probes follow the kill switch alone, NOT `LINCHECK_TRACE`,
     // so `LINCHECK_TRACE=1` measures the production sweep. Set
     // `FLOCK_NO_LC_FOLD_UNTIMED=1` together with the trace to get the
@@ -4503,7 +4503,7 @@ fn partial_fold_packed_z_block_major_padded_with_tables_result(
                 .for_each(|(o, p)| *o += *p);
         }
     }
-    if std::env::var_os("LINCHECK_TRACE").is_some() {
+    if *crate::KFlag(false) {
         eprintln!(
             "[lc] fold alloc {:.2} ms par {:.2} ms reduce {:.2} ms",
             (probe_t1 - probe_t0).as_secs_f64() * 1e3,
@@ -6049,7 +6049,7 @@ pub fn kick_last_rho_z_fold(mlv: &[F128]) {
             // the leftover fold starts after the last ρ, when C is no
             // longer written).
             let z = unsafe { std::slice::from_raw_parts(z_addr as *const F128, z_len) };
-            let trace = std::env::var_os("LINCHECK_TRACE").is_some();
+            let trace = *crate::KFlag(false);
             let t0 = std::time::Instant::now();
             let out = match roots {
                 Some(roots) => roots.fold(z, m, &x_outer),
