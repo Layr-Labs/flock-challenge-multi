@@ -2516,7 +2516,7 @@ pub(crate) unsafe fn fold_ab_plane_banks_tc_pretransposed_x86_avx512(
 
 /// `FLOCK_NO_R1_KARA=1` restores the schoolbook (4 clmul/product) eq_bot loop.
 fn r1_kara_enabled() -> bool {
-    static ON: crate::KFlag = crate::KFlag(false);
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 

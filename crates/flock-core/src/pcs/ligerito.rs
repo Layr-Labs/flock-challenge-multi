@@ -1941,7 +1941,7 @@ fn transpose_live_chunk(
     chunk_index: usize,
 ) {
     #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-    static PAIR: crate::KFlag = crate::KFlag(false);
+    static PAIR: crate::KFlag = crate::KFlag(true);
     let mut remaining = top;
     while remaining > split {
         let layer = remaining - 1;
@@ -2112,7 +2112,7 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
             transpose_pass_b_block_zero_general
         };
         #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-        static PAIR: crate::KFlag = crate::KFlag(false);
+        static PAIR: crate::KFlag = crate::KFlag(true);
         tiles.into_par_iter().for_each(|mut cols| {
             let mut b = 0;
             while b < split {
@@ -4851,7 +4851,7 @@ fn transpose_forward_ntt_sparse_inner_dead(
         if fuse_pass_a {
             dense_top = split;
         }
-        static CHUNK_TRIE: crate::KFlag = crate::KFlag(false);
+        static CHUNK_TRIE: crate::KFlag = crate::KFlag(true);
         let chunk_trie = fuse_pass_a && sparse_trie && *CHUNK_TRIE;
         data.par_chunks_mut(chunk_len)
             .zip(win_run.par_chunks(wins_per_chunk))
@@ -5730,7 +5730,7 @@ fn o27b_open_zerospill_enabled() -> bool {
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn o29b_f8b_pipe_msg_enabled() -> bool {
-    false
+    true
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -6668,7 +6668,7 @@ fn open_team_caps_enabled() -> bool {
 
 fn c4_fold_team_max() -> usize {
     static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        let default_max = if open_team_caps_enabled() { 128 } else { 8 };
+        let default_max = if open_team_caps_enabled() { 64 } else { 8 };
         std::env::var("FLOCK_C4_FOLDTEAM_MAX")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -9571,7 +9571,7 @@ fn materialize_direct_fold8_f_for_precommit(
         assert_eq!(folded_f.len() * 64, packed_witness.len());
         regen.fold64(folded_f, &w);
         drop(regen);
-        if open_timing() || std::env::var_os("FLOCK_ZR_TRACE").is_some() {
+        if open_timing() {
             eprintln!("[zr] regen fold64 {:.3} ms", t.elapsed().as_secs_f64() * 1e3);
         }
         return;
@@ -13148,7 +13148,11 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             gl2_tail = crate::GL2_TAIL_HOOK.get().copied().map(|h| {
                 let once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let t: crate::hot_pool::side::Task = std::sync::Arc::new(move |_sib: bool| {
-                    if !once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    // Lane sx1: plain load first; the locked swap runs once,
+                    // not on every spinner poll of a shared line.
+                    if !once.load(std::sync::atomic::Ordering::Relaxed)
+                        && !once.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
                         h();
                         crate::rstrace::evd("fin:hook", 0);
                     }

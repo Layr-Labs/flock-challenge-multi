@@ -9488,7 +9488,7 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o31b_zero_chain_p5sched_enabled() -> bool {
-    false
+    true
 }
 
 // The checked zero path has fifteen identity butterflies. Retaining those

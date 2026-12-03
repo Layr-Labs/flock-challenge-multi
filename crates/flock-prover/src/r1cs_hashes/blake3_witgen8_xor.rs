@@ -2113,6 +2113,8 @@ pub(super) unsafe fn project_octa_tc2_uop_row(
         let rs = false;
         let hoist = *B_STAGE_HOIST_ON;
         match (tern, hoist, rs) {
+            #[cfg(target_os = "linux")]
+            (true, true, true) if tc2s::TC2S_ASM => tc2s::project_octa_tc2_uop_row_asm(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
             (true, true, true) => project_octa_tc2_uop_row_inner::<true, true, true>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
             (true, true, false) => project_octa_tc2_uop_row_inner::<true, true, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
             (true, false, _) => project_octa_tc2_uop_row_inner::<true, false, false>(proj, blk, a_dst, b_dst, compact_z, ar_row, br_row, t),
@@ -2526,7 +2528,7 @@ mod tests {
         #[repr(align(64))]
         struct RowRing([__m512i; 8]);
 
-        let run_mode = |tern: bool, hoist: bool| {
+        let run_mode = |tern: bool, hoist: bool, asm: bool| {
             let mut rng = 0x517cc1b727220a95u64;
             let mut next = || {
                 rng ^= rng << 13;
@@ -2580,6 +2582,7 @@ mod tests {
                     let b_dst = b_buf.as_mut_ptr().add(bo).cast::<u32>();
                     let cz_dst = cz.as_mut_ptr().add(word & (COLS * 4 - 1));
                     match (tern, hoist) {
+                        (true, true) if asm => tc2s::project_octa_tc2_uop_row_asm(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
                         (true, true) => project_octa_tc2_uop_row_inner::<true, true, true>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
                         (true, false) => project_octa_tc2_uop_row_inner::<true, false, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
                         (false, true) => project_octa_tc2_uop_row_inner::<false, true, false>(&proj, blk, a_dst, b_dst, cz_dst, ar.0.as_ptr(), br.0.as_ptr(), &tables),
@@ -2597,9 +2600,9 @@ mod tests {
             )
         };
 
-        let ref_out = run_mode(false, false);
-        for (tern, hoist) in [(true, false), (false, true), (true, true)] {
-            let got = run_mode(tern, hoist);
+        let ref_out = run_mode(false, false, false);
+        for (tern, hoist, asm) in [(true, false, false), (false, true, false), (true, true, false), (true, true, true)] {
+            let got = run_mode(tern, hoist, asm);
             assert_eq!(got.0, ref_out.0, "a_octa mismatch tern={tern} hoist={hoist}");
             assert_eq!(got.1, ref_out.1, "b_octa mismatch tern={tern} hoist={hoist}");
             assert_eq!(got.2, ref_out.2, "compact_z mismatch tern={tern} hoist={hoist}");
@@ -2625,3 +2628,7 @@ mod defer_tests;
 #[cfg(target_os = "linux")]
 #[path = "blake3_witgen8_xor_registers.rs"]
 mod dense_registers;
+
+#[cfg(target_os = "linux")]
+#[path = "blake3_witgen8_tc2s.rs"]
+mod tc2s;

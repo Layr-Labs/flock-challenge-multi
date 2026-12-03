@@ -4198,6 +4198,21 @@ impl AdditiveNttF128 {
             }
             return;
         }
+        #[cfg(all(target_os = "linux", target_feature = "avx512bw"))]
+        if ALIGNED_ZMM
+            && !blocked
+            && stage_perm
+            && row_len == 64
+            && block_size == (1 << 17)
+            && sub_stride == (1 << 11)
+            && kernels::ntt2_pub_active()
+        {
+            unsafe {
+                let dst0 = base.add((block * (1 << 17) + r) * 64);
+                kernels::publish2_block_natural(region, tw2_block, dst0, lanes2);
+            }
+            return;
+        }
         unsafe {
             self.seed_top_publish2_block_fallback::<ALIGNED_ZMM>(
                 region, base, block, row_len, block_size, sub_stride, r, lanes2, stage_perm,
@@ -11000,6 +11015,105 @@ mod st2_tests {
                         .find(|&j| (0..16).any(|t| j * g4_base + t * g4_stride == row))
                         .unwrap();
                     assert_eq!(j < 2, kpair % 2 == 0, "perm={perm} kpair={kpair} kbit={kbit}");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn ntt2_pub_block_natural_matches_incumbent() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let x64 = F128 { lo: 0, hi: 1 };
+        let poison = F128 { lo: 0x5a5a_5a5a_5a5a_5a5a, hi: 0xa5a5_a5a5_a5a5_a5a5 };
+        // dst rows k * 2^11 (k < 64) plus a guard row after each.
+        const SPAN_ROWS: usize = 63 * (1 << 11) + 2;
+        let mut region = vec![F128::ZERO; 64 * 64 + 64];
+        let mut got_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let mut exp_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let align64 = |p: usize| -> usize {
+            let rem = p % 64;
+            if rem == 0 { 0 } else { (64 - rem) / core::mem::size_of::<F128>() }
+        };
+        let roff = align64(region.as_ptr() as usize);
+        let goff = align64(got_raw.as_ptr() as usize);
+        let eoff = align64(exp_raw.as_ptr() as usize);
+        for trial in 0..3 {
+            for v in &mut region {
+                *v = F128::new(next(), next());
+            }
+            let mut tw2: [[[F128; 2]; 3]; 16] = core::array::from_fn(|m| {
+                let mut mk = |idx: usize| -> F128 {
+                    if trial == 0 && m == 0 && idx == 0 {
+                        F128::ZERO
+                    } else if m == 1 && idx == 1 {
+                        F128::new(next(), 0)
+                    } else if m == 2 {
+                        F128::new(next(), 0)
+                    } else {
+                        F128::new(next(), next())
+                    }
+                };
+                let t0 = mk(0);
+                let t1 = mk(1);
+                let t2 = mk(2);
+                [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
+            });
+            tw2[15][0][0] = F128::new(next() | 1, next() | 1);
+            tw2[15][0][1] = tw2[15][0][0] * x64;
+            for lanes2 in [
+                64usize,
+                60,
+                60 | kernels::ZT_SKIP,
+                60 | kernels::ZT_SKIP | kernels::ZT_POISON,
+            ] {
+                for k in 0..64usize {
+                    for row in [k << 11, (k << 11) + 1] {
+                        for lane in 0..64 {
+                            got_raw[goff + row * 64 + lane] = poison;
+                            exp_raw[eoff + row * 64 + lane] = poison;
+                        }
+                    }
+                }
+                unsafe {
+                    let reg = region.as_ptr().add(roff);
+                    let got_dst0 = got_raw.as_mut_ptr().add(goff);
+                    let exp_dst0 = exp_raw.as_mut_ptr().add(eoff);
+                    kernels::publish2_block_natural(reg, &tw2, got_dst0, lanes2);
+                    for (m, tw_pairs) in tw2.iter().enumerate() {
+                        let p = reg.add(seed_top_stage_row(4 * m, true) * 64);
+                        let k = 4 * m;
+                        kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                            p,
+                            16 * 64,
+                            exp_dst0.add((k << 11) * 64),
+                            exp_dst0.add(((k + 1) << 11) * 64),
+                            exp_dst0.add(((k + 2) << 11) * 64),
+                            exp_dst0.add(((k + 3) << 11) * 64),
+                            lanes2,
+                            tw_pairs,
+                        );
+                    }
+                    core::arch::x86_64::_mm_sfence();
+                }
+                for k in 0..64usize {
+                    for row in [k << 11, (k << 11) + 1] {
+                        let g = &got_raw[goff + row * 64..goff + (row + 1) * 64];
+                        let e = &exp_raw[eoff + row * 64..eoff + (row + 1) * 64];
+                        assert_eq!(g, e, "ntt2 pub mismatch trial={trial} lanes2={lanes2:#x} k={k} row={row}");
+                    }
                 }
             }
         }

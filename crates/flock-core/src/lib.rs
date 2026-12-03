@@ -1987,6 +1987,20 @@ pub mod hot_pool {
         *V
     }
 
+    /// Rounds per rayon steal sweep in the hot-pool spinner (lane hs1).
+    /// `FLOCK_HOT_STEAL_EVERY=1` restores a sweep every round.
+    const HOT_STEAL_EVERY: usize = 16;
+    fn steal_every() -> usize {
+        static V: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+            std::env::var("FLOCK_HOT_STEAL_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v| *v >= 1 && *v <= 64)
+                .unwrap_or(HOT_STEAL_EVERY)
+        });
+        *V
+    }
+
     /// Lane gl2: side tasks run by the hot-pool spinners (never by the
     /// pool owner's own join waits, unlike a `rayon::spawn` onto its deque).
     /// A task is called repeatedly with `is_owner_sibling` and must return
@@ -2035,8 +2049,22 @@ pub mod hot_pool {
             CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.0 != g {
-                    let list = LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    *c = (g, list);
+                    // Lane sx1: a spinner never queues on the list lock (the
+                    // owner's register/unregister would otherwise wait behind
+                    // up to fifteen refreshing spinners and can futex-sleep);
+                    // a busy lock keeps the cached list one more round. Every
+                    // task is claim-once / state-guarded, so a stale round is
+                    // a no-op, exactly like the unsynchronised one today.
+                    let fresh = match LIST.try_lock() {
+                        Ok(l) => Some(l.clone()),
+                        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().clone()),
+                        Err(std::sync::TryLockError::WouldBlock) => None,
+                    };
+                    if let Some(list) = fresh {
+                        // Drop the old snapshot after the lock is released.
+                        let old = core::mem::replace(&mut *c, (g, list));
+                        drop(old);
+                    }
                 }
                 for t in c.1.iter() {
                     t(is_owner_sibling);
@@ -2053,13 +2081,25 @@ pub mod hot_pool {
             return;
         };
         let mut team_last = 0u64;
+        let steal_every = steal_every();
+        let mut k = 0usize;
         for _ in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
                 return;
             }
             crate::flat_par::team_poll(&mut team_last);
             side::poll(backoff == 64);
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+            // Lane hs1: the rayon steal sweep (`yield_now` pins crossbeam-epoch
+            // and probes every deque, ~1.5 uops/cycle) runs only every
+            // `steal_every`-th round; the cheap team/side polls run every
+            // round. Pickup of rayon jobs is delayed by at most a few backoff
+            // rounds; the work done and its results are unchanged.
+            k += 1;
+            let stole = k >= steal_every && {
+                k = 0;
+                matches!(rayon::yield_now(), Some(rayon::Yield::Executed))
+            };
+            if !stole {
                 for _ in 0..backoff {
                     core::hint::spin_loop();
                 }
@@ -2570,3 +2610,5 @@ impl core::ops::Deref for KFlag {
         &self.0
     }
 }
+// sx 1796318621891
+// sx 1796318950895
