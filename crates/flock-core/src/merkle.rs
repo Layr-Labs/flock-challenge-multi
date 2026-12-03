@@ -1115,49 +1115,7 @@ pub fn merkle_multi_proof(tree: &[Hash], num_leaves: usize, positions: &[usize])
     assert!(num_leaves.is_power_of_two() && num_leaves > 0);
     assert_eq!(tree.len(), 2 * num_leaves - 1);
 
-    if positions.is_empty() || num_leaves == 1 {
-        return Vec::new();
-    }
-
-    let mut active: Vec<usize> = positions.to_vec();
-    active.sort_unstable();
-    active.dedup();
-    debug_assert!(active.iter().all(|&p| p < num_leaves));
-
-    let mut proof = Vec::new();
-    let mut level_start = 0usize;
-    let mut level_len = num_leaves;
-
-    while level_len > 1 {
-        let mut written = 0;
-        let mut i = 0;
-        while i < active.len() {
-            let p = active[i];
-            let sib_active = i + 1 < active.len() && active[i + 1] == (p ^ 1);
-            if sib_active {
-                // Both children active — no sibling hash needed; both fold into
-                // the same parent.
-                i += 2;
-            } else {
-                // Sibling not in active set; emit it.
-                proof.push(tree[level_start + (p ^ 1)]);
-                i += 1;
-            }
-            // Each parent consumes at least one child. The write index is
-            // therefore strictly behind the next unread child, so one buffer
-            // can hold both the current frontier and its compacted parents.
-            active[written] = p >> 1;
-            written += 1;
-        }
-        // The compacted prefix is sorted-unique: the input was sorted-unique;
-        // consecutive sibling pairs (handled above) collapse to one; otherwise
-        // p >> 1 preserves strict ordering.
-        active.truncate(written);
-        level_start += level_len;
-        level_len >>= 1;
-    }
-
-    proof
+    collect_proof_siblings(num_leaves, positions, |i| tree[i])
 }
 
 /// Flat-tree indices of the sibling hashes [`merkle_multi_proof`] emits, in
@@ -1168,43 +1126,71 @@ pub fn merkle_multi_proof(tree: &[Hash], num_leaves: usize, positions: &[usize])
 pub fn merkle_multi_proof_sibling_indices(num_leaves: usize, positions: &[usize]) -> Vec<usize> {
     assert!(num_leaves.is_power_of_two() && num_leaves > 0);
 
+    collect_proof_siblings(num_leaves, positions, |i| i)
+}
+
+/// For a sorted set of opened leaves, an adjacent pair first joins at the
+/// parent of its highest differing bit. Count those joins to size each level,
+/// then use the two neighbours of each leaf to emit its unshared siblings.
+fn collect_proof_siblings<T: Copy + Default>(
+    num_leaves: usize,
+    positions: &[usize],
+    value: impl Fn(usize) -> T,
+) -> Vec<T> {
     if positions.is_empty() || num_leaves == 1 {
         return Vec::new();
     }
-
-    let mut active: Vec<usize> = positions.to_vec();
-    active.sort_unstable();
-    active.dedup();
-    debug_assert!(active.iter().all(|&p| p < num_leaves));
-
-    let mut indices = Vec::new();
-    let mut level_start = 0usize;
-    let mut level_len = num_leaves;
-
-    while level_len > 1 {
-        let mut written = 0;
-        let mut i = 0;
-        while i < active.len() {
-            let p = active[i];
-            let sib_active = i + 1 < active.len() && active[i + 1] == (p ^ 1);
-            if sib_active {
-                i += 2;
-            } else {
-                indices.push(level_start + (p ^ 1));
-                i += 1;
-            }
-            // Each parent consumes at least one child. The write index is
-            // therefore strictly behind the next unread child, so one buffer
-            // can hold both the current frontier and its compacted parents.
-            active[written] = p >> 1;
-            written += 1;
-        }
-        active.truncate(written);
-        level_start += level_len;
-        level_len >>= 1;
+    let mut normalized;
+    let leaves = if positions.windows(2).all(|w| w[0] < w[1]) {
+        positions
+    } else {
+        normalized = positions.to_vec();
+        normalized.sort_unstable();
+        normalized.dedup();
+        &normalized
+    };
+    assert!(leaves[leaves.len() - 1] < num_leaves);
+    if leaves.len() == num_leaves {
+        return Vec::new();
     }
 
-    indices
+    let depth = num_leaves.trailing_zeros() as usize;
+    let mut joins = [0usize; usize::BITS as usize];
+    for pair in leaves.windows(2) {
+        joins[(pair[0] ^ pair[1]).ilog2() as usize] += 1;
+    }
+    let mut cursor = [0usize; usize::BITS as usize];
+    let mut active = leaves.len();
+    let mut count = 0;
+    for level in 0..depth {
+        cursor[level] = count;
+        // Each joined parent has two active children and needs no sibling.
+        count += active - 2 * joins[level];
+        active -= joins[level];
+    }
+
+    let mut out = vec![T::default(); count];
+    let tree_mask = num_leaves - 1;
+    let mut left_mask = tree_mask;
+    for (i, &leaf) in leaves.iter().enumerate() {
+        let right_mask = leaves.get(i + 1).map_or(tree_mask, |&right| {
+            (1usize << (leaf ^ right).ilog2()) - 1
+        });
+        // At a set bit the sibling lies to the left and is emitted by the
+        // first leaf in the active child. At a clear bit it lies to the right
+        // and is emitted by the last leaf. The join level itself is excluded.
+        let mut missing = (leaf & left_mask) | (!leaf & right_mask);
+        while missing != 0 {
+            let level = missing.trailing_zeros() as usize;
+            let level_start = (num_leaves - (num_leaves >> level)) * 2;
+            let sibling = (leaf >> level) ^ 1;
+            out[cursor[level]] = value(level_start + sibling);
+            cursor[level] += 1;
+            missing &= missing - 1;
+        }
+        left_mask = right_mask;
+    }
+    out
 }
 
 /// Verify a Merkle multi-proof produced by [`merkle_multi_proof`].
@@ -1290,6 +1276,29 @@ pub fn verify_merkle_multi_proof(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proof_indices_match_subtree_occupancy() {
+        // An authentication node is empty of queries and has an occupied
+        // sibling. Scan the physical layout directly as an independent oracle.
+        let n = 16usize;
+        for mask in 0..1u32 << n {
+            let queries: Vec<_> = (0..n).filter(|&i| mask & (1 << i) != 0).collect();
+            let mut expected = Vec::new();
+            let mut level_start = 0;
+            for level in 0..n.ilog2() {
+                let span = 1usize << level;
+                let occupied = |p: usize| (mask >> (p * span)) & ((1 << span) - 1) != 0;
+                for p in 0..n / span {
+                    if !occupied(p) && occupied(p ^ 1) {
+                        expected.push(level_start + p);
+                    }
+                }
+                level_start += n / span;
+            }
+            assert_eq!(super::merkle_multi_proof_sibling_indices(n, &queries), expected);
+        }
+    }
+
     /// Diagnostics: time small BLAKE3 trees (the Ligerito recursive-commit
     /// shapes) in isolation. `cargo test -p flock-core --release small_tree_timing_probe -- --ignored --nocapture`.
     /// Diagnostics: the Ligerito recursive-commit encode shapes (num_ntts=8,
