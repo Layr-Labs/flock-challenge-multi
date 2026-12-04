@@ -13,38 +13,7 @@ const NTT_FLAG_O31A_F3_P5SCHED_OFF: u8 = 0x40;
 
 #[inline(always)]
 fn ntt_kernel_flags() -> u8 {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static FLAGS: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        let mut f = NTT_FLAG_INIT;
-        if std::env::var_os("FLOCK_NO_NTT_MUL_DIET").is_some() {
-            f |= NTT_FLAG_MUL_DIET_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_LOW_TWIDDLE_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_LOW_TW_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_LOW_OUTER_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_LOW_OUTER_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_HIGH_ONE_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_HIGH1_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_MASKED_TAIL").is_some() {
-            f |= NTT_FLAG_MASKED_TAIL_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_F3_TERN").is_some() {
-            f |= NTT_FLAG_F3_TERN_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_O31A_F3_P5SCHED").is_some() {
-            f |= NTT_FLAG_O31A_F3_P5SCHED_OFF;
-        }
-        FLAGS.store(f, Ordering::Relaxed);
-        f
-    }
-    let v = FLAGS.load(Ordering::Relaxed);
-    if v != 0 { v } else { init() }
+    NTT_FLAG_INIT
 }
 
 /// `FLOCK_NO_NTT_MUL_DIET=1` restores the incumbent 6-CLMUL `ghash_mul_x4`
@@ -60,10 +29,9 @@ pub(super) fn mul_diet_disabled() -> bool {
 /// the sparse seed kernel's sole remaining twiddle (`right_twiddle` /
 /// inner-b). Ranked seed-NT block 0 uses this kernel; the fused-two dense
 /// outer LOW path and fused-three high-one path are independent sites.
-#[inline]
+#[inline(always)]
 fn low_inner_sparse_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_LOW_INNER_SPARSE").is_some())
+    false
 }
 
 /// A butterfly twiddle broadcast into all four 128-bit lanes, in the split
@@ -206,17 +174,7 @@ unsafe fn fold_x64(hi: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m51
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn ntt_pub2_clmul_asm_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_PUB2_CLMUL_ASM").is_none();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = STATE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O28a (`FLOCK_NO_F3_TERN=1`): pure 2-uop CLMUL `vpternlogq` + `0 vxorpd`
@@ -740,6 +698,7 @@ core::arch::global_asm!(include_str!("pub2_block.S"));
     target_feature = "vpclmulqdq"
 ))]
 unsafe extern "C" {
+    #[allow(dead_code)]
     fn flock_seed_top_publish2_block_aligned(
         region: *const F128,
         tw2_block: *const [[F128; 2]; 3],
@@ -747,6 +706,12 @@ unsafe extern "C" {
         lanes2: usize,
     );
     fn flock_seed_top_publish2_block_aligned_p5sched(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+    fn flock_seed_top_publish2_block_natural_p5sched(
         region: *const F128,
         tw2_block: *const [[F128; 2]; 3],
         dst0: *mut F128,
@@ -766,17 +731,7 @@ unsafe extern "C" {
 ))]
 #[inline(always)]
 fn o31c_pub2_block_p5sched_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O31C_PUB2_BLOCK_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O31c (`FLOCK_NO_O31C_SEED_P5SCHED=1`): zero-P5-leak scheduling for
@@ -786,17 +741,7 @@ fn o31c_pub2_block_p5sched_enabled() -> bool {
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o31c_seed_p5sched_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O31C_SEED_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 #[cfg(all(
@@ -822,6 +767,25 @@ pub(super) unsafe fn publish2_block_aligned(
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_natural(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe {
+        flock_seed_top_publish2_block_natural_p5sched(region, tw2_block.as_ptr(), dst0, lanes2);
+    }
+}
+
 /// Slice O30c (`FLOCK_NO_O30C_PUB2_P5SCHED=1`): 2x-interleaved zero-P5-leak
 /// pure-CLMUL AVX-512 ASM for 2-layer fused NT publish (`48.09 -> 44.09` compute
 /// cycles `-8.32%`, `P5: 48.00 -> 44.01`, `4 -> 0` RS Port-5 leaks, 2x4 spread
@@ -829,20 +793,7 @@ pub(super) unsafe fn publish2_block_aligned(
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o30c_pub2_p5sched_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O30C_PUB2_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 /// Slice O28a (`PUB2_CLMUL_ASM`) + O30c (`NTT_PUB2_P5_ZERO_LEAK_SCHED`):
@@ -3173,20 +3124,7 @@ pub(super) unsafe fn butterfly_fused_4layer_row_shaped<
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o30b_f4_p5sched_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O30B_F4_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 #[cfg(target_feature = "avx512bw")]
@@ -6700,6 +6638,13 @@ pub(crate) struct PreparedFour {
     prefetch_lines: usize,
 }
 
+impl PreparedFour {
+    #[inline(always)]
+    pub(crate) fn pair(&self, idx: usize) -> [F128; 2] {
+        self.pairs[idx]
+    }
+}
+
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(crate) unsafe fn prepare_four(t: &[F128; 15]) -> Option<PreparedFour> {
     static OFF: std::sync::LazyLock<bool> =
@@ -9488,7 +9433,7 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o31b_zero_chain_p5sched_enabled() -> bool {
-    false
+    true
 }
 
 // The checked zero path has fifteen identity butterflies. Retaining those
@@ -9972,17 +9917,7 @@ mod o33a_raw7 {
     /// `i`-outer page-coherent scatter, shared `raw7_tail4_fold`, hoisted `v2_sweep1_s2048_range`.
     #[inline(always)]
     pub(crate) fn o33a_raw7_hot_gather_enabled() -> bool {
-        use core::sync::atomic::{AtomicU8, Ordering};
-        static CACHE: AtomicU8 = AtomicU8::new(0);
-        #[cold]
-        #[inline(never)]
-        fn init() -> bool {
-            let on = std::env::var_os("FLOCK_NO_O33A_RAW7_HOT_GATHER").is_none();
-            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-        let v = CACHE.load(Ordering::Relaxed);
-        if v != 0 { v == 2 } else { init() }
+        true
     }
 
     #[inline(never)]

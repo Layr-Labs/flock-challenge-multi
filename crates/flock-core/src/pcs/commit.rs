@@ -457,11 +457,21 @@ fn finalize_cpu_commit(
             };
             if merkle_cut_depth == 1 {
                 merkle::hash_leaf_pairs_serial(bytes, leaf_size, out, kind);
-            } else if merkle_cut_depth == 3
-                && leaf_size == 1024
-                && range.len() == 128
-                && merkle::try_hash_cut3_1k_serial(bytes, out, kind)
-            {
+            } else if merkle_cut_depth == 3 && leaf_size == 1024 && range.len() == 128 {
+                // Ranked L0 cut-3 block: contiguous-kernel leaf CVs (L1d stack
+                // scratch), then three pair levels down to the 16 stored
+                // nodes. The fused word-plane path (`try_hash_cut3_1k_serial`:
+                // plane leaf kernel + fused parents) produces the same 16 CVs
+                // but measured ~2.6 ms slower per prove in the deep pass on a
+                // Xeon 8488C (39.35 -> 36.78 ms); swapping its leaf kernel
+                // (v5 or scalar pipe16) did not help.
+                let mut la = [[0u8; 32]; 128];
+                let mut sa = [[0u8; 32]; 64];
+                let mut sb = [[0u8; 32]; 32];
+                merkle::hash_leaves_serial(bytes, leaf_size, &mut la, kind);
+                merkle::hash_pairs_level_serial(&la, &mut sa, kind);
+                merkle::hash_pairs_level_serial(&sa, &mut sb, kind);
+                merkle::hash_pairs_level_serial(&sb, out, kind);
             } else if merkle_cut_depth > 1 {
                 // Deeper cut: hash the leaf pairs and the next levels in a
                 // small worker-local scratch (L1-resident) and store only
@@ -692,9 +702,9 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
         && params.n_leaves() == (1 << 20)
         && params.leaf_size_bytes() == 1024
     {
-        // Retain level 3 and above (8 MiB instead of the 32 MiB level-1
-        // layer): the two lowest parent layers stay in each worker's scratch
-        // and are rebuilt from the codeword only for queried openings.
+        // Cut depth 3: retain level 3 and above (8 MiB). The retired 128-leaf
+        // blocks are hashed by the contiguous 1 KiB leaf kernel, then folded
+        // three levels in stack scratch (see the deep-pass callback).
         3
     } else {
         0

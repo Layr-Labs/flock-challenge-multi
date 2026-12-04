@@ -1624,15 +1624,12 @@ unsafe fn ring_prepared_pack_partial_row<const TC: bool>(v: __m512i, subsets_u64
 }
 
 #[cfg(target_os = "linux")]
-static TERN_ACC_PAIR_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TERN_ACC_PAIR").is_none());
+static TERN_ACC_PAIR_ON: crate::KFlag = crate::KFlag(true);
 
 #[cfg(target_os = "linux")]
-static SEED_XOR_RS_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_XOR_RS").is_none());
+static SEED_XOR_RS_ON: crate::KFlag = crate::KFlag(true);
 
-static B_STAGE_HOIST_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_B_STAGE_HOIST").is_none());
+static B_STAGE_HOIST_ON: crate::KFlag = crate::KFlag(true);
 
 const OP_SKIP: u8 = 0;
 const OP_FIRST: u8 = 1;

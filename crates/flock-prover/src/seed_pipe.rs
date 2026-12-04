@@ -604,17 +604,33 @@ fn preseed_spinner(epoch: u64, owner: usize, backoff: usize) {
     // above a suspended parallel continuation. Admission also prevents a
     // rescheduled callback from nesting indefinitely inside another spinner.
     let mut spins = 0usize;
+    let mut interval = 1usize;
+    let mut until_steal = 0usize;
     loop {
         if PRESEED_EPOCH.load(Ordering::Acquire) != epoch {
             return;
         }
-        if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-            for _ in 0..backoff {
-                core::hint::spin_loop();
+        let hold = PRESEED_HOLD.load(Ordering::Relaxed);
+        if until_steal == 0 {
+            if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                interval = 1;
+                spins += 1;
+                if spins >= PRESEED_SPINS_PER_JOB && !hold {
+                    break;
+                }
+                continue;
             }
+            let cap = if hold { 4 } else { 8 };
+            until_steal = interval.min(cap);
+            interval = (interval << 1).min(cap);
+        } else {
+            until_steal -= 1;
+        }
+        for _ in 0..backoff {
+            core::hint::spin_loop();
         }
         spins += 1;
-        if spins >= PRESEED_SPINS_PER_JOB && !PRESEED_HOLD.load(Ordering::Relaxed) {
+        if spins >= PRESEED_SPINS_PER_JOB && !hold {
             break;
         }
     }
