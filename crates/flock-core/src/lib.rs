@@ -246,7 +246,12 @@ pub(crate) mod topology_pool {
                     order.push(g[s]);
                 }
             }
-            let n = if POOL_MODE == "phys8" { cores } else { logical };
+            // Leave one logical CPU for the calling (seed-pipeline) thread:
+            // `rayon::join` runs an arm on the caller, so 2*cores workers put
+            // 2*cores+1 runnable threads on 2*cores logical CPUs. The split
+            // pools still own every CPU when they run (parked workers do not
+            // execute), so the guard below accepts this size too.
+            let n = if POOL_MODE == "phys8" { cores } else { logical.saturating_sub(1).max(1) };
             let order = std::sync::Arc::new(order);
             let o2 = order.clone();
             match rayon::ThreadPoolBuilder::new()
@@ -568,7 +573,8 @@ pub(crate) mod smt_split {
             if cores < 2
                 || groups.iter().any(|g| g.len() != 2)
                 || present_cpus() != 2 * cores
-                || rayon::current_num_threads() != 2 * cores
+                || (rayon::current_num_threads() != 2 * cores
+                    && rayon::current_num_threads() != 2 * cores - 1)
             {
                 if debug {
                     eprintln!(
