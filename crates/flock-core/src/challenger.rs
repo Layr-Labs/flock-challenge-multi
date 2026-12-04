@@ -994,8 +994,7 @@ mod blake3_pow_avx512 {
         k3: V,
         k4: V,
         k5: V,
-        thresh: V,
-        bits: u32,
+        required_zero: V,
     }
     // SAFETY: plain SIMD values, no interior pointers.
     unsafe impl Send for Prep {}
@@ -1010,13 +1009,9 @@ mod blake3_pow_avx512 {
                 state_digest[4 * i..4 * i + 4].try_into().unwrap(),
             ) as i32);
         }
-        let thresh = _mm512_set1_epi32(
-            (if bits == 32 {
-                1u32
-            } else {
-                1u32 << (32 - bits)
-            }) as i32,
-        );
+        // Digest bytes are little-endian within each word. Translate the
+        // prefix constraint once, so the hot loop tests native words directly.
+        let required_zero = _mm512_set1_epi32((u32::MAX << (32 - bits)).swap_bytes() as i32);
         let p = round0_prefix(&dig, zero);
         let k3 = add(add(p[2], p[6]), dig[7]);
         Prep {
@@ -1028,8 +1023,7 @@ mod blake3_pow_avx512 {
             k3,
             k4: ror::<16>(xor(p[14], k3)),
             k5: add(add(p[3], p[7]), dig[4]),
-            thresh,
-            bits,
+            required_zero,
         }
     }
 
@@ -1308,7 +1302,6 @@ mod blake3_pow_avx512 {
         stop: F,
     ) -> Option<u64> {
         let zero = _mm512_setzero_si512();
-        let bswap = _mm512_set4_epi32(0x0C0D_0E0F, 0x0809_0A0B, 0x0405_0607, 0x0001_0203);
         let rot16 = _mm512_set4_epi32(0x0D0C_0F0E, 0x0908_0B0A, 0x0504_0706, 0x0100_0302);
         let rot8 = _mm512_set4_epi32(0x0C0F_0E0D, 0x080B_0A09, 0x0407_0605, 0x0003_0201);
         let lane_idx: [u32; 16] = std::array::from_fn(|i| i as u32);
@@ -1340,8 +1333,7 @@ mod blake3_pow_avx512 {
             #[cfg(feature = "hash-count")]
             super::fs_count::POW_SHA256.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
             let h0 = compress_word0_1g::<FOLD>(pre, &m, rot16, rot8);
-            let rev = _mm512_shuffle_epi8(h0, bswap);
-            let mut mask: u32 = _mm512_cmplt_epu32_mask(rev, pre.thresh) as u32;
+            let mut mask = u32::from(_mm512_testn_epi32_mask(h0, pre.required_zero));
             if n < 16 {
                 mask &= (1u32 << n) - 1;
             }
@@ -1353,7 +1345,6 @@ mod blake3_pow_avx512 {
             }
             base += u64::from(n);
         }
-        let _ = pre.bits;
         None
     }
 
@@ -1422,7 +1413,6 @@ mod blake3_pow_avx512 {
     ) -> Option<u64> {
     crate::realign_frame64!();
         let zero = _mm512_setzero_si512();
-        let bswap = _mm512_set4_epi32(0x0C0D_0E0F, 0x0809_0A0B, 0x0405_0607, 0x0001_0203);
         let lane_idx: [u32; 16] = std::array::from_fn(|i| i as u32);
         let lane_idx_v = _mm512_loadu_si512(lane_idx.as_ptr().cast());
         let mut base = start;
@@ -1460,8 +1450,7 @@ mod blake3_pow_avx512 {
             };
             let mut mask: u32 = 0;
             for (k, &h) in h0.iter().enumerate() {
-                let rev = _mm512_shuffle_epi8(h, bswap);
-                let m: __mmask16 = _mm512_cmplt_epu32_mask(rev, pre.thresh);
+                let m = _mm512_testn_epi32_mask(h, pre.required_zero);
                 mask |= (m as u32) << (16 * k);
             }
             if n < 32 {
@@ -1472,7 +1461,6 @@ mod blake3_pow_avx512 {
             }
             base += u64::from(n);
         }
-        let _ = pre.bits;
         None
     }
 
@@ -2005,7 +1993,7 @@ static TEAM: std::sync::LazyLock<TeamKnobs> = std::sync::LazyLock::new(|| TeamKn
     small_bits: env_knob("FLOCK_GRIND_SMALL_BITS", 0) as u32,
     small_team: env_knob("FLOCK_GRIND_SMALL_TEAM", 4) as usize,
     detach: env_knob("FLOCK_GRIND_DETACH", 1) != 0,
-    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 60),
+    hold_us: env_knob("FLOCK_GRIND_HOLD_US", 1),
 });
 
 /// Low-latency PoW grind (x86 AVX-512, BLAKE3, `1 ≤ bits ≤ 32`), or `None`
@@ -2079,11 +2067,9 @@ pub fn sl1_grind_prewarm(hold_us: u64) {
             return;
         }
         let sh = std::sync::Arc::new(TeamShared {
-        any_valid: false,
-            next: TeamPad(AtomicU64::new(1)),
-            best_c: TeamPad(AtomicU64::new(0)),
+            order: (),
+            next: TeamPad(AtomicU64::new(0)),
             best_n: TeamPad(AtomicU64::new(0)),
-            slots: std::array::from_fn(|_| TeamPad(AtomicU64::new(u64::MAX))),
             pre: blake3_pow_avx512::prepare(&[0u8; 32], 1),
             clog: 0,
             fold: k.fold,
@@ -2103,22 +2089,27 @@ pub fn sl1_grind_prewarm(hold_us: u64) {
     let _ = hold_us;
 }
 
-/// Shared state of one detached team grind. Helpers hold an `Arc`, so a
-/// helper that starts after the grind returned still finds valid memory: it
-/// claims a chunk past the answer and exits.
+/// Progress needed only by searches that promise the smallest valid nonce.
 #[cfg(all(
     target_arch = "x86_64",
     target_feature = "avx512f",
     target_feature = "avx512bw"
 ))]
-struct TeamShared {
-    any_valid: bool,
-    next: TeamPad,
+struct OrderedChunks {
     best_c: TeamPad,
-    best_n: TeamPad,
-    /// Per rayon thread: the chunk it is scanning; `0` while claiming (a
-    /// conservative "may be below anything"), `u64::MAX` when idle.
+    /// Zero while claiming, current chunk while scanning, MAX while idle.
     slots: [TeamPad; TEAM_SLOTS],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+struct TeamShared<Order> {
+    order: Order,
+    next: TeamPad,
+    best_n: TeamPad,
     pre: blake3_pow_avx512::Prep,
     clog: u32,
     fold: bool,
@@ -2145,52 +2136,88 @@ struct TeamPad(std::sync::atomic::AtomicU64);
     target_feature = "avx512f",
     target_feature = "avx512bw"
 ))]
-impl TeamShared {
-    /// One team member: claim ascending chunks until past the best match.
-    fn work(&self) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
+trait TeamWorker: Send + Sync {
+    fn work(&self);
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+impl<Order> TeamShared<Order> {
+    fn note_start(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
         if let Some(t) = &self.trace {
             let i = t.n.fetch_add(1, Relaxed);
             if i < TEAM_SLOTS {
                 t.starts[i].store(t.t0.elapsed().as_nanos() as u32, Relaxed);
             }
         }
-        let slot = rayon::current_thread_index().map(|i| &self.slots[i % TEAM_SLOTS].0);
+    }
+
+    fn note_match(&self) {
+        if let Some(t) = &self.trace {
+            t.found_at.fetch_min(t.t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+impl TeamWorker for TeamShared<()> {
+    fn work(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        self.note_start();
+        while self.best_n.0.load(Relaxed) == u64::MAX {
+            let claim = self.next.0.fetch_add(1, Relaxed);
+            let hit = blake3_pow_avx512::scan_prepared(
+                &self.pre, claim << self.clog, 1u64 << self.clog, self.fold,
+                || self.best_n.0.load(Relaxed) != u64::MAX,
+            );
+            if let Some(nonce) = hit {
+                // The scanner's saturating, exclusive end excludes MAX.
+                // Later workers can only observe this result, never replace it.
+                self.note_match();
+                let _ = self.best_n.0.compare_exchange(u64::MAX, nonce, Release, Relaxed);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+impl TeamWorker for TeamShared<OrderedChunks> {
+    fn work(&self) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, SeqCst};
+        self.note_start();
+        let slot = rayon::current_thread_index().map(|i| &self.order.slots[i % TEAM_SLOTS].0);
         loop {
-            if self.any_valid && self.best_c.0.load(Acquire) != u64::MAX { break; }
             if let Some(sl) = slot {
                 sl.store(0, SeqCst);
             }
             let c = self.next.0.fetch_add(1, SeqCst);
-            if self.any_valid {
-                if self.best_c.0.load(Acquire) != u64::MAX { break; }
-            } else if c > self.best_c.0.load(Acquire) {
+            if c > self.order.best_c.0.load(Acquire) {
                 break;
             }
             if let Some(sl) = slot {
                 sl.store(c, SeqCst);
             }
             let start = c << self.clog;
-            let hit = if self.any_valid {
-                blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
-                    self.best_c.0.load(Relaxed) != u64::MAX
-                })
-            } else {
-                blake3_pow_avx512::scan_prepared(&self.pre, start, 1 << self.clog, self.fold, || {
-                    self.best_c.0.load(Relaxed) < c
-                })
-            };
-            if let Some(n) = hit {
-                if self.any_valid {
-                    self.best_n.0.store(n, Relaxed);
-                    self.best_c.0.store(c, SeqCst);
-                } else {
-                    self.best_n.0.fetch_min(n, AcqRel);
-                    self.best_c.0.fetch_min(c, SeqCst);
-                }
-                if let Some(t) = &self.trace {
-                    t.found_at.fetch_min(t.t0.elapsed().as_nanos() as u64, Relaxed);
-                }
+            if let Some(nonce) = blake3_pow_avx512::scan_prepared(
+                &self.pre, start, 1 << self.clog, self.fold,
+                || self.order.best_c.0.load(Relaxed) < c,
+            ) {
+                self.best_n.0.fetch_min(nonce, AcqRel);
+                self.order.best_c.0.fetch_min(c, SeqCst);
+                self.note_match();
                 break;
             }
         }
@@ -2210,7 +2237,7 @@ impl TeamShared {
 struct GrindHub {
     epoch: TeamPad,
     holding: TeamPad,
-    job: std::sync::RwLock<Option<std::sync::Arc<TeamShared>>>,
+    job: std::sync::RwLock<Option<std::sync::Arc<dyn TeamWorker>>>,
 }
 
 #[cfg(all(
@@ -2233,7 +2260,7 @@ static HUB: GrindHub = GrindHub {
     target_feature = "avx512f",
     target_feature = "avx512bw"
 ))]
-fn team_helper(sh: std::sync::Arc<TeamShared>, hold_us: u64) {
+fn team_helper(sh: std::sync::Arc<dyn TeamWorker>, hold_us: u64) {
     use std::sync::atomic::Ordering::{AcqRel, Acquire};
     thread_local! {
         static IN_HOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2304,11 +2331,12 @@ fn grind_team_avx512(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs) -> u64 {
         threads
     };
     let sh = std::sync::Arc::new(TeamShared {
-        any_valid: false,
+        order: OrderedChunks {
+            best_c: TeamPad(AtomicU64::new(u64::MAX)),
+            slots: std::array::from_fn(|_| TeamPad(AtomicU64::new(u64::MAX))),
+        },
         next: TeamPad(AtomicU64::new(0)),
-        best_c: TeamPad(AtomicU64::new(u64::MAX)),
         best_n: TeamPad(AtomicU64::new(u64::MAX)),
-        slots: std::array::from_fn(|_| TeamPad(AtomicU64::new(u64::MAX))),
         pre,
         clog,
         fold,
@@ -2338,8 +2366,8 @@ fn grind_team_avx512(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs) -> u64 {
         }
         sh.work();
         // The answer is final once no chunk below the best is in flight.
-        let best = sh.best_c.0.load(Ordering::SeqCst);
-        for sl in &sh.slots {
+        let best = sh.order.best_c.0.load(Ordering::SeqCst);
+        for sl in &sh.order.slots {
             while sl.0.load(Ordering::SeqCst) < best {
                 std::hint::spin_loop();
             }
@@ -3216,6 +3244,9 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
         }
     }
     let clog = bits.saturating_sub(k.clog_off).clamp(k.clog_min, k.clog_max);
+    // Reserve four adjacent logical chunks per cursor update. The kernel
+    // continues to poll for a winner on each SIMD batch.
+    let clog = clog.saturating_add(2).min(63);
     let threads = rayon::current_num_threads().max(1);
     let team = if bits < k.small_bits {
         k.small_team.clamp(1, threads)
@@ -3223,11 +3254,9 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
         threads
     };
     let sh = std::sync::Arc::new(TeamShared {
-        any_valid: true,
+        order: (),
         next: TeamPad(AtomicU64::new(0)),
-        best_c: TeamPad(AtomicU64::new(u64::MAX)),
         best_n: TeamPad(AtomicU64::new(u64::MAX)),
-        slots: std::array::from_fn(|_| TeamPad(AtomicU64::new(u64::MAX))),
         pre,
         clog,
         fold,
@@ -3256,12 +3285,8 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             rayon::spawn(move || team_helper(h, hold_us));
         }
         sh.work();
-        // The answer is final once no chunk below the best is in flight.
-        for sl in &sh.slots {
-            while sl.0.load(Ordering::SeqCst) != u64::MAX {
-                std::hint::spin_loop();
-            }
-        }
+        // Every detached helper holds its own Arc. Publication of a valid
+        // nonce completes this job even if another helper has not returned.
     } else {
         let shr = &*sh;
         rayon::in_place_scope(|s| {
@@ -3271,6 +3296,8 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             shr.work();
         });
     }
+    let nonce = sh.best_n.0.load(Ordering::Acquire);
+    assert_ne!(nonce, u64::MAX, "any-valid team exited without a match");
     if let Some(t) = &sh.trace {
         GRIND_CLAIMS.store(sh.next.0.load(Ordering::Relaxed), Ordering::Relaxed);
         let n = t.n.load(Ordering::Relaxed).min(TEAM_SLOTS);
@@ -3283,8 +3310,7 @@ fn grind_team_avx512_any_valid(state_digest: &[u8; 32], bits: u32, k: &TeamKnobs
             st.len(), q(0), q(8), q(16), fa as f64 / 1e3, GRIND_WARM.load(Ordering::Relaxed)
         );
     }
-    assert_ne!(sh.best_c.0.load(Ordering::Acquire),u64::MAX,"any-valid team exited without a match");
-    sh.best_n.0.load(Ordering::Relaxed)
+    nonce
 }
 
 #[cfg(test)]
@@ -3318,6 +3344,55 @@ mod pow_any_valid_tests {
                 "native any-valid path must actually execute");
         }
     }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
+    #[test]
+    fn first_match_publication_and_late_helpers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let digest = (0..=u8::MAX)
+            .map(|b| [b; 32])
+            .find(|d| pow_has_leading_zero_bits(d, 0, 1, HashKind::Blake3))
+            .unwrap();
+        let fresh = || TeamShared {
+            order: (),
+            next: TeamPad(AtomicU64::new(0)),
+            best_n: TeamPad(AtomicU64::new(u64::MAX)),
+            pre: blake3_pow_avx512::prepare(&digest, 1),
+            clog: 10,
+            fold: true,
+            trace: None,
+        };
+        let zero = fresh();
+        zero.work();
+        assert_eq!(zero.best_n.0.load(Ordering::Acquire), 0);
+        let claims = zero.next.0.load(Ordering::Relaxed);
+        zero.work();
+        assert_eq!(zero.next.0.load(Ordering::Relaxed), claims);
+
+        let job = Arc::new(fresh());
+        let start = Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let job = job.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    job.work();
+                    let winner = job.best_n.0.load(Ordering::Acquire);
+                    assert!(pow_has_leading_zero_bits(&digest, winner, 1, HashKind::Blake3));
+                    job.work();
+                    assert_eq!(job.best_n.0.load(Ordering::Acquire), winner);
+                });
+            }
+        });
+        for detach in [false, true] {
+            let knobs = TeamKnobs { detach, hold_us: 0, ..*TEAM };
+            let nonce = grind_team_avx512_any_valid(&digest, 13, &knobs);
+            assert!(pow_has_leading_zero_bits(&digest, nonce, 13, HashKind::Blake3));
+        }
+    }
+
     #[test]
     fn any_valid_concurrent_transcripts() {
         use rayon::prelude::*;
