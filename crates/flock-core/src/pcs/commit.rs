@@ -692,10 +692,13 @@ fn ranked_l0_merkle_cut_depth(params: &PcsParams) -> usize {
         && params.n_leaves() == (1 << 20)
         && params.leaf_size_bytes() == 1024
     {
-        // Retain level 3 and above (8 MiB instead of the 32 MiB level-1
-        // layer): the two lowest parent layers stay in each worker's scratch
-        // and are rebuilt from the codeword only for queried openings.
-        3
+        // Full tree (cut depth 0). Retaining only level 3 and above (8 MiB)
+        // routes every retired 128-leaf block through the pair/cut-3 hashing
+        // path, which measured 2.6 ms slower per prove in the deep pass on a
+        // Xeon 8488C (39.37 -> 36.78 ms, 111 proves per arm, same binary
+        // otherwise); depths 1 and 2 measured the same as 3. The cut code
+        // below stays in place for other shapes and for A/B work.
+        0
     } else {
         0
     }

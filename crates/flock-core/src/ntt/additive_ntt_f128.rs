@@ -1039,13 +1039,11 @@ fn page_blocked_disabled() -> bool {
 /// `FLOCK_NO_NTT_RAW7_SWEEP=1` keeps the raw-seven pack to the deep
 /// per-block pass (no pack in deep sweep 1 or the seed+top fold).
 fn raw7_sweep_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_SWEEP").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 fn ntt_raw7_pack_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_PACK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4185,7 +4183,6 @@ impl AdditiveNttF128 {
     ) {
         #[cfg(all(target_os = "linux", target_feature = "avx512bw"))]
         if ALIGNED_ZMM
-            && blocked
             && stage_perm
             && row_len == 64
             && block_size == (1 << 17)
@@ -4193,8 +4190,13 @@ impl AdditiveNttF128 {
             && kernels::pub2_block_fast_active()
         {
             unsafe {
-                let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
-                kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                if blocked {
+                    let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                } else {
+                    let dst0 = base.add((block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_natural(region, tw2_block, dst0, lanes2);
+                }
             }
             return;
         }
@@ -7740,8 +7742,28 @@ impl Seed6Plan {
                         );
                     }
                     let to = |i: usize| dst.add((b * 4 * q + j * q + i * s16 + r) * num_ntts);
+                    let prep = tw.prepared();
                     for p in 0..4 {
                         if hot {
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+                            if let Some(pf) = prep {
+                                let tw_pairs = [
+                                    pf.pair(3 + p),
+                                    pf.pair(7 + 2 * p),
+                                    pf.pair(8 + 2 * p),
+                                ];
+                                kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                                    grp.add(4 * p * nn),
+                                    nn,
+                                    to(4 * p),
+                                    to(4 * p + 1),
+                                    to(4 * p + 2),
+                                    to(4 * p + 3),
+                                    nn,
+                                    &tw_pairs,
+                                );
+                                continue;
+                            }
                             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                             kernels::butterfly_fused_2layer_publish_nt_hot::<true>(
                                 grp.add(4 * p * nn),
@@ -7780,14 +7802,12 @@ impl Seed6Plan {
 /// `FLOCK_NO_S6_PUB_FUSE=1` restores the seed6 task's separate staged
 /// fused-four and NT publish passes (exact same-binary A/B).
 fn s6_publish_fuse_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_S6_PUB_FUSE").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
 fn rate_seed_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RATE_SEED").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -11129,6 +11149,101 @@ mod st2_tests {
                     assert_eq!(g_slice, e_slice, "pub2_block mismatch lanes2={lanes2:#x} m={m} q={q}");
                     assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pub2_block_natural_matches_incumbent() {
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let x64 = F128 { lo: 0, hi: 1 };
+        let poison = F128 {
+            lo: 0x5a5a_5a5a_5a5a_5a5a,
+            hi: 0xa5a5_a5a5_a5a5_a5a5,
+        };
+        const SUB_STRIDE: usize = 1 << 11;
+        const SPAN_ROWS: usize = 64 * SUB_STRIDE + 2;
+        let mut region = vec![F128::ZERO; 64 * 64];
+        for v in &mut region {
+            *v = F128::new(next(), next());
+        }
+        let mut tw2: [[[F128; 2]; 3]; 16] = core::array::from_fn(|m| {
+            let mut mk = |idx: usize| -> F128 {
+                if m == 0 && idx == 0 {
+                    F128::ZERO
+                } else if m == 1 && idx == 1 {
+                    F128::new(next(), 0)
+                } else if m == 2 {
+                    F128::new(next(), 0)
+                } else {
+                    F128::new(next(), next())
+                }
+            };
+            let t0 = mk(0);
+            let t1 = mk(1);
+            let t2 = mk(2);
+            [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
+        });
+        tw2[15][0][0] = F128::new(next() | 1, next() | 1);
+        tw2[15][0][1] = tw2[15][0][0] * x64;
+
+        let mut got_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let mut exp_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let align64 = |v: &mut Vec<F128>| -> usize {
+            let p = v.as_mut_ptr() as usize;
+            let rem = p % 64;
+            if rem == 0 { 0 } else { (64 - rem) / core::mem::size_of::<F128>() }
+        };
+        let goff = align64(&mut got_raw);
+        let eoff = align64(&mut exp_raw);
+
+        for lanes2 in [
+            64usize,
+            60,
+            60 | kernels::ZT_SKIP,
+            60 | kernels::ZT_SKIP | kernels::ZT_POISON,
+        ] {
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                for lane in 0..64 {
+                    got_raw[goff + row * 64 + lane] = poison;
+                    exp_raw[eoff + row * 64 + lane] = poison;
+                }
+                got_raw[goff + (row + 1) * 64] = poison;
+                exp_raw[eoff + (row + 1) * 64] = poison;
+            }
+            unsafe {
+                let got_dst0 = got_raw.as_mut_ptr().add(goff);
+                let exp_dst0 = exp_raw.as_mut_ptr().add(eoff);
+                kernels::publish2_block_natural(region.as_ptr(), &tw2, got_dst0, lanes2);
+                for (m, tw_pairs) in tw2.iter().enumerate() {
+                    let p = region.as_ptr().add(seed_top_stage_row(4 * m, true) * 64);
+                    let base_row = (4 * m) * SUB_STRIDE;
+                    kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                        p,
+                        16 * 64,
+                        exp_dst0.add(base_row * 64),
+                        exp_dst0.add((base_row + SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 2 * SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 3 * SUB_STRIDE) * 64),
+                        lanes2,
+                        tw_pairs,
+                    );
+                }
+                core::arch::x86_64::_mm_sfence();
+            }
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                let g_slice = &got_raw[goff + row * 64..goff + (row + 1) * 64];
+                let e_slice = &exp_raw[eoff + row * 64..eoff + (row + 1) * 64];
+                assert_eq!(g_slice, e_slice, "pub2_block_natural mismatch lanes2={lanes2:#x} k={k}");
+                assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
             }
         }
     }
