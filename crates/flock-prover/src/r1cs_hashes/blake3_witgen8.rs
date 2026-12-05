@@ -5922,8 +5922,7 @@ struct Ring64x2([V8; 64]);
     target_feature = "vpclmulqdq"
 ))]
 fn witgen_zmm2g_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_WITGEN_ZMM2G").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -6162,8 +6161,7 @@ struct Ring64Row([__m512i; 32]);
     target_feature = "vpclmulqdq"
 ))]
 fn witgen_row_ring_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ROW_RING").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
