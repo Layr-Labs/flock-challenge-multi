@@ -106,8 +106,7 @@ fn interp_zerospill_enabled() -> bool { true }
 /// `finalize_f128_eq_rs` (`FLOCK_NO_R1AB_RS_SCHED=1` restores legacy schedule).
 #[inline(always)]
 fn r1ab_rs_sched_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_R1AB_RS_SCHED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
