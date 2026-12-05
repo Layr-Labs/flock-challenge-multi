@@ -534,8 +534,7 @@ fn select_deep_split_depth(requested: Option<usize>) -> usize {
 /// restores the strict producer/consumer roles.
 #[cfg(target_os = "linux")]
 fn deep_share_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_DEEP_SHARE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -545,8 +544,7 @@ fn deep_share_enabled() -> bool {
 /// ranked VM). `FLOCK_NO_NTT_MERGED_PASS=1` restores the two broadcasts.
 #[cfg(target_os = "linux")]
 fn merged_pass_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_MERGED_PASS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -646,12 +644,14 @@ impl DeepSplitState {
     }
 }
 
-/// One fixed 128-position block, identified by its first codeword row.
-/// The consuming pass retains the codeword base and number of field columns.
+/// One fixed 128-position block, identified by its first codeword row and
+/// optional out-of-place scratch pointer + busy flag (zero-write-back deep pass).
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 struct DeepBlock {
     lo: usize,
+    ptr: usize,
+    busy: usize,
 }
 
 #[cfg(target_os = "linux")]
@@ -675,7 +675,7 @@ impl DeepBlock {
                 == base_addr
                     + codeword_row(range.start, blocked) * columns * core::mem::size_of::<F128>()
         {
-            Some(Self { lo: range.start })
+            Some(Self { lo: range.start, ptr: 0, busy: 0 })
         } else {
             None
         }
@@ -687,6 +687,8 @@ impl DeepBlock {
 #[repr(align(64))]
 struct DeepQueue {
     slots: Vec<std::sync::atomic::AtomicUsize>,
+    ptrs: Vec<std::sync::atomic::AtomicUsize>,
+    busies: Vec<std::sync::atomic::AtomicUsize>,
     head: std::sync::atomic::AtomicUsize, // next to publish
     tail: std::sync::atomic::AtomicUsize, // next to consume
     done: std::sync::atomic::AtomicBool,  // producer will publish no more
@@ -705,9 +707,13 @@ impl DeepQueue {
     fn new() -> Self {
         Self {
             slots: (0..Self::CAP)
-                .map(|_| {
-                    std::sync::atomic::AtomicUsize::new(0)
-                })
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+            ptrs: (0..Self::CAP)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
+                .collect(),
+            busies: (0..Self::CAP)
+                .map(|_| std::sync::atomic::AtomicUsize::new(0))
                 .collect(),
             head: std::sync::atomic::AtomicUsize::new(0),
             tail: std::sync::atomic::AtomicUsize::new(0),
@@ -729,7 +735,10 @@ impl DeepQueue {
         }
         // The release on head publishes both this atomic token and the
         // producer's completed writes to the corresponding codeword block.
-        self.slots[h % Self::CAP].store(b.lo, Ordering::Relaxed);
+        let idx = h % Self::CAP;
+        self.slots[idx].store(b.lo, Ordering::Relaxed);
+        self.ptrs[idx].store(b.ptr, Ordering::Relaxed);
+        self.busies[idx].store(b.busy, Ordering::Relaxed);
         self.head.store(h + 1, Ordering::Release);
         true
     }
@@ -743,7 +752,10 @@ impl DeepQueue {
         }
         // The release on head publishes both this atomic token and the
         // producer's completed writes to the corresponding codeword block.
-        self.slots[h % Self::CAP].store(b.lo, Ordering::Relaxed);
+        let idx = h % Self::CAP;
+        self.slots[idx].store(b.lo, Ordering::Relaxed);
+        self.ptrs[idx].store(b.ptr, Ordering::Relaxed);
+        self.busies[idx].store(b.busy, Ordering::Relaxed);
         self.head.store(h + 1, Ordering::Release);
         true
     }
@@ -759,7 +771,12 @@ impl DeepQueue {
             if self.head.load(Ordering::Acquire) <= t {
                 return None;
             }
-            let b = DeepBlock { lo: self.slots[t % Self::CAP].load(Ordering::Relaxed) };
+            let idx = t % Self::CAP;
+            let b = DeepBlock {
+                lo: self.slots[idx].load(Ordering::Relaxed),
+                ptr: self.ptrs[idx].load(Ordering::Relaxed),
+                busy: self.busies[idx].load(Ordering::Relaxed),
+            };
             match self
                 .tail
                 .compare_exchange_weak(t, t + 1, Ordering::AcqRel, Ordering::Acquire)
@@ -778,7 +795,12 @@ impl DeepQueue {
         let t = self.tail.load(Ordering::Relaxed);
         loop {
             if self.head.load(Ordering::Acquire) > t {
-                let b = DeepBlock { lo: self.slots[t % Self::CAP].load(Ordering::Relaxed) };
+                let idx = t % Self::CAP;
+                let b = DeepBlock {
+                    lo: self.slots[idx].load(Ordering::Relaxed),
+                    ptr: self.ptrs[idx].load(Ordering::Relaxed),
+                    busy: self.busies[idx].load(Ordering::Relaxed),
+                };
                 self.tail.store(t + 1, Ordering::Release);
                 return Some(b);
             }
@@ -794,6 +816,149 @@ impl DeepQueue {
             std::hint::spin_loop();
         }
     }
+}
+
+/// Zero-write-back deep-pass scratch pool (reused across proves, L3-resident):
+/// eliminates 1,024 MiB of dirty L2/L3 cache write-backs to DRAM during L0 deep
+/// NTT by keeping the 1 GiB layer-9 codeword clean read-only and running Sweep 1
+/// + Sweep 2 + Sweep 3 + Merkle leaf hashing inside ~30 MiB of per-core scratch.
+#[cfg(target_os = "linux")]
+#[repr(align(64))]
+struct AlignedBusy(std::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "linux")]
+struct DeepZeroWbScratch {
+    n_pairs: usize,
+    sub_bufs: Vec<F128>,
+    ring_bufs: Vec<F128>,
+    sync_bufs: Vec<F128>,
+    ring_busy: Vec<AlignedBusy>,
+}
+
+#[cfg(target_os = "linux")]
+impl DeepZeroWbScratch {
+    const RING_SLOTS: usize = 12;
+    const SUB_ELEMS: usize = 2048 * 64;
+    const BLK_ELEMS: usize = 128 * 64;
+
+    fn new(n_pairs: usize) -> Self {
+        let mut sub_bufs = crate::alloc_uninit_vec::<F128>(n_pairs * Self::SUB_ELEMS);
+        let mut ring_bufs =
+            crate::alloc_uninit_vec::<F128>(n_pairs * Self::RING_SLOTS * Self::BLK_ELEMS);
+        let mut sync_bufs = crate::alloc_uninit_vec::<F128>((2 * n_pairs) * Self::BLK_ELEMS);
+        unsafe {
+            std::ptr::write_bytes(sub_bufs.as_mut_ptr(), 0u8, sub_bufs.len());
+            std::ptr::write_bytes(ring_bufs.as_mut_ptr(), 0u8, ring_bufs.len());
+            std::ptr::write_bytes(sync_bufs.as_mut_ptr(), 0u8, sync_bufs.len());
+        }
+        crate::collapse_hugepages(sub_bufs.as_mut_ptr().cast::<u8>(), sub_bufs.len() * 16);
+        crate::collapse_hugepages(ring_bufs.as_mut_ptr().cast::<u8>(), ring_bufs.len() * 16);
+        crate::collapse_hugepages(sync_bufs.as_mut_ptr().cast::<u8>(), sync_bufs.len() * 16);
+        let ring_busy = (0..n_pairs * Self::RING_SLOTS)
+            .map(|_| AlignedBusy(std::sync::atomic::AtomicBool::new(false)))
+            .collect();
+        Self {
+            n_pairs,
+            sub_bufs,
+            ring_bufs,
+            sync_bufs,
+            ring_busy,
+        }
+    }
+
+    fn reset_busy(&self) {
+        for b in &self.ring_busy {
+            b.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    fn sub_ptr(&self, slot: usize) -> *mut F128 {
+        unsafe { (self.sub_bufs.as_ptr() as *mut F128).add(slot * Self::SUB_ELEMS) }
+    }
+
+    #[inline(always)]
+    fn ring_ptr(&self, slot: usize, r_idx: usize) -> *mut F128 {
+        unsafe {
+            (self.ring_bufs.as_ptr() as *mut F128)
+                .add((slot * Self::RING_SLOTS + r_idx) * Self::BLK_ELEMS)
+        }
+    }
+
+    #[inline(always)]
+    fn sync_ptr(&self, idx: usize) -> *mut F128 {
+        unsafe { (self.sync_bufs.as_ptr() as *mut F128).add(idx * Self::BLK_ELEMS) }
+    }
+
+    #[inline(always)]
+    fn busy_flag(&self, slot: usize, r_idx: usize) -> &std::sync::atomic::AtomicBool {
+        &self.ring_busy[slot * Self::RING_SLOTS + r_idx].0
+    }
+}
+
+#[cfg(target_os = "linux")]
+static DEEP_ZERO_WB_POOL: std::sync::Mutex<Option<DeepZeroWbScratch>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+struct DeepZeroWbGuard(Option<DeepZeroWbScratch>);
+
+#[cfg(target_os = "linux")]
+impl DeepZeroWbGuard {
+    fn take(n_pairs: usize) -> Self {
+        let mut slot = DEEP_ZERO_WB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = match slot.take() {
+            Some(s) if s.n_pairs == n_pairs => {
+                s.reset_busy();
+                s
+            }
+            _ => DeepZeroWbScratch::new(n_pairs),
+        };
+        Self(Some(scratch))
+    }
+
+    #[inline(always)]
+    fn get(&self) -> &DeepZeroWbScratch {
+        self.0.as_ref().unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DeepZeroWbGuard {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.take() {
+            s.reset_busy();
+            if let Ok(mut slot) = DEEP_ZERO_WB_POOL.lock() {
+                *slot = Some(s);
+            }
+        }
+    }
+}
+
+/// Pre-fault the zero-write-back deep scratch pool during untimed warm-up so
+/// timed trials see zero first-touch page faults.
+pub(crate) fn prewarm_deep_zero_wb() {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    if deep_zero_wb_enabled() {
+        if let Some(pairs) = deep_split_pairs() {
+            let n_pairs = pairs.len();
+            if n_pairs > 0 {
+                let _g = DeepZeroWbGuard::take(n_pairs);
+            }
+        }
+    }
+}
+
+/// Zero-write-back deep pass toggle (`FLOCK_NO_DEEP_ZERO_WB=1` disables it).
+pub(crate) fn deep_zero_wb_enabled() -> bool {
+    static OFF: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_DEEP_ZERO_WB").is_some());
+    !*OFF
 }
 
 /// Line-hint level for the deep pass's fused-four row driver under the
@@ -824,9 +989,7 @@ fn deep_pf_hint() -> u8 {
 /// sweeps (see the `ord` comment in `butterfly_four_fixed_registers`).
 /// `FLOCK_NO_NTT_ALIAS_LOAD_ORDER=1` restores the original order. Read once.
 pub(crate) fn ntt_alias_load_order_enabled() -> bool {
-    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ALIAS_LOAD_ORDER").is_none()
-    });
+    static V: crate::KFlag = crate::KFlag(true);
     *V
 }
 
@@ -872,8 +1035,7 @@ fn ntt_shaped_enabled() -> bool {
     if NTT_SHAPED_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_SHAPED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1039,13 +1201,11 @@ fn page_blocked_disabled() -> bool {
 /// `FLOCK_NO_NTT_RAW7_SWEEP=1` keeps the raw-seven pack to the deep
 /// per-block pass (no pack in deep sweep 1 or the seed+top fold).
 fn raw7_sweep_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_SWEEP").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 fn ntt_raw7_pack_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_PACK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1177,48 +1337,114 @@ const fn codeword_row(p: usize, blocked: bool) -> usize {
     if blocked { ranked_blocked_row(p) } else { p }
 }
 
-/// Base address (L0 codeword of the most recent ranked commit) whose rows are
-/// stored in [`ranked_blocked_row`] order, or 0. Set by the committer when its
-/// encode used the blocked layout, cleared when that buffer is committed in
-/// the ordinary layout or released. Readers of a codeword check its base
-/// address against this value, so no other buffer can pick it up.
-static BLOCKED_L0_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Storage layout of a committed L0 codeword.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum L0Layout {
+    Natural,
+    Blocked,
+    /// Zero-write-back deep pass: `codeword` retains the clean layer-`n_top`
+    /// state in natural row order; `open` reconstructs only queried blocks.
+    Checkpoint {
+        n_top: u8,
+        odd_zero_tail: bool,
+    },
+}
+
+static L0_LAYOUT_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static L0_LAYOUT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static L0_LAYOUT_META: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Record the row layout of the committed codeword at `base` (`len` lanes).
-pub(crate) fn note_l0_layout(base: *const F128, len: usize, blocked: bool) {
+pub(crate) fn note_l0_layout_kind(base: *const F128, len: usize, layout: L0Layout) {
     use std::sync::atomic::Ordering;
     let addr = base as usize;
-    if blocked {
-        assert_eq!(len, 1 << 26, "blocked layout is ranked-shape only");
-        BLOCKED_L0_BASE.store(addr, Ordering::Release);
-    } else {
-        let _ = BLOCKED_L0_BASE.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Acquire);
+    match layout {
+        L0Layout::Natural => {
+            if L0_LAYOUT_BASE.load(Ordering::Acquire) == addr {
+                L0_LAYOUT_META.store(0, Ordering::Release);
+                let _ = L0_LAYOUT_BASE.compare_exchange(addr, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        L0Layout::Blocked => {
+            assert_eq!(len, 1 << 26, "blocked layout is ranked-shape only");
+            L0_LAYOUT_LEN.store(len, Ordering::Relaxed);
+            L0_LAYOUT_META.store(1, Ordering::Relaxed);
+            L0_LAYOUT_BASE.store(addr, Ordering::Release);
+        }
+        L0Layout::Checkpoint { n_top, odd_zero_tail } => {
+            let meta = ((n_top as usize) << 3) | (usize::from(odd_zero_tail) << 2) | 2;
+            L0_LAYOUT_LEN.store(len, Ordering::Relaxed);
+            L0_LAYOUT_META.store(meta, Ordering::Relaxed);
+            L0_LAYOUT_BASE.store(addr, Ordering::Release);
+        }
     }
 }
 
-/// Row layout of a committed L0 codeword: maps logical positions to rows.
+/// Compatibility wrapper recording Natural vs Blocked layout.
+pub(crate) fn note_l0_layout(base: *const F128, len: usize, blocked: bool) {
+    note_l0_layout_kind(
+        base,
+        len,
+        if blocked {
+            L0Layout::Blocked
+        } else {
+            L0Layout::Natural
+        },
+    );
+}
+
+/// Row layout of a committed L0 codeword: maps logical positions to rows,
+/// or reports that the buffer holds a layer-`n_top` checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct L0Rows {
-    blocked: bool,
+    layout: L0Layout,
 }
 
 impl L0Rows {
     /// The layout `codeword` was committed in.
     #[inline]
     pub(crate) fn of(codeword: &[F128]) -> Self {
-        let base = BLOCKED_L0_BASE.load(std::sync::atomic::Ordering::Acquire);
-        Self { blocked: base != 0 && base == codeword.as_ptr() as usize && codeword.len() == 1 << 26 }
+        use std::sync::atomic::Ordering;
+        let base = L0_LAYOUT_BASE.load(Ordering::Acquire);
+        if base != 0
+            && base == codeword.as_ptr() as usize
+            && L0_LAYOUT_LEN.load(Ordering::Relaxed) == codeword.len()
+        {
+            let meta = L0_LAYOUT_META.load(Ordering::Relaxed);
+            let layout = if meta == 1 {
+                L0Layout::Blocked
+            } else if meta & 2 != 0 {
+                L0Layout::Checkpoint {
+                    n_top: (meta >> 3) as u8,
+                    odd_zero_tail: ((meta >> 2) & 1) != 0,
+                }
+            } else {
+                L0Layout::Natural
+            };
+            return Self { layout };
+        }
+        Self { layout: L0Layout::Natural }
     }
 
     #[inline]
     pub(crate) fn is_blocked(self) -> bool {
-        self.blocked
+        matches!(self.layout, L0Layout::Blocked)
+    }
+
+    /// Returns `Some((n_top, odd_zero_tail))` when `codeword` holds a clean
+    /// layer-`n_top` checkpoint instead of the final layer-`log_d` leaves.
+    #[inline]
+    pub(crate) fn checkpoint(self) -> Option<(usize, bool)> {
+        match self.layout {
+            L0Layout::Checkpoint { n_top, odd_zero_tail } => Some((n_top as usize, odd_zero_tail)),
+            _ => None,
+        }
     }
 
     /// Physical row of logical position `p`.
     #[inline]
     pub(crate) fn row(self, p: usize) -> usize {
-        codeword_row(p, self.blocked)
+        codeword_row(p, self.is_blocked())
     }
 
     /// Physical first row of the `len` logical rows starting at `p`, which
@@ -1228,6 +1454,214 @@ impl L0Rows {
     pub(crate) fn aligned_run(self, p: usize, len: usize) -> usize {
         assert!(len.is_power_of_two() && len <= 128 && p.is_multiple_of(len));
         self.row(p)
+    }
+}
+
+/// On-demand reconstructed L0 leaf blocks for the zero-write-back deep pass.
+/// Reconstructs only the aligned `block_rows`-leaf blocks covering the queried
+/// L0 positions (e.g. ~218 × 16 KiB = ~3.4 MiB) in parallel from the clean
+/// layer-`n_top` codeword checkpoint.
+pub(crate) struct L0ReconstructedBlocks {
+    pub(crate) block_rows: usize,
+    pub(crate) num_ntts: usize,
+    uniq_bases: Vec<usize>,
+    data: Vec<F128>,
+}
+
+impl L0ReconstructedBlocks {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconstruct(
+        ntt: &AdditiveNttF128,
+        checkpoint_cw: &[F128],
+        n_top: usize,
+        log_d: usize,
+        num_ntts: usize,
+        block_rows: usize,
+        queries: &[usize],
+        odd_zero_tail: bool,
+    ) -> Self {
+        use rayon::prelude::*;
+        assert!(block_rows.is_power_of_two() && block_rows >= 1);
+        let sub_log = log_d - n_top;
+        let sub_rows = 1usize << sub_log;
+        let log_b = log2_pow2(block_rows);
+        assert!(log_b <= sub_log, "block_rows exceeds checkpoint sub-group size");
+        let steps = sub_log - log_b;
+        let m_chunks = 1usize << steps;
+        let mask = !(block_rows - 1);
+
+        let mut uniq_bases: Vec<usize> = queries.iter().map(|&q| q & mask).collect();
+        uniq_bases.sort_unstable();
+        uniq_bases.dedup();
+
+        let n_blocks = uniq_bases.len();
+        let block_elems = block_rows * num_ntts;
+        let mut data = crate::alloc_uninit_vec::<F128>(n_blocks * block_elems);
+        if n_blocks == 0 {
+            return Self {
+                block_rows,
+                num_ntts,
+                uniq_bases,
+                data,
+            };
+        }
+
+        // Group unique blocks by their layer-`n_top` sub-group so queries in
+        // the same 2 MiB sub-group share a single sequential DRAM read pass.
+        let mut groups: Vec<(usize, usize, usize)> = Vec::with_capacity(n_blocks);
+        let mut idx = 0usize;
+        while idx < n_blocks {
+            let sub_idx = uniq_bases[idx] >> sub_log;
+            let start = idx;
+            idx += 1;
+            while idx < n_blocks && (uniq_bases[idx] >> sub_log) == sub_idx {
+                idx += 1;
+            }
+            groups.push((sub_idx, start, idx));
+        }
+
+        let sub_elems = sub_rows * num_ntts;
+        let data_addr = data.as_mut_ptr() as usize;
+        let x64 = F128::new(0, 1);
+
+        groups.into_par_iter().for_each(|(sub_idx, start, end)| {
+            let k = end - start;
+            let sub_data = &checkpoint_cw[sub_idx * sub_elems..(sub_idx + 1) * sub_elems];
+            // Build tensor-product weights c[0..m_chunks] for each target block.
+            let mut weights_buf = vec![F128::ZERO; k * m_chunks];
+            for (j, &base) in uniq_bases[start..end].iter().enumerate() {
+                let w = &mut weights_buf[j * m_chunks..(j + 1) * m_chunks];
+                w[0] = F128::ONE;
+                let mut filled = 1usize;
+                for s in (0..steps).rev() {
+                    let layer = n_top + s;
+                    let block_id = base >> (log_d - layer);
+                    let bit = (base >> (log_d - 1 - layer)) & 1;
+                    let t_eff = ntt.twiddle(layer, block_id)
+                        + if bit == 1 { F128::ONE } else { F128::ZERO };
+                    for p in 0..filled {
+                        w[filled + p] = w[p] * t_eff;
+                    }
+                    filled <<= 1;
+                }
+            }
+
+            // SAFETY: each group owns the disjoint slice `start..end` of `data`.
+            let out_slice = unsafe {
+                core::slice::from_raw_parts_mut(
+                    (data_addr as *mut F128).add(start * block_elems),
+                    k * block_elems,
+                )
+            };
+
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            let used_simd = if num_ntts == 64 {
+                let mut wx_buf = vec![F128::ZERO; k * m_chunks];
+                for (dst, &src) in wx_buf.iter_mut().zip(weights_buf.iter()) {
+                    *dst = src * x64;
+                }
+                let w_refs: Vec<&[F128]> = weights_buf.chunks_exact(m_chunks).collect();
+                let wx_refs: Vec<&[F128]> = wx_buf.chunks_exact(m_chunks).collect();
+                let mut out_refs: Vec<&mut [F128]> = out_slice.chunks_exact_mut(block_elems).collect();
+                unsafe {
+                    kernels::pruned_cone_accum_x64_multi(
+                        sub_data,
+                        block_rows,
+                        &w_refs,
+                        &wx_refs,
+                        &mut out_refs,
+                        odd_zero_tail,
+                    );
+                }
+                true
+            } else {
+                let _ = x64;
+                false
+            };
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            )))]
+            let used_simd = {
+                let _ = (x64, odd_zero_tail);
+                false
+            };
+
+            if !used_simd {
+                for j in 0..k {
+                    let w = &weights_buf[j * m_chunks..(j + 1) * m_chunks];
+                    let out = &mut out_slice[j * block_elems..(j + 1) * block_elems];
+                    out.copy_from_slice(&sub_data[..block_elems]);
+                    for m in 1..m_chunks {
+                        let wm = w[m];
+                        let src = &sub_data[m * block_elems..(m + 1) * block_elems];
+                        for (dst, &s) in out.iter_mut().zip(src.iter()) {
+                            *dst += s * wm;
+                        }
+                    }
+                }
+            }
+
+            // Finish the final `log_b` layers in-place on each L1D-hot block.
+            if log_b > 0 {
+                let start_layer = log_d - log_b;
+                for (j, &base) in uniq_bases[start..end].iter().enumerate() {
+                    let out = &mut out_slice[j * block_elems..(j + 1) * block_elems];
+                    ntt.forward_block_from_layer(out, num_ntts, base, start_layer, log_d);
+                }
+            }
+        });
+
+        Self {
+            block_rows,
+            num_ntts,
+            uniq_bases,
+            data,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block_index(&self, pos: usize) -> usize {
+        let base = pos & !(self.block_rows - 1);
+        self.uniq_bases
+            .binary_search(&base)
+            .expect("queried L0 position not present in reconstructed blocks")
+    }
+
+    #[inline]
+    pub(crate) fn block_at(&self, base: usize) -> &[F128] {
+        debug_assert!(base.is_multiple_of(self.block_rows));
+        let idx = self.block_index(base);
+        let elems = self.block_rows * self.num_ntts;
+        &self.data[idx * elems..(idx + 1) * elems]
+    }
+
+    #[inline]
+    pub(crate) fn row(&self, pos: usize) -> &[F128] {
+        let flat = self.flat_row_index(pos);
+        &self.data[flat * self.num_ntts..(flat + 1) * self.num_ntts]
+    }
+
+    #[inline]
+    pub(crate) fn flat_row_index(&self, pos: usize) -> usize {
+        self.block_index(pos) * self.block_rows + (pos & (self.block_rows - 1))
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            core::slice::from_raw_parts(
+                self.data.as_ptr().cast::<u8>(),
+                self.data.len() * core::mem::size_of::<F128>(),
+            )
+        }
     }
 }
 
@@ -1499,9 +1933,7 @@ fn st_fmp_bufs() -> usize {
     target_feature = "vpclmulqdq"
 ))]
 fn st_fmp_balanced_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_FMP_BALANCED").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1664,19 +2096,16 @@ pub struct WitnessSeedTarget {
 }
 
 pub fn st2_half_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_HALF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub fn st2_ztail_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_ZTAIL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 fn st2_ztail_poison() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ST2_ZTAIL_POISON").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -1883,9 +2312,7 @@ fn st_fmp_run_claimed(
     assert!((2..=ST_FMP_CAP).contains(&nbuf));
     assert!(produce.is_none() || (n_tasks == 2048 && row_len == 64));
     let balanced = balanced && produce.is_some() && nbuf == ST_FMP_BALANCED_BUFS;
-    static ASSIST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LD_FOLD_ASSIST").is_none()
-    });
+    static ASSIST: crate::KFlag = crate::KFlag(true);
     let assist = assist.filter(|_| balanced && *ASSIST);
     // F-announced groups (balanced hand-off only, default on): the F
     // sibling claims and announces the next group the moment its own task is
@@ -1900,9 +2327,7 @@ fn st_fmp_run_claimed(
     // published exactly once by the same closures on the same staging slot.
     // `FLOCK_NO_NTT_ST_FMP_FANN=1` restores the M+P-announced schedule in
     // the same binary.
-    static FANN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_FMP_FANN").is_none()
-    });
+    static FANN: crate::KFlag = crate::KFlag(true);
     let fann = balanced && *FANN;
     let assist_first = fann;
     let half = half.filter(|_| fann && assist.is_some() && st2_half_enabled());
@@ -1928,9 +2353,7 @@ fn st_fmp_run_claimed(
     });
     let slot_pad = *SLOT_PAD_LINES * (64 / core::mem::size_of::<F128>());
     let stride = 512 * row_len + slot_pad;
-    static HUGE_STAGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_HUGE_STAGE").is_none()
-    });
+    static HUGE_STAGE: crate::KFlag = crate::KFlag(true);
     static STAGE_ALIGN_LOG: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("FLOCK_NTT_ST_STAGE_ALIGN_LOG")
             .ok().and_then(|s| s.parse().ok())
@@ -1943,8 +2366,7 @@ fn st_fmp_run_claimed(
     });
     let huge_stage = produce.is_some() && nbuf == 3 && row_len == 64 && *HUGE_STAGE;
     let states: Vec<StFmpPair> = (0..n_pairs).map(|_| StFmpPair::new()).collect();
-    static HELP: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_HELP").is_none());
+    static HELP: crate::KFlag = crate::KFlag(true);
     let help_on = fann && produce.is_some() && *HELP;
     #[repr(align(64))]
     struct HelpCount(std::sync::atomic::AtomicUsize);
@@ -2996,7 +3418,7 @@ impl AdditiveNttF128 {
         codeword: &mut [F128],
         produce: &(dyn Fn(*mut F128, usize, usize, Option<&WitnessSeedTarget>) + Sync),
         on_range_done: &(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync),
-    ) -> bool {
+    ) -> L0Layout {
         assert_eq!(msg.len(), 1 << 25);
         assert_eq!(codeword.len(), 1 << 26);
         assert_eq!(self.log_domain_size(), 20);
@@ -3004,16 +3426,58 @@ impl AdditiveNttF128 {
         let input = unsafe { SeedInput::generating(msg, produce) };
         if rate_half_seed_disabled() || ntt_seed_top_fusion_disabled() {
             let ready = input.into_ready();
-            self.rs_encode_interleaved_on_range_done(ready, codeword, 64, on_range_done);
-            false
+            self.rs_encode_interleaved_on_range_done_layout(ready, codeword, 64, on_range_done)
         } else {
-            // Returns whether the codeword rows were stored page-blocked
-            // (see `ranked_blocked_row`); the caller records it for the open.
+            // Returns the codeword row layout (Natural, Blocked, or layer-9
+            // zero-write-back Checkpoint); the caller records it for the open.
             self.forward_transform_interleaved_parallel_from_layer_impl_n(
                 codeword, 64, 3, None, Some(on_range_done), Some(input), None, None,
                 !page_blocked_disabled(),
             )
         }
+    }
+
+    /// Like [`Self::rs_encode_interleaved_on_range_done`], returning the
+    /// resulting [`L0Layout`] (supports portable checkpoint testing).
+    pub(crate) fn rs_encode_interleaved_on_range_done_layout(
+        &self,
+        msg: &[F128],
+        codeword: &mut [F128],
+        num_ntts: usize,
+        on_range_done: &(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync),
+    ) -> L0Layout {
+        assert!(num_ntts.is_power_of_two() && num_ntts > 0);
+        assert!(!msg.is_empty());
+        assert_eq!(msg.len() % num_ntts, 0);
+        assert_eq!(codeword.len() % msg.len(), 0);
+
+        let inv_rate = codeword.len() / msg.len();
+        assert!(inv_rate.is_power_of_two() && inv_rate > 1);
+        let log_inv_rate = log2_pow2(inv_rate);
+        let n_positions = codeword.len() / num_ntts;
+        let log_d = log2_pow2(n_positions);
+        if log_inv_rate == 1 && log_d >= 12 && !rate_half_seed_disabled() {
+            let start_layer = 3;
+            let seed_msg = if ntt_seed_top_fusion_disabled() {
+                self.seed_rate_half_layers_1_through_2(msg, codeword, num_ntts);
+                None
+            } else {
+                Some(SeedInput::Ready(msg))
+            };
+            return self.forward_transform_interleaved_parallel_from_layer_impl_n(
+                codeword,
+                num_ntts,
+                start_layer,
+                None,
+                Some(on_range_done),
+                seed_msg,
+                None,
+                None,
+                false,
+            );
+        }
+        self.rs_encode_interleaved_on_range_done(msg, codeword, num_ntts, on_range_done);
+        L0Layout::Natural
     }
 
     /// [`Self::rs_encode_interleaved`] plus a same-worker hook: after the
@@ -3933,8 +4397,7 @@ impl AdditiveNttF128 {
     /// worker's cleared env never sets it.
     #[cfg(target_arch = "x86_64")]
     fn scatter_nt_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_SCATTER_NT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -3942,8 +4405,7 @@ impl AdditiveNttF128 {
     /// order in the same binary (exact same-binary A/B); the ranked worker's
     /// cleared env never sets it.
     fn stage_perm_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_STAGE_PERM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4185,7 +4647,6 @@ impl AdditiveNttF128 {
     ) {
         #[cfg(all(target_os = "linux", target_feature = "avx512bw"))]
         if ALIGNED_ZMM
-            && blocked
             && stage_perm
             && row_len == 64
             && block_size == (1 << 17)
@@ -4193,8 +4654,13 @@ impl AdditiveNttF128 {
             && kernels::pub2_block_fast_active()
         {
             unsafe {
-                let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
-                kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                if blocked {
+                    let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                } else {
+                    let dst0 = base.add((block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_natural(region, tw2_block, dst0, lanes2);
+                }
             }
             return;
         }
@@ -4908,6 +5374,64 @@ impl AdditiveNttF128 {
         self.forward_transform_interleaved_scalar_from_layer(data, num_ntts, 0);
     }
 
+    /// Apply layers `start_layer..log_d` in-place to an aligned
+    /// `2^(log_d - start_layer)`-row block starting at global position
+    /// `base_pos`. Used by L0 pruned-cone reconstruction to finish the final
+    /// `log2(block_rows)` layers (e.g. 4 layers on 16 KiB in L1D).
+    pub(crate) fn forward_block_from_layer(
+        &self,
+        block: &mut [F128],
+        num_ntts: usize,
+        base_pos: usize,
+        start_layer: usize,
+        log_d: usize,
+    ) {
+        let block_rows = 1usize << (log_d - start_layer);
+        debug_assert_eq!(block.len(), block_rows * num_ntts);
+        debug_assert!(base_pos.is_multiple_of(block_rows));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if log_d - start_layer == 4 && num_ntts == 64 {
+            let g = base_pos >> 4;
+            let mut tw = [F128::ZERO; 15];
+            tw[0] = self.twiddle(start_layer, g);
+            for s in 0..2 {
+                tw[1 + s] = self.twiddle(start_layer + 1, 2 * g + s);
+            }
+            for s in 0..4 {
+                tw[3 + s] = self.twiddle(start_layer + 2, 4 * g + s);
+            }
+            for s in 0..8 {
+                tw[7 + s] = self.twiddle(start_layer + 3, 8 * g + s);
+            }
+            butterfly_interleaved_fused_4layer_rows(block, &tw, 1, 64, 0, 0);
+            return;
+        }
+        for layer in start_layer..log_d {
+            let local_blocks = 1usize << (layer - start_layer);
+            let sub_size = 1usize << (log_d - layer);
+            let half = sub_size >> 1;
+            let g_base = base_pos >> (log_d - layer);
+            for lb in 0..local_blocks {
+                let twiddle = self.twiddle(layer, g_base + lb);
+                let b_start = lb * sub_size * num_ntts;
+                for row in 0..half {
+                    let off_top = b_start + row * num_ntts;
+                    let off_bot = off_top + half * num_ntts;
+                    for lane in 0..num_ntts {
+                        let v = block[off_bot + lane];
+                        let new_u = block[off_top + lane] + v * twiddle;
+                        block[off_top + lane] = new_u;
+                        block[off_bot + lane] = v + new_u;
+                    }
+                }
+            }
+        }
+    }
+
     /// Scalar interleaved forward NTT from `start_layer` (see
     /// [`Self::forward_transform_interleaved_from_layer`]).
     pub fn forward_transform_interleaved_scalar_from_layer(
@@ -5111,7 +5635,7 @@ impl AdditiveNttF128 {
         force_n_top: Option<usize>,
         seed_sub: Option<(&[F128], usize)>,
         blocked_ok: bool,
-    ) -> bool {
+    ) -> L0Layout {
         use rayon::prelude::*;
         crate::rstrace::ev("nt:in", 0);
         let n_total = data.len();
@@ -5179,7 +5703,7 @@ impl AdditiveNttF128 {
             if let Some((_, on_chunk)) = stream {
                 on_chunk(0, 0..n_positions);
             }
-            return false;
+            return L0Layout::Natural;
         }
 
         // Top layers: full-buffer sweep. Parallelize **rows within each
@@ -5567,6 +6091,54 @@ impl AdditiveNttF128 {
             let _ = blocked_ok;
             false
         };
+        // Zero-write-back deep pass (ranked Linux x86_64 AVX-512F+BW+VPCLMULQDQ):
+        // keeps the 1 GiB layer-9 codeword strictly read-only during `deep` so
+        // 1,024 MiB of dirty L2/L3 cache evictions to DRAM are eliminated.
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        let zero_wb = deep_zero_wb_enabled()
+            && !blocked
+            && split_claim.is_some()
+            && fuse_blocks
+            && seed_msg.is_some()
+            && seed_fits
+            && seed_sub.is_none()
+            && log_d == 20
+            && num_ntts == 64
+            && n_top == 9
+            && sub_size_positions == 2048
+            && odd_tail == 4
+            && raw7_pack
+            && !raw7_sweep_disabled();
+        #[cfg(not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        )))]
+        let zero_wb = false;
+        #[cfg(target_os = "linux")]
+        let zw_guard = if zero_wb {
+            split_claim.as_ref().map(|(p, _)| DeepZeroWbGuard::take(p.len()))
+        } else {
+            None
+        };
+        let done_layout = if zero_wb {
+            L0Layout::Checkpoint {
+                n_top: n_top as u8,
+                odd_zero_tail: odd_tail == 4 && raw_tail == 7,
+            }
+        } else if blocked {
+            L0Layout::Blocked
+        } else {
+            L0Layout::Natural
+        };
         // Lane v2 tail stealing: one claim word per producer slot,
         // `sub << 8 | next_block`, or NONE while no sub-group is open.
         #[cfg(all(
@@ -5605,6 +6177,11 @@ impl AdditiveNttF128 {
             (0..dsteal_words.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
         #[cfg(target_os = "linux")]
         let dsteal_done = &dsteal_done;
+        #[cfg(target_os = "linux")]
+        let dsteal_blk_done: Vec<std::sync::atomic::AtomicU32> =
+            (0..dsteal_words.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        #[cfg(target_os = "linux")]
+        let dsteal_blk_done = &dsteal_blk_done;
         // Word = sub << 16 | phase << 8 | next. Phase 0: sweep-1 row chunks
         // (DSTEAL_NCH of them); phase 1: the sixteen per-block passes.
         const DSTEAL_NCH: u64 = 8;
@@ -5699,12 +6276,22 @@ impl AdditiveNttF128 {
                 // before publishing it, and the release on the ring head /
                 // acquire in the claiming pop order those writes before
                 // this read.
-                let ptr = (deep_base_addr as *const F128)
-                    .wrapping_add(codeword_row(b.lo, blocked) * num_ntts);
+                let ptr = if b.ptr != 0 {
+                    b.ptr as *const F128
+                } else {
+                    (deep_base_addr as *const F128)
+                        .wrapping_add(codeword_row(b.lo, blocked) * num_ntts)
+                };
                 let blk = unsafe { std::slice::from_raw_parts(ptr, DeepBlock::ROWS * num_ntts) };
                 crate::rstrace::evd("hb:s", (b.lo / DeepBlock::ROWS) as u32);
                 cb(b.lo..b.lo + DeepBlock::ROWS, blk);
                 crate::rstrace::evd("hb:e", (b.lo / DeepBlock::ROWS) as u32);
+                if b.busy != 0 {
+                    unsafe {
+                        (*(b.busy as *const std::sync::atomic::AtomicBool))
+                            .store(false, Ordering::Release);
+                    }
+                }
             };
             // Shared drain: own ring first, then every other pair's, until
             // all producers are done and every ring is empty.
@@ -5721,6 +6308,43 @@ impl AdditiveNttF128 {
                     }
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                     if let Some((ws, (i, blk, b))) = got {
+                        #[cfg(target_feature = "avx512bw")]
+                        if let Some(zw) = zw_guard.as_ref().map(|g| g.get()) {
+                            let src_sp = unsafe { (deep_base_addr as *const F128).add(i * sub_bytes) };
+                            let dst_sp = zw.sub_ptr(ws);
+                            if blk {
+                                crate::rstrace::evd("ds:steal", (i * 16 + b) as u32);
+                                let sync_dst = zw.sync_ptr(idx);
+                                unsafe {
+                                    self.v2_deep_block_oop_sweep2_x86(
+                                        i, b, dst_sp, sync_dst, n_top, log_d, num_ntts, hint,
+                                    );
+                                }
+                                dsteal_blk_done[ws].fetch_add(1, std::sync::atomic::Ordering::Release);
+                                unsafe {
+                                    self.v2_deep_block_sweep3_x86(
+                                        i, b, sync_dst, n_top, num_ntts, odd_tail,
+                                    );
+                                }
+                                let lo = i * sub_size_positions + b * 128;
+                                let blk_slice = unsafe { std::slice::from_raw_parts(sync_dst, 128 * 64) };
+                                cb(lo..lo + 128, blk_slice);
+                            } else {
+                                crate::rstrace::evd("ds:chunk", (i * 16 + b) as u32);
+                                let per = (sub_size_positions >> 4) / DSTEAL_NCH as usize;
+                                unsafe {
+                                    if let Some((_, prep1)) = self.v2_sweep1_prepare(i, n_top) {
+                                        let ok = kernels::v2_sweep1_s128_oop_range(
+                                            src_sp, dst_sp, b * per, (b + 1) * per, 128, odd_tail,
+                                            hint, raw7_pack, &prep1,
+                                        );
+                                        debug_assert!(ok);
+                                    }
+                                }
+                                dsteal_done[ws].fetch_add(1, std::sync::atomic::Ordering::Release);
+                            }
+                            continue;
+                        }
                         let sp = unsafe { (deep_base_addr as *mut F128).add(sub_row(i) * num_ntts) };
                         if blk {
                             crate::rstrace::evd("ds:steal", (i * 16 + b) as u32);
@@ -5770,6 +6394,8 @@ impl AdditiveNttF128 {
                 std::hint::spin_loop();
             };
             if producer {
+                #[allow(unused_mut)]
+                let mut ring_cursor = 0usize;
                 let enqueue = |range: core::ops::Range<usize>, blk: &[F128]| {
                     let Some(b) = DeepBlock::from_finished(&range, blk, deep_base_addr, num_ntts, blocked) else {
                         cb(range, blk);
@@ -5790,6 +6416,168 @@ impl AdditiveNttF128 {
                         break;
                     }
                     crate::rstrace::evd("dp:claim", i as u32);
+                    // Zero-write-back deep pass: read clean layer-9 codeword
+                    // sub-group into per-core L2/L3-resident scratch; never
+                    // dirty the 1 GiB codeword buffer.
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        target_feature = "avx512f",
+                        target_feature = "avx512bw",
+                        target_feature = "vpclmulqdq"
+                    ))]
+                    if let Some(zw) = zw_guard.as_ref().map(|g| g.get()) {
+                        let src_sp = unsafe { (deep_base_addr as *const F128).add(i * sub_bytes) };
+                        let dst_sp = zw.sub_ptr(slot);
+                        if dsteal != 0 && i + 2 * n_pairs >= n_subs {
+                            let w = &dsteal_words[slot];
+                            let (_, prep1) = unsafe { self.v2_sweep1_prepare(i, n_top) }
+                                .expect("zw sweep1 prepare");
+                            let per = (sub_size_positions >> 4) / DSTEAL_NCH as usize;
+                            dsteal_done[slot].store(0, Ordering::Relaxed);
+                            dsteal_blk_done[slot].store(0, Ordering::Relaxed);
+                            w.store((i as u64) << 16, Ordering::Release);
+                            let mut mine = 0u32;
+                            while let Some((si, blk, c)) = dsteal_claim(w) {
+                                debug_assert!(si == i && !blk);
+                                unsafe {
+                                    let ok = kernels::v2_sweep1_s128_oop_range(
+                                        src_sp, dst_sp, c * per, (c + 1) * per, 128, odd_tail,
+                                        hint, raw7_pack, &prep1,
+                                    );
+                                    debug_assert!(ok);
+                                }
+                                mine += 1;
+                            }
+                            while dsteal_done[slot].load(Ordering::Acquire) + mine < DSTEAL_NCH as u32 {
+                                std::hint::spin_loop();
+                            }
+                            w.store((i as u64) << 16 | DSTEAL_BLK, Ordering::Release);
+                            while let Some((si, _, b)) = dsteal_claim(w) {
+                                debug_assert_eq!(si, i);
+                                let mut picked = None;
+                                for k in 0..DeepZeroWbScratch::RING_SLOTS {
+                                    let r_idx = (ring_cursor + k) % DeepZeroWbScratch::RING_SLOTS;
+                                    if !zw.busy_flag(slot, r_idx).load(Ordering::Acquire) {
+                                        picked = Some(r_idx);
+                                        break;
+                                    }
+                                }
+                                let lo = i * sub_size_positions + b * 128;
+                                if let Some(r_idx) = picked {
+                                    let dst_blk = zw.ring_ptr(slot, r_idx);
+                                    unsafe {
+                                        self.v2_deep_block_oop_sweep2_x86(
+                                            i, b, dst_sp, dst_blk, n_top, log_d, num_ntts, hint,
+                                        );
+                                    }
+                                    dsteal_blk_done[slot].fetch_add(1, Ordering::Release);
+                                    unsafe {
+                                        self.v2_deep_block_sweep3_x86(
+                                            i, b, dst_blk, n_top, num_ntts, odd_tail,
+                                        );
+                                    }
+                                    let bf = zw.busy_flag(slot, r_idx);
+                                    bf.store(true, Ordering::Release);
+                                    let db = DeepBlock {
+                                        lo,
+                                        ptr: dst_blk as usize,
+                                        busy: bf as *const std::sync::atomic::AtomicBool as usize,
+                                    };
+                                    let queued = if share { q.try_push(db, depth) } else { q.push(db, depth) };
+                                    if queued {
+                                        ring_cursor = (r_idx + 1) % DeepZeroWbScratch::RING_SLOTS;
+                                    } else {
+                                        bf.store(false, Ordering::Release);
+                                        let blk_slice = unsafe { std::slice::from_raw_parts(dst_blk, 128 * 64) };
+                                        cb(lo..lo + 128, blk_slice);
+                                    }
+                                } else {
+                                    let dst_blk = zw.sync_ptr(idx);
+                                    unsafe {
+                                        self.v2_deep_block_oop_sweep2_x86(
+                                            i, b, dst_sp, dst_blk, n_top, log_d, num_ntts, hint,
+                                        );
+                                    }
+                                    dsteal_blk_done[slot].fetch_add(1, Ordering::Release);
+                                    unsafe {
+                                        self.v2_deep_block_sweep3_x86(
+                                            i, b, dst_blk, n_top, num_ntts, odd_tail,
+                                        );
+                                    }
+                                    let blk_slice = unsafe { std::slice::from_raw_parts(dst_blk, 128 * 64) };
+                                    cb(lo..lo + 128, blk_slice);
+                                }
+                            }
+                            while dsteal_blk_done[slot].load(Ordering::Acquire) < 16 {
+                                std::hint::spin_loop();
+                            }
+                            w.store(DSTEAL_NONE, Ordering::Release);
+                            crate::rstrace::evd("dp:subend", i as u32);
+                            continue;
+                        }
+                        // Normal (non-dsteal) sub-group: Sweep 1 clean read ->
+                        // sub_ptr, then 16 blocks Sweep 2 OOP -> ring/sync +
+                        // Sweep 3 + async SMT sibling Merkle hashing.
+                        let (_, prep1) = unsafe { self.v2_sweep1_prepare(i, n_top) }
+                            .expect("zw sweep1 prepare");
+                        unsafe {
+                            let ok = kernels::v2_sweep1_s128_oop_range(
+                                src_sp, dst_sp, 0, 128, 128, odd_tail, hint, raw7_pack, &prep1,
+                            );
+                            debug_assert!(ok);
+                        }
+                        for b in 0..16usize {
+                            let mut picked = None;
+                            for k in 0..DeepZeroWbScratch::RING_SLOTS {
+                                let r_idx = (ring_cursor + k) % DeepZeroWbScratch::RING_SLOTS;
+                                if !zw.busy_flag(slot, r_idx).load(Ordering::Acquire) {
+                                    picked = Some(r_idx);
+                                    break;
+                                }
+                            }
+                            let lo = i * sub_size_positions + b * 128;
+                            if let Some(r_idx) = picked {
+                                let dst_blk = zw.ring_ptr(slot, r_idx);
+                                unsafe {
+                                    self.v2_deep_block_oop_sweep2_x86(
+                                        i, b, dst_sp, dst_blk, n_top, log_d, num_ntts, hint,
+                                    );
+                                    self.v2_deep_block_sweep3_x86(
+                                        i, b, dst_blk, n_top, num_ntts, odd_tail,
+                                    );
+                                }
+                                let bf = zw.busy_flag(slot, r_idx);
+                                bf.store(true, Ordering::Release);
+                                let db = DeepBlock {
+                                    lo,
+                                    ptr: dst_blk as usize,
+                                    busy: bf as *const std::sync::atomic::AtomicBool as usize,
+                                };
+                                let queued = if share { q.try_push(db, depth) } else { q.push(db, depth) };
+                                if queued {
+                                    ring_cursor = (r_idx + 1) % DeepZeroWbScratch::RING_SLOTS;
+                                } else {
+                                    bf.store(false, Ordering::Release);
+                                    let blk_slice = unsafe { std::slice::from_raw_parts(dst_blk, 128 * 64) };
+                                    cb(lo..lo + 128, blk_slice);
+                                }
+                            } else {
+                                let dst_blk = zw.sync_ptr(idx);
+                                unsafe {
+                                    self.v2_deep_block_oop_sweep2_x86(
+                                        i, b, dst_sp, dst_blk, n_top, log_d, num_ntts, hint,
+                                    );
+                                    self.v2_deep_block_sweep3_x86(
+                                        i, b, dst_blk, n_top, num_ntts, odd_tail,
+                                    );
+                                }
+                                let blk_slice = unsafe { std::slice::from_raw_parts(dst_blk, 128 * 64) };
+                                cb(lo..lo + 128, blk_slice);
+                            }
+                        }
+                        crate::rstrace::evd("dp:subend", i as u32);
+                        continue;
+                    }
                     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                     if dsteal != 0 && i + 2 * n_pairs >= n_subs {
                         use std::sync::atomic::Ordering;
@@ -5914,7 +6702,7 @@ impl AdditiveNttF128 {
                 if self.seed_top_fused8_pass(msg, data, num_ntts, log_d, odd_tail, after, blocked, raw7_pack) {
                     // The deep pass ran inside the same broadcast.
                     crate::gaptime::mark("ntt: deep pass done");
-                    return blocked;
+                    return done_layout;
                 }
                 crate::gaptime::mark("ntt: seed+top fused pass done");
                 layer += 6;
@@ -6071,9 +6859,34 @@ impl AdditiveNttF128 {
                 if split_claim.is_some() {
                     rayon::broadcast(|ctx| deep_role(ctx.index()));
                     crate::gaptime::mark("ntt: deep pass done");
-                    return blocked;
+                    return done_layout;
                 }
                 debug_assert!(!blocked);
+                // Portable test hook for end-to-end zero-write-back checkpoint
+                // verification on non-Linux / ARM64 hosts.
+                if on_sub_done.is_some()
+                    && log_d > n_top
+                    && std::env::var_os("FLOCK_TEST_DEEP_ZERO_WB").is_some()
+                {
+                    data.par_chunks(sub_bytes)
+                        .enumerate()
+                        .for_each_init(
+                            || vec![F128::ZERO; sub_bytes],
+                            |scratch, (sub_idx, sub_ro)| {
+                                scratch.copy_from_slice(sub_ro);
+                                if !deep_sub(sub_idx, scratch, on_sub_done, sub_pf_hint()) {
+                                    if let Some(cb) = on_sub_done {
+                                        let lo = sub_idx * sub_size_positions;
+                                        cb(lo..lo + sub_size_positions, scratch);
+                                    }
+                                }
+                            },
+                        );
+                    return L0Layout::Checkpoint {
+                        n_top: n_top as u8,
+                        odd_zero_tail: false,
+                    };
+                }
                 let n_subs = data.len() / sub_bytes;
                 if od_commit_team(n_subs) {
                     let base = data.as_mut_ptr() as usize;
@@ -6100,7 +6913,7 @@ impl AdditiveNttF128 {
                     if big {
                         crate::gaptime::mark("ntt: deep pass done");
                     }
-                    return blocked;
+                    return L0Layout::Natural;
                 }
                 data.par_chunks_mut(sub_bytes)
                     .enumerate()
@@ -6144,7 +6957,7 @@ impl AdditiveNttF128 {
                         );
                         sub_cursor = end_sub;
                     }
-                    return false;
+                    return L0Layout::Natural;
                 }
 
                 // Streaming path, completion-tracked: ONE fully-parallel
@@ -6245,7 +7058,7 @@ impl AdditiveNttF128 {
                 drain(true);
             }
         }
-        false
+        L0Layout::Natural
     }
 
     /// Scalar reference implementation. Used as the test oracle and on
@@ -6812,6 +7625,94 @@ impl AdditiveNttF128 {
             let lanes = row_lanes(r, num_ntts, odd_tail);
             // SAFETY: row group `{r + i·group_stride}` of this sub-group.
             unsafe { kernels::butterfly_fused_4layer_row(sub_ptr, group_stride, num_ntts, lanes, r, &t) };
+        }
+    }
+
+    /// Out-of-place Sweep 2 (`layers 13..17`, 128 rows × 64 lanes) for the
+    /// zero-write-back deep pass: reads `sub_ptr[b]` into `dst_blk` without
+    /// modifying `sub_ptr`, zeroing odd-row lanes 57..59 for Sweep 3.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn v2_deep_block_oop_sweep2_x86(
+        &self,
+        sub_idx: usize,
+        b: usize,
+        sub_ptr: *const F128,
+        dst_blk: *mut F128,
+        n_top: usize,
+        log_d: usize,
+        num_ntts: usize,
+        hint: u8,
+    ) {
+        let layer4 = n_top + 4;
+        let block_size4 = 1usize << (log_d - layer4);
+        debug_assert_eq!(block_size4, 128);
+        debug_assert_eq!(num_ntts, 64);
+        let g4 = sub_idx * 16 + b;
+        let mut tw = [F128 { lo: 0, hi: 0 }; 15];
+        tw[0] = self.twiddle(layer4, g4);
+        for s in 0..2 {
+            tw[1 + s] = self.twiddle(layer4 + 1, 2 * g4 + s);
+        }
+        for s in 0..4 {
+            tw[3 + s] = self.twiddle(layer4 + 2, 4 * g4 + s);
+        }
+        for s in 0..8 {
+            tw[7 + s] = self.twiddle(layer4 + 3, 8 * g4 + s);
+        }
+        let src_blk = unsafe { sub_ptr.add(b * 128 * 64) };
+        let ok = unsafe { kernels::rows_raw7_s8_oop(src_blk, dst_blk, &tw, hint) };
+        debug_assert!(ok);
+    }
+
+    /// Sweep 3 (`layers 17..20`, 16 × 8-row groups) in-place on `dst_blk`
+    /// (`128 KiB` L1/L2-hot ring/sync block) for the zero-write-back deep pass.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn v2_deep_block_sweep3_x86(
+        &self,
+        sub_idx: usize,
+        b: usize,
+        dst_blk: *mut F128,
+        n_top: usize,
+        num_ntts: usize,
+        odd_tail: usize,
+    ) {
+        let layer3 = n_top + 8;
+        let dense_lanes = num_ntts - odd_tail;
+        let g4 = sub_idx * 16 + b;
+        for j in 0..16usize {
+            let g8 = g4 * 16 + j;
+            let mut tw3 = [F128 { lo: 0, hi: 0 }; 7];
+            tw3[0] = self.twiddle(layer3, g8);
+            for s in 0..2 {
+                tw3[1 + s] = self.twiddle(layer3 + 1, 2 * g8 + s);
+            }
+            for s in 0..4 {
+                tw3[3 + s] = self.twiddle(layer3 + 2, 4 * g8 + s);
+            }
+            unsafe {
+                kernels::butterfly_fused_3layer_rows(
+                    dst_blk.add(j * 8 * num_ntts),
+                    num_ntts,
+                    dense_lanes,
+                    &tw3,
+                );
+            }
         }
     }
 
@@ -7740,8 +8641,28 @@ impl Seed6Plan {
                         );
                     }
                     let to = |i: usize| dst.add((b * 4 * q + j * q + i * s16 + r) * num_ntts);
+                    let prep = tw.prepared();
                     for p in 0..4 {
                         if hot {
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+                            if let Some(pf) = prep {
+                                let tw_pairs = [
+                                    pf.pair(3 + p),
+                                    pf.pair(7 + 2 * p),
+                                    pf.pair(8 + 2 * p),
+                                ];
+                                kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                                    grp.add(4 * p * nn),
+                                    nn,
+                                    to(4 * p),
+                                    to(4 * p + 1),
+                                    to(4 * p + 2),
+                                    to(4 * p + 3),
+                                    nn,
+                                    &tw_pairs,
+                                );
+                                continue;
+                            }
                             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                             kernels::butterfly_fused_2layer_publish_nt_hot::<true>(
                                 grp.add(4 * p * nn),
@@ -7780,14 +8701,12 @@ impl Seed6Plan {
 /// `FLOCK_NO_S6_PUB_FUSE=1` restores the seed6 task's separate staged
 /// fused-four and NT publish passes (exact same-binary A/B).
 fn s6_publish_fuse_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_S6_PUB_FUSE").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
 fn rate_seed_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RATE_SEED").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -7798,8 +8717,7 @@ fn rate_seed_disabled() -> bool {
 /// `FLOCK_NO_RS_F33=1`: the seed6 deep pass ends with fused-four + fused-two
 /// instead of two fused-three sweeps. Read once per process.
 fn rs_f33_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_F33").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7808,8 +8726,7 @@ fn rs_f33_enabled() -> bool {
 /// the seed of a <= 1 MiB codeword uses regular stores instead of NT.
 /// Read once per process (per commit call, never per row).
 fn lf1_small_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LF1_SMALL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7829,8 +8746,7 @@ fn lf1_small_ntop() -> usize {
 /// `FLOCK_NO_RS_SEED_SUB=1`: recursive commits whose deep sub-groups hold
 /// whole or half seed blocks keep the separate NT seed pass. Read once.
 fn rs_seed_sub_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_SEED_SUB").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7849,8 +8765,7 @@ fn rs_seed6_mode() -> (bool, bool) {
 /// default ON (the ranked worker clears its env).
 #[allow(dead_code)] // Retained same-binary rollback selector.
 fn seed_nt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_NT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8234,13 +9149,13 @@ mod tests {
         use std::sync::atomic::Ordering;
         for after_wrap in [false, true] {
             let q = DeepQueue::new();
-            assert!(q.try_push(DeepBlock { lo: 0 }, 8));
+            assert!(q.try_push(DeepBlock { lo: 0, ptr: 0, busy: 0 }, 8));
             let stale = q.tail.load(Ordering::Acquire);
             assert!(q.head.load(Ordering::Acquire) > stale);
             let before = q.slots[stale % DeepQueue::CAP].load(Ordering::Relaxed);
             for i in 0..DeepQueue::CAP {
                 assert_eq!(q.try_pop().unwrap().lo, i * DeepBlock::ROWS);
-                assert!(q.try_push(DeepBlock { lo: (i + 1) * DeepBlock::ROWS }, 8));
+                assert!(q.try_push(DeepBlock { lo: (i + 1) * DeepBlock::ROWS, ptr: 0, busy: 0 }, 8));
             }
             let copied = if after_wrap {
                 q.slots[stale % DeepQueue::CAP].load(Ordering::Relaxed)
@@ -8340,7 +9255,7 @@ mod tests {
                 let mut all_published = true;
                 for i in 0..N {
                     all_published &= queue.push(
-                        DeepBlock { lo: i * 2 },
+                        DeepBlock { lo: i * 2, ptr: 0, busy: 0 },
                         DeepQueue::DEFAULT_DEPTH,
                     );
                 }
@@ -11130,6 +12045,246 @@ mod st2_tests {
                     assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pub2_block_natural_matches_incumbent() {
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let x64 = F128 { lo: 0, hi: 1 };
+        let poison = F128 {
+            lo: 0x5a5a_5a5a_5a5a_5a5a,
+            hi: 0xa5a5_a5a5_a5a5_a5a5,
+        };
+        const SUB_STRIDE: usize = 1 << 11;
+        const SPAN_ROWS: usize = 64 * SUB_STRIDE + 2;
+        let mut region = vec![F128::ZERO; 64 * 64];
+        for v in &mut region {
+            *v = F128::new(next(), next());
+        }
+        let mut tw2: [[[F128; 2]; 3]; 16] = core::array::from_fn(|m| {
+            let mut mk = |idx: usize| -> F128 {
+                if m == 0 && idx == 0 {
+                    F128::ZERO
+                } else if m == 1 && idx == 1 {
+                    F128::new(next(), 0)
+                } else if m == 2 {
+                    F128::new(next(), 0)
+                } else {
+                    F128::new(next(), next())
+                }
+            };
+            let t0 = mk(0);
+            let t1 = mk(1);
+            let t2 = mk(2);
+            [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
+        });
+        tw2[15][0][0] = F128::new(next() | 1, next() | 1);
+        tw2[15][0][1] = tw2[15][0][0] * x64;
+
+        let mut got_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let mut exp_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let align64 = |v: &mut Vec<F128>| -> usize {
+            let p = v.as_mut_ptr() as usize;
+            let rem = p % 64;
+            if rem == 0 { 0 } else { (64 - rem) / core::mem::size_of::<F128>() }
+        };
+        let goff = align64(&mut got_raw);
+        let eoff = align64(&mut exp_raw);
+
+        for lanes2 in [
+            64usize,
+            60,
+            60 | kernels::ZT_SKIP,
+            60 | kernels::ZT_SKIP | kernels::ZT_POISON,
+        ] {
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                for lane in 0..64 {
+                    got_raw[goff + row * 64 + lane] = poison;
+                    exp_raw[eoff + row * 64 + lane] = poison;
+                }
+                got_raw[goff + (row + 1) * 64] = poison;
+                exp_raw[eoff + (row + 1) * 64] = poison;
+            }
+            unsafe {
+                let got_dst0 = got_raw.as_mut_ptr().add(goff);
+                let exp_dst0 = exp_raw.as_mut_ptr().add(eoff);
+                kernels::publish2_block_natural(region.as_ptr(), &tw2, got_dst0, lanes2);
+                for (m, tw_pairs) in tw2.iter().enumerate() {
+                    let p = region.as_ptr().add(seed_top_stage_row(4 * m, true) * 64);
+                    let base_row = (4 * m) * SUB_STRIDE;
+                    kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                        p,
+                        16 * 64,
+                        exp_dst0.add(base_row * 64),
+                        exp_dst0.add((base_row + SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 2 * SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 3 * SUB_STRIDE) * 64),
+                        lanes2,
+                        tw_pairs,
+                    );
+                }
+                core::arch::x86_64::_mm_sfence();
+            }
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                let g_slice = &got_raw[goff + row * 64..goff + (row + 1) * 64];
+                let e_slice = &exp_raw[eoff + row * 64..eoff + (row + 1) * 64];
+                assert_eq!(g_slice, e_slice, "pub2_block_natural mismatch lanes2={lanes2:#x} k={k}");
+                assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod zero_wb_pruned_cone_tests {
+    use super::*;
+
+    fn next_u64(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    #[test]
+    fn pruned_cone_reconstruct_matches_full_ntt_exact() {
+        let mut s = 0x7a2f_c19e_3b41_85d7u64;
+        for &(log_d, n_top, num_ntts, block_rows, odd_zero_tail) in &[
+            (13usize, 4usize, 64usize, 8usize, false),
+            (13, 4, 64, 16, false),
+            (13, 4, 64, 16, true),
+            (14, 3, 64, 16, true), // sub_rows = 2048 (exact ranked sub-group size!)
+            (13, 4, 8, 16, false),
+        ] {
+            let ntt = AdditiveNttF128::standard(log_d);
+            let n_rows = 1usize << log_d;
+            let mut checkpoint: Vec<F128> = (0..n_rows * num_ntts)
+                .map(|_| F128::new(next_u64(&mut s), next_u64(&mut s)))
+                .collect();
+            if odd_zero_tail {
+                for r in (1..n_rows).step_by(2) {
+                    checkpoint[r * num_ntts + 57..r * num_ntts + 64].fill(F128::ZERO);
+                }
+            }
+            let mut full = checkpoint.clone();
+            ntt.forward_transform_interleaved_scalar_from_layer(&mut full, num_ntts, n_top);
+
+            // Include single-query and multi-query sub-groups + boundary positions.
+            let mut queries = vec![
+                0usize,
+                1,
+                7,
+                15,
+                16,
+                n_rows - 1,
+                n_rows - block_rows,
+                (1 << (log_d - n_top)) + 3,
+                (1 << (log_d - n_top)) + 517,
+                (1 << (log_d - n_top)) + 519,
+            ];
+            for _ in 0..48 {
+                queries.push((next_u64(&mut s) as usize) & (n_rows - 1));
+            }
+            let blocks = L0ReconstructedBlocks::reconstruct(
+                &ntt,
+                &checkpoint,
+                n_top,
+                log_d,
+                num_ntts,
+                block_rows,
+                &queries,
+                odd_zero_tail,
+            );
+            for &q in &queries {
+                let base = q & !(block_rows - 1);
+                let got_blk = blocks.block_at(base);
+                let want_blk = &full[base * num_ntts..(base + block_rows) * num_ntts];
+                assert_eq!(
+                    got_blk, want_blk,
+                    "reconstructed block mismatch log_d={log_d} n_top={n_top} B={block_rows} odd_zero={odd_zero_tail} base={base}"
+                );
+                assert_eq!(blocks.row(q), &full[q * num_ntts..(q + 1) * num_ntts]);
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn zero_wb_oop_sweep1_and_sweep2_match_inplace_exact() {
+        let mut s = 0x91e4_203b_a7c5_11f9u64;
+        let ntt = AdditiveNttF128::standard(20);
+        let poison = F128::new(0xdead_beef_cafe_babe, 0x1234_5678_9abc_def0);
+
+        // Sweep 1 OOP (2048 rows × 64 lanes, S16 = 128) vs in-place scalar oracle.
+        let mut src = vec![F128::ZERO; 2048 * 64];
+        for r in 0..2048 {
+            let lim = if r & 1 == 1 { 57 } else { 64 };
+            for l in 0..lim {
+                src[r * 64 + l] = F128::new(next_u64(&mut s), next_u64(&mut s));
+            }
+        }
+        let src_orig = src.clone();
+        let (_, prep1) = unsafe { ntt.v2_sweep1_prepare(7, 9) }.unwrap();
+        let mut dst = vec![poison; 2048 * 64];
+        unsafe {
+            assert!(kernels::v2_sweep1_s128_oop_range(
+                src.as_ptr(),
+                dst.as_mut_ptr(),
+                0,
+                128,
+                128,
+                4,
+                1,
+                true,
+                &prep1,
+            ));
+        }
+        assert_eq!(src, src_orig, "sweep1 OOP mutated read-only src");
+        let mut want1 = src_orig.clone();
+        let mut tw1 = [F128::ZERO; 15];
+        tw1[0] = ntt.twiddle(9, 7);
+        for k in 0..2 { tw1[1 + k] = ntt.twiddle(10, 14 + k); }
+        for k in 0..4 { tw1[3 + k] = ntt.twiddle(11, 28 + k); }
+        for k in 0..8 { tw1[7 + k] = ntt.twiddle(12, 56 + k); }
+        butterfly_interleaved_fused_4layer_rows(&mut want1, &tw1, 128, 64, 4, 0);
+        for r in 0..2048 {
+            let lim = if r & 1 == 1 { 60 } else { 64 };
+            assert_eq!(&dst[r * 64..r * 64 + lim], &want1[r * 64..r * 64 + lim], "sweep1 OOP mismatch row={r}");
+        }
+
+        // Sweep 2 OOP (128 rows × 64 lanes, S16 = 8) on poisoned dst vs in-place rows_raw7_s8.
+        let mut tw2 = [F128::ZERO; 15];
+        let g4 = 7 * 16 + 3;
+        tw2[0] = ntt.twiddle(13, g4);
+        for k in 0..2 { tw2[1 + k] = ntt.twiddle(14, 2 * g4 + k); }
+        for k in 0..4 { tw2[3 + k] = ntt.twiddle(15, 4 * g4 + k); }
+        for k in 0..8 { tw2[7 + k] = ntt.twiddle(16, 8 * g4 + k); }
+        let src2 = want1[3 * 128 * 64..4 * 128 * 64].to_vec();
+        let mut dst2 = vec![poison; 128 * 64];
+        unsafe {
+            assert!(kernels::rows_raw7_s8_oop(src2.as_ptr(), dst2.as_mut_ptr(), &tw2, 1));
+        }
+        let mut want2 = src2.clone();
+        unsafe {
+            assert!(kernels::rows_raw7_s8(want2.as_mut_ptr(), &tw2, 1));
+        }
+        for r in 0..128 {
+            let lim = if r & 1 == 1 { 60 } else { 64 };
+            assert_eq!(&dst2[r * 64..r * 64 + lim], &want2[r * 64..r * 64 + lim], "sweep2 OOP mismatch row={r}");
         }
     }
 }

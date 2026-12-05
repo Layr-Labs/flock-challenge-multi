@@ -333,15 +333,9 @@ fn pubnt_core_fix_enabled() -> bool {
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-#[inline]
+#[inline(always)]
 pub(super) fn pub2_block_fast_active() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        publish_nt_hot_enabled()
-            && pubnt_prep_enabled()
-            && pubnt_core_fix_enabled()
-            && std::env::var_os("FLOCK_NO_PUB2_BLOCK").is_none()
-    });
-    *ON
+    publish_nt_hot_enabled() && pubnt_prep_enabled() && pubnt_core_fix_enabled()
 }
 
 #[cfg(all(
@@ -359,6 +353,23 @@ pub(super) unsafe fn publish2_block_aligned(
     lanes2: usize,
 ) {
     unsafe { x86_64::publish2_block_aligned(region, tw2_block, dst0, lanes2) }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_natural(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe { x86_64::publish2_block_natural(region, tw2_block, dst0, lanes2) }
 }
 
 #[cfg(all(
@@ -1483,6 +1494,6 @@ pub(super) use x86_64::RAW7_PACK_HITS;
     target_feature = "vpclmulqdq"
 ))]
 pub(super) use x86_64::{
-    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, raw7_pack4_field56, rows_raw7_s8,
-    v2_sweep1_s2048_range,
+    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, pruned_cone_accum_x64_multi, raw7_pack4_field56,
+    rows_raw7_s8, rows_raw7_s8_oop, v2_sweep1_s128_oop_range, v2_sweep1_s2048_range,
 };

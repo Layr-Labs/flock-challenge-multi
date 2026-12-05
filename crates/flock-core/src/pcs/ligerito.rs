@@ -7,6 +7,7 @@ use crate::merkle::{self, Hash, HashKind};
 use crate::ntt::additive_ntt_f128::AdditiveNttF128;
 use serde::{Deserialize, Serialize};
 
+mod compact_opening;
 mod sparse_window;
 
 pub(crate) fn open_timing() -> bool {
@@ -1218,8 +1219,7 @@ pub(crate) fn eval_sk_at_vks(log_n: usize) -> Vec<F128> {
 /// `FLOCK_NO_LIG_BATCH_INV=1` restores the element-wise form.
 /// Mechanism from rival submission 9fc8de41-ba12-4559-8c56-2b88f91652ca (ported here).
 fn batch_inverse_or_zero(values: &[F128]) -> Vec<F128> {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_BATCH_INV").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if values.len() < 2 || !*ON {
         return values
             .iter()
@@ -1300,8 +1300,7 @@ fn evaluate_scaled_basis_inplace(
 }
 
 fn open_basis_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_BASIS_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1548,20 +1547,7 @@ pub(crate) fn induce_sumcheck_poly(
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn open_clmul_clean_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_OPEN_CLMUL_CLEAN").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -1717,8 +1703,7 @@ fn tnt_pass_b_zero_selected(disabled: bool) -> bool {
 }
 
 fn tnt_pass_b_zero_enabled() -> bool {
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TNT_ZERO_TWIDDLE").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     tnt_pass_b_zero_selected(*DISABLED)
 }
 
@@ -1779,8 +1764,7 @@ fn transpose_pass_b_block_zero_general(
 }
 
 fn tntt_block_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TNTT_BLOCK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1941,7 +1925,7 @@ fn transpose_live_chunk(
     chunk_index: usize,
 ) {
     #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-    static PAIR: crate::KFlag = crate::KFlag(false);
+    static PAIR: crate::KFlag = crate::KFlag(true);
     let mut remaining = top;
     while remaining > split {
         let layer = remaining - 1;
@@ -1999,6 +1983,25 @@ fn transpose_tile_pair<const ZERO: bool>(
     }
 }
 
+// After two top-only layers the surviving quarter is A + B + C + D.
+// The sparse caller discards the other three quarters after the transform.
+fn transpose_quarter_prefix(a: &mut [F128], b: &[F128], c: &[F128], d: &[F128]) {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), c.len());
+    debug_assert_eq!(a.len(), d.len());
+    for (((dst, &b), &c), &d) in a.iter_mut().zip(b).zip(c).zip(d) {
+        *dst = (*dst + b) + (c + d);
+    }
+}
+
+fn transpose_contiguous_quarter_prefix(data: &mut [F128]) {
+    let quarter = data.len() / 4;
+    let (ab, cd) = data.split_at_mut(2 * quarter);
+    let (a, b) = ab.split_at_mut(quarter);
+    let (c, d) = cd.split_at(quarter);
+    transpose_quarter_prefix(a, b, c, d);
+}
+
 fn transpose_forward_ntt_dense_layers_blocked_dead(
     ntt: &AdditiveNttF128,
     data: &mut [F128],
@@ -2014,6 +2017,10 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
     let block_zero_xor = tnt_pass_b_zero_enabled();
     if log_d <= 10 {
         for layer in (0..top).rev() {
+            if layer == 1 && dead_top >= 2 {
+                transpose_contiguous_quarter_prefix(data);
+                return;
+            }
             let num_blocks = 1usize << layer;
             let block_size = 1usize << (log_d - layer);
             let bsh = block_size >> 1;
@@ -2071,6 +2078,10 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
         if ntiles == 1 {
             for b in 0..split {
                 let layer = split - 1 - b;
+                if layer == 1 && dead_top >= 2 {
+                    transpose_contiguous_quarter_prefix(data);
+                    return;
+                }
                 let num_blocks = 1usize << layer;
                 let block_size = 1usize << (log_d - layer);
                 let bsh = block_size >> 1;
@@ -2112,12 +2123,21 @@ fn transpose_forward_ntt_dense_layers_blocked_dead(
             transpose_pass_b_block_zero_general
         };
         #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-        static PAIR: crate::KFlag = crate::KFlag(false);
+        static PAIR: crate::KFlag = crate::KFlag(true);
         tiles.into_par_iter().for_each(|mut cols| {
             let mut b = 0;
             while b < split {
                 let layer = split - 1 - b;
                 let stride = 1usize << b;
+                if layer == 1 && dead_top >= 2 {
+                    let (ab, cd) = cols.split_at_mut(2 * stride);
+                    let (a, b) = ab.split_at_mut(stride);
+                    let (c, d) = cd.split_at(stride);
+                    for i in 0..stride {
+                        transpose_quarter_prefix(a[i], b[i], c[i], d[i]);
+                    }
+                    return;
+                }
                 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                 if tile >= 4 && layer > dead_top && *PAIR {
                     for (i, group) in cols.chunks_exact_mut(4 * stride).enumerate() {
@@ -2265,16 +2285,12 @@ fn sparse_dual_one_plus_scale(
 }
 
 fn lig_sparse_dual_snapshot_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LIG_SPARSE_DUAL_SNAPSHOT").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn lig_sparse_dual_lane_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LIG_SPARSE_DUAL_LANE_X4").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3050,16 +3066,14 @@ fn inverse_ntt_final_layers_local(
 /// only the alpha-weighted sums and the move into sorted order remain.
 /// Read once.
 fn od_dual_team(chunks: usize) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_DUALTEAM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON && (2..=64).contains(&chunks)
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
 }
 
 fn gl2_stream_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_STREAM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3499,6 +3513,31 @@ impl SparseDualL0 {
         queries: &[usize],
         alpha: &[F128],
     ) -> (Self, F128) {
+        Self::new_with_blocks(
+            depth,
+            log_d,
+            log_inv_rate,
+            l0_codeword,
+            None,
+            num_interleaved,
+            lane_challenges,
+            queries,
+            alpha,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_blocks(
+        depth: usize,
+        log_d: usize,
+        log_inv_rate: usize,
+        l0_codeword: &[F128],
+        blocks: Option<&crate::ntt::additive_ntt_f128::L0ReconstructedBlocks>,
+        num_interleaved: usize,
+        lane_challenges: &[F128],
+        queries: &[usize],
+        alpha: &[F128],
+    ) -> (Self, F128) {
         use rayon::prelude::*;
         assert!((1..=SPARSE_DUAL_MAX_DEPTH).contains(&depth));
         assert!(log_inv_rate + depth <= log_d);
@@ -3554,8 +3593,14 @@ impl SparseDualL0 {
                     .map(|(((&query, &alpha), w2_slot), out_rows)| {
                         let base = query & !(cache_len - 1);
                         let qoff = query - base;
-                        let pb = l0_layout.aligned_run(base, cache_len);
-                        let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                        let block = if let Some(b) = blocks {
+                            let aligned = base & !(b.block_rows - 1);
+                            let off = base - aligned;
+                            &b.block_at(aligned)[off * num_interleaved..(off + cache_len) * num_interleaved]
+                        } else {
+                            let pb = l0_layout.aligned_run(base, cache_len);
+                            &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved]
+                        };
                         let mut cached = [F128::ZERO; 32];
                         sparse_dual_lane_fold_block(
                             block,
@@ -3604,8 +3649,14 @@ impl SparseDualL0 {
                 {
                     let base = query & !(cache_len - 1);
                     let qoff = query - base;
-                    let pb = l0_layout.aligned_run(base, cache_len);
-                    let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                    let block = if let Some(b) = blocks {
+                        let aligned = base & !(b.block_rows - 1);
+                        let off = base - aligned;
+                        &b.block_at(aligned)[off * num_interleaved..(off + cache_len) * num_interleaved]
+                    } else {
+                        let pb = l0_layout.aligned_run(base, cache_len);
+                        &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved]
+                    };
                     let mut cached = [F128::ZERO; 32];
                     sparse_dual_lane_fold_block(
                         block,
@@ -3649,8 +3700,14 @@ impl SparseDualL0 {
                 .zip(inverse_local_blocks.par_iter_mut())
                 .map(|((&query, &alpha), cached)| {
                     let base = query & !(cache_len - 1);
-                    let pb = l0_layout.aligned_run(base, cache_len);
-                    let block = &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved];
+                    let block = if let Some(b) = blocks {
+                        let aligned = base & !(b.block_rows - 1);
+                        let off = base - aligned;
+                        &b.block_at(aligned)[off * num_interleaved..(off + cache_len) * num_interleaved]
+                    } else {
+                        let pb = l0_layout.aligned_run(base, cache_len);
+                        &l0_codeword[pb * num_interleaved..(pb + cache_len) * num_interleaved]
+                    };
                     sparse_dual_lane_fold_block(
                         block,
                         &lane_weights,
@@ -4169,15 +4226,13 @@ impl SparseDualL0 {
 }
 
 fn eq_split_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_EQ_SPLIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 fn eq_split_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_EQ_SPLIT_X4").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4246,14 +4301,12 @@ fn build_eq_table_split(point: &[F128]) -> Vec<F128> {
 }
 
 pub(crate) fn induce_sched_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_INDUCE_SCHED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn induce_lazy_sks_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_INDUCE_LAZY_SKS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4303,8 +4356,7 @@ pub(crate) fn induce_sumcheck_poly_auto(
 }
 
 fn induce_fused_densify_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_INDUCE_FUSED_DENSIFY").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4527,8 +4579,7 @@ fn transpose_forward_ntt_window_dense(
 }
 
 fn singleton_uninit_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_SINGLETON_UNINIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4656,8 +4707,7 @@ fn transpose_forward_ntt_window_singleton(
 }
 
 fn lig_induce_singleton_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_INDUCE_SINGLETON").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4696,8 +4746,7 @@ fn transpose_forward_ntt_sparse(
 }
 
 fn lig_tntt_dead_top(log_inv_rate: usize) -> usize {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_TNTT_DEAD_BOT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if *ON { log_inv_rate } else { 0 }
 }
 
@@ -4851,7 +4900,7 @@ fn transpose_forward_ntt_sparse_inner_dead(
         if fuse_pass_a {
             dense_top = split;
         }
-        static CHUNK_TRIE: crate::KFlag = crate::KFlag(false);
+        static CHUNK_TRIE: crate::KFlag = crate::KFlag(true);
         let chunk_trie = fuse_pass_a && sparse_trie && *CHUNK_TRIE;
         data.par_chunks_mut(chunk_len)
             .zip(win_run.par_chunks(wins_per_chunk))
@@ -5639,8 +5688,7 @@ fn partial_eval_lsb_one(evals: &mut Vec<F128>, r: F128) {
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-static MSG_KARA: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_MSG_KARA").is_none());
+static MSG_KARA: crate::KFlag = crate::KFlag(true);
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline]
@@ -5708,17 +5756,7 @@ unsafe fn msg_acc_finish(mut acc: crate::field::gf2_128::x86_64::WideGhashX4) ->
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn o27b_open_zerospill_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O27B_OPEN_ZEROSPILL").is_none();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = STATE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O29b (`FLOCK_NO_O29B_F8B_PIPE_MSG=1`): software-pipeline the previous
@@ -5730,7 +5768,7 @@ fn o27b_open_zerospill_enabled() -> bool {
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
 #[inline(always)]
 fn o29b_f8b_pipe_msg_enabled() -> bool {
-    false
+    true
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
@@ -6003,10 +6041,9 @@ unsafe fn glue_block_x4(acc: &mut [F128], src: &[F128], alpha: F128) {
 }
 
 #[cfg(all(target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+#[inline(always)]
 fn open_ood_x4_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_OOD_X4").is_none());
-    *ON
+    true
 }
 
 #[cfg(all(
@@ -6019,29 +6056,7 @@ fn open_ood_x4_enabled() -> bool {
 /// reductions (`-44..-66` uops/16 slots, `0 vxorpd`, `0` spills, `-5.5..-8.2%` SPR cycles).
 #[inline(always)]
 fn open_lv_fold_mode() -> u8 {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        let mode = if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_GFNI").is_some() {
-            0
-        } else if std::env::var_os("FLOCK_NO_OPEN_LV_FOLD_KSTAR").is_some() {
-            1
-        } else if std::env::var_os("FLOCK_NO_O28B_OPEN_FOLD_CLMUL").is_some() {
-            2
-        } else {
-            3
-        };
-        CACHE.store(mode + 1, Ordering::Relaxed);
-        mode
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 {
-        v - 1
-    } else {
-        init()
-    }
+    3
 }
 
 #[cfg(all(
@@ -6624,8 +6639,7 @@ unsafe fn fold_and_msg_chunk_x86_impl<
     target_feature = "vpclmulqdq"
 ))]
 fn c4_eq_reuse_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_EQREUSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -6660,35 +6674,24 @@ fn c4_build_eq_table(point: &[F128]) -> Vec<F128> {
     build_eq_table(point)
 }
 
+#[inline(always)]
 fn open_team_caps_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TEAM_CAPS").is_none());
-    *ON
+    true
 }
 
+#[inline(always)]
 fn c4_fold_team_max() -> usize {
-    static MAX: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        let default_max = if open_team_caps_enabled() { 128 } else { 8 };
-        std::env::var("FLOCK_C4_FOLDTEAM_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default_max)
-    });
-    *MAX
+    64
 }
 
+#[inline(always)]
 fn c4_small_sub() -> usize {
-    static SUB: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        std::env::var("FLOCK_C4_SMALL_SUB").ok().and_then(|v| v.parse().ok()).unwrap_or(512)
-    });
-    *SUB
+    512
 }
 
 #[inline]
 fn c4_fold_team(n_chunks: usize) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
-    *ON && n_chunks >= 2
+    n_chunks >= 2
         && n_chunks <= c4_fold_team_max()
         && crate::flat_par::team_enabled()
         && crate::flat_par::team_ready()
@@ -6704,26 +6707,18 @@ fn c4_fold_wants_team(f_len: usize) -> bool {
     }
 }
 
+#[inline(always)]
 fn c4_join_swap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_JOINSWAP").is_none());
-    *ON
+    true
 }
 
+#[inline(always)]
 fn open_nt_min_half_x86() -> usize {
-    static MIN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        if std::env::var_os("FLOCK_OPEN_NT_17").is_some() {
-            1usize << 17
-        } else {
-            1usize << 21
-        }
-    });
-    *MIN
+    1usize << 21
 }
 
 fn open_defer_one_xor_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_DEFER_ONE_XOR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7134,8 +7129,7 @@ fn eval_fold4_lookahead3(
 
 #[cfg(target_arch = "x86_64")]
 fn mdf4_pf_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MDF4_PF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7148,8 +7142,7 @@ fn mdf4_pf_enabled() -> bool {
 ))]
 #[inline]
 fn direct_fold4_b_gfni_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD4_B_GFNI").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8325,8 +8318,7 @@ const OP_BG_SPARSE_DUAL_DEPTH: usize = 3;
 /// `fold(b + basis)`, the same field values as merging first). Same round
 /// messages, same transcript, same bytes. Read once.
 fn op_bg_dual_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OP_BGDUAL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 const ENV_NO_DEEP_INDUCE_DUAL: &str = "FLOCK_NO_DEEP_INDUCE_DUAL";
@@ -8622,8 +8614,7 @@ fn fold_one_direct_fold8_claim_and_message(
 /// Read once.
 #[allow(dead_code)] // Consumed only by the ranked AVX-512 GFNI route.
 fn opus_f8b_msg_fusion_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_F8B_MSG_FUSION").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8631,8 +8622,7 @@ fn opus_f8b_msg_fusion_enabled() -> bool {
 /// claims' factor states one after the other (incumbent) instead of side by
 /// side. Read once.
 fn opus_f8_claims_join_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_F8_CLAIMS_JOIN").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8684,8 +8674,7 @@ fn direct_fold8_final_generators(
 ))]
 #[inline]
 fn direct_fold8_b_gfni_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FOLD8_B_GFNI").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8701,8 +8690,7 @@ struct DirectFold8L1Precommit {
 #[inline]
 #[allow(dead_code)] // Selector is consumed only by the ranked AVX-512 route.
 fn direct_fold8_b_overlap_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_OVERLAP").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8717,8 +8705,7 @@ fn rs_f8_rebal_enabled() -> bool {
 }
 
 fn direct_fold8_l1_precommit_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LIG_L1_PRECOMMIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8731,8 +8718,7 @@ fn direct_fold8_l1_precommit_enabled() -> bool {
 ))]
 #[inline(always)]
 fn f8b_bcast_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_BCAST").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8745,8 +8731,7 @@ fn f8b_bcast_enabled() -> bool {
 ))]
 #[inline(always)]
 fn f8b_singlepass_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_F8B_SINGLE_PASS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -8869,8 +8854,7 @@ pub fn bench_direct_fold8_f_dense(
 }
 
 fn od_btail_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_BTAIL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -9029,8 +9013,7 @@ impl H3Tail for F8BasisTail<'_> {
 
 /// Lane h3 (`FLOCK_NO_H3_F8_PIPE=1` restores fold64, then the commit).
 fn h3_f8_pipe_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_H3_F8_PIPE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -9049,8 +9032,7 @@ fn h3_group_fuse_enabled() -> bool {
     if H3_GROUP_FUSE_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_H3_GROUP_FUSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11415,8 +11397,7 @@ impl SumcheckProver {
 
 
 fn od_deep_bg_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OD_DEEPBG").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11427,16 +11408,14 @@ fn od_deep_bg_enabled() -> bool {
 /// `h3` producer groups, and skip dead 32 KiB `LocalBuf` scratch allocs on
 /// the `O10` single-pass F8B path.
 fn open_team_steal_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPEN_TEAM_STEAL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 /// Lane op (`FLOCK_NO_OP_OODTEAM=1`: rayon route): run a factorized OOD pass
 /// of `chunks` chunks on the hot-pool team when the caller owns a live team.
 fn op_ood_team(chunks: usize) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OP_OODTEAM").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     static MAX_CHUNKS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         if !open_team_caps_enabled() || std::env::var_os("FLOCK_NO_OPEN_OOD_TEAM256").is_some() {
             64
@@ -11453,8 +11432,7 @@ fn op_ood_team(chunks: usize) -> bool {
 /// step after `sc_prover.fold` (incumbent order) instead of beside it.
 /// Read once.
 fn opus_dual_join_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_OPUS_DUAL_JOIN").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11554,8 +11532,7 @@ const ROW_GATHER_PAR_MIN_ELEMS: usize = 512;
 /// Lane lf1: `FLOCK_LF1_QS_HASHSET=1` restores the SipHash set in
 /// `sample_distinct_queries` (default: bitmap). Read once.
 fn lf1_qs_bitmap() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_LF1_QS_HASHSET").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11563,8 +11540,7 @@ fn lf1_qs_bitmap() -> bool {
 /// (~100 rows of 128 B, ~1K hashes) are gathered serially on the joined
 /// thread; `FLOCK_NO_LF1_OPEN_SERIAL=1` restores the rayon gathers. Read once.
 fn lf1_open_par() -> bool {
-    static PAR: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LF1_OPEN_SERIAL").is_some());
+    static PAR: crate::KFlag = crate::KFlag(false);
     serial_par_enabled() && *PAR
 }
 
@@ -11601,8 +11577,7 @@ const MULTIPROOF_PAR_CHUNK: usize = 64;
 /// critical path -- neither enters the transcript, so they only have to be
 /// complete when the proof is assembled. Read once per open.
 fn gl2_defer_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_DEFER").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11613,8 +11588,7 @@ type Gl2Opened = (Vec<Vec<F128>>, Vec<Hash>);
 /// the owner's own join waits can pop them) instead of the hot-pool side
 /// list. Read once.
 fn gl2_side_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_SIDE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11807,8 +11781,7 @@ impl Gl2QSet {
 /// query bitmap (default: [`Gl2QSet`] when `count <= 256` and
 /// `block_len < 2^32`). Read once.
 fn gl2_qs_reuse() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_QS_REUSE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11880,8 +11853,7 @@ fn ranked_l0_auth_batch_enabled(
     n_queries: usize,
     kind: HashKind,
 ) -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_L0_AUTH_BATCH").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     cfg!(all(target_arch = "x86_64", target_feature = "avx512f"))
         && *ON
         && tree_len + 1 <= block_len
@@ -11905,6 +11877,20 @@ fn merkle_multi_proof_for_l0(
 fn merkle_multi_proof_for_l0_with_par(
     tree: &[Hash],
     codeword: &[F128],
+    block_len: usize,
+    num_interleaved: usize,
+    queries: &[usize],
+    kind: HashKind,
+    par: bool,
+) -> Vec<Hash> {
+    merkle_multi_proof_for_l0_with_blocks(tree, codeword, None, block_len, num_interleaved, queries, kind, par)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merkle_multi_proof_for_l0_with_blocks(
+    tree: &[Hash],
+    codeword: &[F128],
+    blocks: Option<&crate::ntt::additive_ntt_f128::L0ReconstructedBlocks>,
     block_len: usize,
     num_interleaved: usize,
     queries: &[usize],
@@ -11938,13 +11924,18 @@ fn merkle_multi_proof_for_l0_with_par(
     use rayon::prelude::*;
     let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
     let leaf_size = num_interleaved * core::mem::size_of::<F128>();
-    // Leaf `i` is codeword row `l0_layout.row(i)` (page-blocked ranked codeword).
+    // Leaf `i` is codeword row `l0_layout.row(i)` (page-blocked ranked codeword),
+    // or a reconstructed row inside `blocks` under the zero-write-back deep pass.
     let l0_layout = crate::ntt::additive_ntt_f128::L0Rows::of(codeword);
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            codeword.as_ptr().cast::<u8>(),
-            codeword.len() * core::mem::size_of::<F128>(),
-        )
+    let bytes = if let Some(b) = blocks {
+        b.as_bytes()
+    } else {
+        unsafe {
+            core::slice::from_raw_parts(
+                codeword.as_ptr().cast::<u8>(),
+                codeword.len() * core::mem::size_of::<F128>(),
+            )
+        }
     };
 
     if ranked_l0_auth_batch_enabled(
@@ -11954,29 +11945,47 @@ fn merkle_multi_proof_for_l0_with_par(
         queries.len(),
         kind,
     ) {
-        let leaf_siblings = indices.partition_point(|&i| i < block_len);
         let below_cut = indices.partition_point(|&i| i < off);
-        debug_assert!(indices[leaf_siblings..].iter().all(|&i| i >= block_len));
         let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
-        debug_assert_eq!(leaf_size, 1024);
-        let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
-        let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
-        let leaf_indices = &indices[..leaf_siblings];
-        let mid_indices = &indices[leaf_siblings..below_cut];
+        let (rebuilt, stored_out) = proof.split_at_mut(below_cut);
         let stored_indices = &indices[below_cut..];
-        // One indexed batch for every leaf this proof hashes: the level-0
-        // siblings first, then the 2^j leaves under each level-1..cut sibling.
-        // `par` is honoured for the whole batch (the deferred side job passes
-        // false and must not inject nested pool work).
-        let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
-        rows.extend(leaf_indices.iter().map(|&i| l0_layout.row(i)));
-        let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
-        for &i in mid_indices {
-            let (j, p) = level_pos(i);
-            spans.push((rows.len() as u32, j as u8));
-            rows.extend(((p << j)..((p + 1) << j)).map(|leaf| l0_layout.row(leaf)));
-        }
-        let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
+        let mut rebuild = || {
+            compact_opening::rebuild(
+                block_len,
+                &indices[..below_cut],
+                rebuilt,
+                kind,
+                |rows, range| {
+                    if let Some(b) = blocks {
+                        let len = range.len();
+                        if len <= b.block_rows {
+                            let start = b.flat_row_index(range.start);
+                            rows.extend(start..start + len);
+                        } else {
+                            rows.extend(range.map(|i| b.flat_row_index(i)));
+                        }
+                    } else {
+                        // A page-blocked L0 row permutation leaves the low 7 bits
+                        // untouched. Each aligned subtree of up to 128 leaves is
+                        // therefore one contiguous run in physical memory.
+                        let len = range.len();
+                        if len <= 128 {
+                            let start = l0_layout.aligned_run(range.start, len);
+                            rows.extend(start..start + len);
+                        } else {
+                            rows.extend(range.map(|i| l0_layout.row(i)));
+                        }
+                    }
+                },
+                |rows, out| {
+                    if par {
+                        merkle::hash_indexed_blake3_1k(bytes, rows, out);
+                    } else {
+                        merkle::hash_indexed_blake3_1k_serial(bytes, rows, out);
+                    }
+                },
+            );
+        };
         let gather_stored = |stored_out: &mut [Hash]| {
             if par && serial_par_enabled() && stored_indices.len() >= MULTIPROOF_PAR_MIN_SIBLINGS {
                 stored_out
@@ -11991,43 +12000,30 @@ fn merkle_multi_proof_for_l0_with_par(
             }
         };
         if par {
-            rayon::join(
-                || merkle::hash_indexed_blake3_1k(bytes, &rows, &mut hashes),
-                || gather_stored(stored_out),
-            );
+            rayon::join(rebuild, || gather_stored(stored_out));
         } else {
-            merkle::hash_indexed_blake3_1k_serial(bytes, &rows, &mut hashes);
+            rebuild();
             gather_stored(stored_out);
-        }
-        leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
-        for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
-            let (first, j) = (first as usize, j as usize);
-            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
-            let mut n = 1usize << j;
-            debug_assert!(n <= 16);
-            buf[..n].copy_from_slice(&hashes[first..first + n]);
-            while n > 1 {
-                let (src, dst) = buf.split_at_mut(n);
-                let _ = dst;
-                let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
-                merkle::hash_pairs_level_serial(&src[..n], &mut tmp[..n / 2], kind);
-                n /= 2;
-                buf[..n].copy_from_slice(&tmp[..n]);
-            }
-            *out = buf[0];
         }
         return proof;
     }
 
+    let row_of = |i: usize| -> usize {
+        if let Some(b) = blocks {
+            b.flat_row_index(i)
+        } else {
+            l0_layout.row(i)
+        }
+    };
     let gather = |&i: &usize| {
         if i < block_len {
-            let start = l0_layout.row(i) * leaf_size;
+            let start = row_of(i) * leaf_size;
             merkle::hash_leaf(&bytes[start..start + leaf_size], kind)
         } else if i < off {
             let (j, p) = level_pos(i);
             let mut cur: Vec<Hash> = ((p << j)..((p + 1) << j))
                 .map(|leaf| {
-                    let start = l0_layout.row(leaf) * leaf_size;
+                    let start = row_of(leaf) * leaf_size;
                     merkle::hash_leaf(&bytes[start..start + leaf_size], kind)
                 })
                 .collect();
@@ -12066,9 +12062,7 @@ fn multi_proof_gather(tree: &[Hash], block_len: usize, queries: &[usize], par: b
         // in-run read -0.31%): gather from it instead of re-walking the frontier.
         // FLOCK_NO_MERKLE_PLAN_REUSE=1 restores the rebuild.
         // Ported from Mahmoud514 5b2ced50 (gated form).
-        static REUSE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            std::env::var_os("FLOCK_NO_MERKLE_PLAN_REUSE").is_none()
-        });
+        static REUSE: crate::KFlag = crate::KFlag(true);
         if *REUSE {
             assert_eq!(tree.len(), 2 * block_len - 1);
             return indices.into_iter().map(|i| tree[i]).collect();
@@ -12100,15 +12094,6 @@ fn multi_proof_gather_witness(
     );
     let off = 2 * block_len - 2 * stored;
     assert_eq!(mat.len(), block_len * num_interleaved);
-    let level_pos = |i: usize| -> (usize, usize) {
-        let (mut base, mut len, mut j) = (0usize, block_len, 0usize);
-        while i >= base + len {
-            base += len;
-            len >>= 1;
-            j += 1;
-        }
-        (j, i - base)
-    };
     let indices = merkle::merkle_multi_proof_sibling_indices(block_len, queries);
     let leaf_size = num_interleaved * core::mem::size_of::<F128>();
     let bytes = unsafe {
@@ -12117,36 +12102,22 @@ fn multi_proof_gather_witness(
             mat.len() * core::mem::size_of::<F128>(),
         )
     };
-    let leaf_siblings = indices.partition_point(|&i| i < block_len);
     let below_cut = indices.partition_point(|&i| i < off);
     let mut proof: Vec<Hash> = crate::alloc_uninit_vec(indices.len());
-    let (leaf_out, rest_out) = proof.split_at_mut(leaf_siblings);
-    let (mid_out, stored_out) = rest_out.split_at_mut(below_cut - leaf_siblings);
-    let leaf_indices = &indices[..leaf_siblings];
-    let mid_indices = &indices[leaf_siblings..below_cut];
+    let (rebuilt, stored_out) = proof.split_at_mut(below_cut);
     let stored_indices = &indices[below_cut..];
-
-    let mut rows: Vec<usize> = Vec::with_capacity(leaf_indices.len() + 8 * mid_indices.len());
-    rows.extend_from_slice(leaf_indices);
-    let mut spans: Vec<(u32, u8)> = Vec::with_capacity(mid_indices.len());
-    for &i in mid_indices {
-        let (j, p) = level_pos(i);
-        spans.push((rows.len() as u32, j as u8));
-        rows.extend((p << j)..((p + 1) << j));
-    }
-    let mut hashes: Vec<Hash> = crate::alloc_uninit_vec(rows.len());
-    let hash_rows = |hashes: &mut [Hash]| {
+    let hash_rows = |rows: &[usize], hashes: &mut [Hash]| {
         if kind == HashKind::Blake3 && leaf_size == 128 {
             if par {
-                merkle::hash_indexed_blake3_128(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_128(bytes, rows, hashes);
             } else {
-                merkle::hash_indexed_blake3_128_serial(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_128_serial(bytes, rows, hashes);
             }
         } else if kind == HashKind::Blake3 && leaf_size == 1024 {
             if par {
-                merkle::hash_indexed_blake3_1k(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_1k(bytes, rows, hashes);
             } else {
-                merkle::hash_indexed_blake3_1k_serial(bytes, &rows, hashes);
+                merkle::hash_indexed_blake3_1k_serial(bytes, rows, hashes);
             }
         } else {
             for (dst, &leaf) in hashes.iter_mut().zip(rows.iter()) {
@@ -12155,41 +12126,26 @@ fn multi_proof_gather_witness(
             }
         }
     };
+    let mut rebuild = || {
+        compact_opening::rebuild(
+            block_len,
+            &indices[..below_cut],
+            rebuilt,
+            kind,
+            |rows, range| rows.extend(range),
+            hash_rows,
+        );
+    };
     let gather_stored = |stored_out: &mut [Hash]| {
         for (out, &i) in stored_out.iter_mut().zip(stored_indices) {
             *out = tree[i - off];
         }
     };
     if par {
-        rayon::join(|| hash_rows(&mut hashes), || gather_stored(stored_out));
+        rayon::join(rebuild, || gather_stored(stored_out));
     } else {
-        hash_rows(&mut hashes);
+        rebuild();
         gather_stored(stored_out);
-    }
-    leaf_out.copy_from_slice(&hashes[..leaf_indices.len()]);
-    for (out, &(first, j)) in mid_out.iter_mut().zip(spans.iter()) {
-        let (first, j) = (first as usize, j as usize);
-        let n = 1usize << j;
-        if n <= 16 {
-            let mut buf: [Hash; 16] = [[0u8; 32]; 16];
-            let mut tmp: [Hash; 8] = [[0u8; 32]; 8];
-            buf[..n].copy_from_slice(&hashes[first..first + n]);
-            let mut cur_n = n;
-            while cur_n > 1 {
-                merkle::hash_pairs_level_serial(&buf[..cur_n], &mut tmp[..cur_n / 2], kind);
-                cur_n /= 2;
-                buf[..cur_n].copy_from_slice(&tmp[..cur_n]);
-            }
-            *out = buf[0];
-        } else {
-            let mut cur = hashes[first..first + n].to_vec();
-            while cur.len() > 1 {
-                let mut nxt = vec![[0u8; 32]; cur.len() / 2];
-                merkle::hash_pairs_level_serial(&cur, &mut nxt, kind);
-                cur = nxt;
-            }
-            *out = cur[0];
-        }
     }
     proof
 }
@@ -12958,8 +12914,14 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
         lazy_l1_ood,
         direct_fold8_mode,
     );
+    let l0_checkpoint = l0_layout.checkpoint();
     let gl2_s0 = match sparse_dual_depth {
-        Some(depth) if gl2_defer && gl2_stream_enabled() && lig_sparse_dual_snapshot_enabled() => {
+        Some(depth)
+            if l0_checkpoint.is_none()
+                && gl2_defer
+                && gl2_stream_enabled()
+                && lig_sparse_dual_snapshot_enabled() =>
+        {
             Some(Gl2DualStream::start(
                 depth,
                 n1 + log_inv_rate_0,
@@ -12977,16 +12939,51 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
     };
     let alpha_0 = challenger.sample_f128_vec(ceil_log2(num_queries_0));
     crate::rstrace::evd("L1:qs", queries_0.len() as u32);
+    // Zero-write-back L0 checkpoint: reconstruct only the ~218 queried
+    // `block_rows`-leaf blocks in parallel across all threads from the clean
+    // layer-`n_top` codeword checkpoint.
+    let l0_blocks = l0_checkpoint.map(|(n_top, odd_zero_tail)| {
+        let log_d = n1 + log_inv_rate_0;
+        let cut_stride = if l0_tree.len() == 2 * l0_block_len - 1 {
+            1usize
+        } else {
+            l0_block_len / ((l0_tree.len() + 1) / 2)
+        };
+        let cache_len = sparse_dual_depth.map_or(1, |d| 1usize << (d + 1));
+        let block_rows = cache_len.max(cut_stride);
+        let ntt = AdditiveNttF128::standard(log_d);
+        crate::rstrace::ev("L1:reconst0", 0);
+        let b = std::sync::Arc::new(
+            crate::ntt::additive_ntt_f128::L0ReconstructedBlocks::reconstruct(
+                &ntt,
+                l0_codeword,
+                n_top,
+                log_d,
+                l0_num_interleaved,
+                block_rows,
+                &queries_0,
+                odd_zero_tail,
+            ),
+        );
+        crate::rstrace::ev("L1:reconst1", 0);
+        b
+    });
     let open_l0 = || {
-        let opened_rows = gather_opened_rows(&queries_0, l0_row, serial_par_enabled());
+        let opened_rows = if let Some(ref b) = l0_blocks {
+            gather_opened_rows(&queries_0, |q| b.row(q), serial_par_enabled())
+        } else {
+            gather_opened_rows(&queries_0, l0_row, serial_par_enabled())
+        };
         crate::rstrace::evd("L1:rows", 0);
-        let merkle_proof = merkle_multi_proof_for_l0(
+        let merkle_proof = merkle_multi_proof_for_l0_with_blocks(
             l0_tree,
             l0_codeword,
+            l0_blocks.as_deref(),
             l0_block_len,
             l0_num_interleaved,
             &queries_0,
             config.merkle_hash,
+            true,
         );
         crate::rstrace::evd("L1:mp", 0);
         (opened_rows, merkle_proof)
@@ -13003,13 +13000,27 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let (tree_p, cw_p) = (Gl2Ptr::of(l0_tree), Gl2Ptr::of(l0_codeword));
             let (bl, ni, kind) = (l0_block_len, l0_num_interleaved, config.merkle_hash);
             let qs = queries_0.clone();
+            let blocks_bg = l0_blocks.clone();
             let job = Gl2Deferred::spawn(Box::new(move || {
                 // SAFETY: the L0 tree / codeword are borrowed for the whole
                 // open; `gl2_jobs` waits for this job before it returns.
                 let (tree, cw) = unsafe { (tree_p.get(), cw_p.get()) };
-                let lay = crate::ntt::additive_ntt_f128::L0Rows::of(cw);
-                let rows = gather_opened_rows(&qs, |q| { let q = lay.row(q); &cw[q * ni..(q + 1) * ni] }, false);
-                let mp = merkle_multi_proof_for_l0_with_par(tree, cw, bl, ni, &qs, kind, false);
+                let rows = if let Some(ref b) = blocks_bg {
+                    gather_opened_rows(&qs, |q| b.row(q), false)
+                } else {
+                    let lay = crate::ntt::additive_ntt_f128::L0Rows::of(cw);
+                    gather_opened_rows(&qs, |q| { let q = lay.row(q); &cw[q * ni..(q + 1) * ni] }, false)
+                };
+                let mp = merkle_multi_proof_for_l0_with_blocks(
+                    tree,
+                    cw,
+                    blocks_bg.as_deref(),
+                    bl,
+                    ni,
+                    &qs,
+                    kind,
+                    false,
+                );
                 crate::rstrace::evd("L1:deferred", 0);
                 (rows, mp)
             }));
@@ -13023,11 +13034,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
                 gl2_side_done.extend(st.take_side());
                 r
             } else {
-                SparseDualL0::new(
+                SparseDualL0::new_with_blocks(
                     depth,
                     n1 + log_inv_rate_0,
                     log_inv_rate_0,
                     l0_codeword,
+                    l0_blocks.as_deref(),
                     l0_num_interleaved,
                     &r_lane_fold,
                     &queries_0,
@@ -13040,11 +13052,12 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             let ((dual, enforced_sum), opened) = rayon::join(
                 || {
                     crate::rstrace::evd("L1:dual0", 0);
-                    let r = SparseDualL0::new(
+                    let r = SparseDualL0::new_with_blocks(
                         depth,
                         n1 + log_inv_rate_0,
                         log_inv_rate_0,
                         l0_codeword,
+                        l0_blocks.as_deref(),
                         l0_num_interleaved,
                         &r_lane_fold,
                         &queries_0,
@@ -13281,8 +13294,7 @@ fn recursive_prover_with_basis_impl<Ch: Challenger>(
             crate::rstrace::evd("fin:qs", 0);
             // Lane gl2: rows and multiproof of the final level side by side
             // (`FLOCK_NO_GL2_FIN_JOIN=1`: one after the other, incumbent).
-            static FIN_JOIN: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL2_FIN_JOIN").is_none());
+            static FIN_JOIN: crate::KFlag = crate::KFlag(true);
             let (opened_rows_last, merkle_proof_last): (Vec<Vec<F128>>, Vec<Hash>) = if *FIN_JOIN {
                 rayon::join(
                     || gather_opened_rows(&queries_last, |q| wtns_prev.row(q), false),

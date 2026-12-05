@@ -304,6 +304,9 @@ pub fn prewarm_prover(m: usize) {
     for b in bufs {
         give_f128(b);
     }
+    if m >= 32 {
+        crate::ntt::additive_ntt_f128::prewarm_deep_zero_wb();
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

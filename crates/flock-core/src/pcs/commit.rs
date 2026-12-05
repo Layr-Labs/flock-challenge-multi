@@ -340,8 +340,7 @@ fn finalize_commit(
     }
 
     finalize_cpu_commit(codeword, params, |codeword, on_range_done| {
-        ntt.rs_encode_interleaved_on_range_done(z_packed, codeword, params.num_ntts(), on_range_done);
-        false
+        ntt.rs_encode_interleaved_on_range_done_layout(z_packed, codeword, params.num_ntts(), on_range_done)
     })
 }
 
@@ -351,7 +350,10 @@ fn finalize_commit(
 fn finalize_cpu_commit(
     mut codeword: Vec<F128>,
     params: &PcsParams,
-    encode: impl FnOnce(&mut [F128], &(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync)) -> bool,
+    encode: impl FnOnce(
+        &mut [F128],
+        &(dyn Fn(core::ops::Range<usize>, &[F128]) + Sync),
+    ) -> crate::ntt::additive_ntt_f128::L0Layout,
 ) -> (Commitment, ProverData) {
     crate::rstrace::ev("fc:in", 0);
     let timing = crate::sl2_env_set!("FLOCK_COMMIT_TIMING");
@@ -420,9 +422,10 @@ fn finalize_cpu_commit(
     let super_ok = std::sync::atomic::AtomicBool::new(sl2_super);
     crate::rstrace::ev("fc:enc", 0);
     let t_ntt = std::time::Instant::now();
-    // `encode` reports whether the codeword rows were stored page-blocked;
-    // the hashing callback below sees logical leaf ranges either way.
-    let blocked = encode(
+    // `encode` reports the codeword row layout (Natural, Blocked, or layer-9
+    // zero-write-back Checkpoint); the hashing callback below sees logical
+    // leaf ranges either way.
+    let layout = encode(
         &mut codeword,
         &|range, sub_data| {
             debug_assert_eq!(sub_data.len(), range.len() * num_ntts);
@@ -635,7 +638,7 @@ fn finalize_cpu_commit(
         );
     }
     crate::rstrace::ev("cm:encoded", 0);
-    crate::ntt::additive_ntt_f128::note_l0_layout(codeword.as_ptr(), codeword.len(), blocked);
+    crate::ntt::additive_ntt_f128::note_l0_layout_kind(codeword.as_ptr(), codeword.len(), layout);
     let t_merkle = std::time::Instant::now();
     let folded = match local_levels.load(Ordering::Acquire) {
         usize::MAX | 0 => 0,

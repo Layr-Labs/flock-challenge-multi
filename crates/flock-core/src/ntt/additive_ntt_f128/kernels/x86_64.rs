@@ -13,38 +13,7 @@ const NTT_FLAG_O31A_F3_P5SCHED_OFF: u8 = 0x40;
 
 #[inline(always)]
 fn ntt_kernel_flags() -> u8 {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static FLAGS: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> u8 {
-        let mut f = NTT_FLAG_INIT;
-        if std::env::var_os("FLOCK_NO_NTT_MUL_DIET").is_some() {
-            f |= NTT_FLAG_MUL_DIET_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_LOW_TWIDDLE_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_LOW_TW_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_LOW_OUTER_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_LOW_OUTER_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_HIGH_ONE_FUSED3").is_some() {
-            f |= NTT_FLAG_F3_HIGH1_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_NTT_MASKED_TAIL").is_some() {
-            f |= NTT_FLAG_MASKED_TAIL_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_F3_TERN").is_some() {
-            f |= NTT_FLAG_F3_TERN_OFF;
-        }
-        if std::env::var_os("FLOCK_NO_O31A_F3_P5SCHED").is_some() {
-            f |= NTT_FLAG_O31A_F3_P5SCHED_OFF;
-        }
-        FLAGS.store(f, Ordering::Relaxed);
-        f
-    }
-    let v = FLAGS.load(Ordering::Relaxed);
-    if v != 0 { v } else { init() }
+    NTT_FLAG_INIT
 }
 
 /// `FLOCK_NO_NTT_MUL_DIET=1` restores the incumbent 6-CLMUL `ghash_mul_x4`
@@ -60,10 +29,9 @@ pub(super) fn mul_diet_disabled() -> bool {
 /// the sparse seed kernel's sole remaining twiddle (`right_twiddle` /
 /// inner-b). Ranked seed-NT block 0 uses this kernel; the fused-two dense
 /// outer LOW path and fused-three high-one path are independent sites.
-#[inline]
+#[inline(always)]
 fn low_inner_sparse_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var_os("FLOCK_NO_NTT_LOW_INNER_SPARSE").is_some())
+    false
 }
 
 /// A butterfly twiddle broadcast into all four 128-bit lanes, in the split
@@ -206,17 +174,7 @@ unsafe fn fold_x64(hi: core::arch::x86_64::__m512i) -> core::arch::x86_64::__m51
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn ntt_pub2_clmul_asm_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_PUB2_CLMUL_ASM").is_none();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = STATE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O28a (`FLOCK_NO_F3_TERN=1`): pure 2-uop CLMUL `vpternlogq` + `0 vxorpd`
@@ -740,6 +698,7 @@ core::arch::global_asm!(include_str!("pub2_block.S"));
     target_feature = "vpclmulqdq"
 ))]
 unsafe extern "C" {
+    #[allow(dead_code)]
     fn flock_seed_top_publish2_block_aligned(
         region: *const F128,
         tw2_block: *const [[F128; 2]; 3],
@@ -747,6 +706,12 @@ unsafe extern "C" {
         lanes2: usize,
     );
     fn flock_seed_top_publish2_block_aligned_p5sched(
+        region: *const F128,
+        tw2_block: *const [[F128; 2]; 3],
+        dst0: *mut F128,
+        lanes2: usize,
+    );
+    fn flock_seed_top_publish2_block_natural_p5sched(
         region: *const F128,
         tw2_block: *const [[F128; 2]; 3],
         dst0: *mut F128,
@@ -766,17 +731,7 @@ unsafe extern "C" {
 ))]
 #[inline(always)]
 fn o31c_pub2_block_p5sched_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O31C_PUB2_BLOCK_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 /// Slice O31c (`FLOCK_NO_O31C_SEED_P5SCHED=1`): zero-P5-leak scheduling for
@@ -786,17 +741,7 @@ fn o31c_pub2_block_p5sched_enabled() -> bool {
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o31c_seed_p5sched_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O31C_SEED_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    let v = CACHE.load(Ordering::Relaxed);
-    if v != 0 { v == 2 } else { init() }
+    true
 }
 
 #[cfg(all(
@@ -822,6 +767,25 @@ pub(super) unsafe fn publish2_block_aligned(
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+pub(super) unsafe fn publish2_block_natural(
+    region: *const F128,
+    tw2_block: &[[[F128; 2]; 3]; 16],
+    dst0: *mut F128,
+    lanes2: usize,
+) {
+    unsafe {
+        flock_seed_top_publish2_block_natural_p5sched(region, tw2_block.as_ptr(), dst0, lanes2);
+    }
+}
+
 /// Slice O30c (`FLOCK_NO_O30C_PUB2_P5SCHED=1`): 2x-interleaved zero-P5-leak
 /// pure-CLMUL AVX-512 ASM for 2-layer fused NT publish (`48.09 -> 44.09` compute
 /// cycles `-8.32%`, `P5: 48.00 -> 44.01`, `4 -> 0` RS Port-5 leaks, 2x4 spread
@@ -829,20 +793,7 @@ pub(super) unsafe fn publish2_block_aligned(
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o30c_pub2_p5sched_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O30C_PUB2_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 /// Slice O28a (`PUB2_CLMUL_ASM`) + O30c (`NTT_PUB2_P5_ZERO_LEAK_SCHED`):
@@ -3173,20 +3124,7 @@ pub(super) unsafe fn butterfly_fused_4layer_row_shaped<
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o30b_f4_p5sched_enabled() -> bool {
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static CACHE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O30B_F4_P5SCHED").is_none();
-        CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match CACHE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 #[cfg(target_feature = "avx512bw")]
@@ -3211,6 +3149,7 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
     unsafe {
         butterfly_four_fixed_registers_p5sched::<S16, NN, H, ORD>(
             ptr,
+            ptr,
             prepared,
             vector_bytes,
             prefetch,
@@ -3221,7 +3160,8 @@ unsafe fn butterfly_four_fixed_registers<const S16: usize, const NN: usize, cons
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 unsafe fn butterfly_four_fixed_registers_p5sched<const S16: usize, const NN: usize, const H: u8, const ORD: u8>(
-    ptr: *mut F128,
+    src: *const F128,
+    dst: *mut F128,
     prepared: *const PreparedFour,
     vector_bytes: usize,
     prefetch: *const F128,
@@ -3654,22 +3594,22 @@ unsafe fn butterfly_four_fixed_registers_p5sched<const S16: usize, const NN: usi
             "vpxorq zmm15, zmm15, zmm14",
             "vpternlogd zmm12, zmm21, zmm23, 0x96",
             "vpxorq zmm13, zmm13, zmm12",
-            "vmovdqu64 [rdi+rax+{stride}*2], zmm2",
-            "vmovdqu64 [rdi+rax+{stride}*3], zmm3",
-            "vmovdqu64 [rdi+rax+{stride}*0], zmm0",
-            "vmovdqu64 [rdi+rax+{stride}*1], zmm1",
-            "vmovdqu64 [rdi+rax+{stride}*6], zmm6",
-            "vmovdqu64 [rdi+rax+{stride}*7], zmm7",
-            "vmovdqu64 [rdi+rax+{stride}*4], zmm4",
-            "vmovdqu64 [rdi+rax+{stride}*5], zmm5",
-            "vmovdqu64 [rdi+rax+{stride}*10], zmm10",
-            "vmovdqu64 [rdi+rax+{stride}*11], zmm11",
-            "vmovdqu64 [rdi+rax+{stride}*8], zmm8",
-            "vmovdqu64 [rdi+rax+{stride}*9], zmm9",
-            "vmovdqu64 [rdi+rax+{stride}*14], zmm14",
-            "vmovdqu64 [rdi+rax+{stride}*15], zmm15",
-            "vmovdqu64 [rdi+rax+{stride}*12], zmm12",
-            "vmovdqu64 [rdi+rax+{stride}*13], zmm13",
+            "vmovdqu64 [r8+rax+{stride}*2], zmm2",
+            "vmovdqu64 [r8+rax+{stride}*3], zmm3",
+            "vmovdqu64 [r8+rax+{stride}*0], zmm0",
+            "vmovdqu64 [r8+rax+{stride}*1], zmm1",
+            "vmovdqu64 [r8+rax+{stride}*6], zmm6",
+            "vmovdqu64 [r8+rax+{stride}*7], zmm7",
+            "vmovdqu64 [r8+rax+{stride}*4], zmm4",
+            "vmovdqu64 [r8+rax+{stride}*5], zmm5",
+            "vmovdqu64 [r8+rax+{stride}*10], zmm10",
+            "vmovdqu64 [r8+rax+{stride}*11], zmm11",
+            "vmovdqu64 [r8+rax+{stride}*8], zmm8",
+            "vmovdqu64 [r8+rax+{stride}*9], zmm9",
+            "vmovdqu64 [r8+rax+{stride}*14], zmm14",
+            "vmovdqu64 [r8+rax+{stride}*15], zmm15",
+            "vmovdqu64 [r8+rax+{stride}*12], zmm12",
+            "vmovdqu64 [r8+rax+{stride}*13], zmm13",
             "add rax, 64",
             "cmp rax, rdx",
             "jb 2b",
@@ -3677,7 +3617,8 @@ unsafe fn butterfly_four_fixed_registers_p5sched<const S16: usize, const NN: usi
             stride = const S16 * NN * core::mem::size_of::<F128>(),
             hint = const H,
             ord = const ORD,
-            in("rdi") ptr,
+            in("rdi") src,
+            in("r8") dst,
             in("rsi") prepared,
             in("rdx") vector_bytes,
             in("rcx") prefetch,
@@ -6700,17 +6641,23 @@ pub(crate) struct PreparedFour {
     prefetch_lines: usize,
 }
 
+impl PreparedFour {
+    #[inline(always)]
+    pub(crate) fn pair(&self, idx: usize) -> [F128; 2] {
+        self.pairs[idx]
+    }
+}
+
 #[target_feature(enable = "avx512f,vpclmulqdq")]
 pub(crate) unsafe fn prepare_four(t: &[F128; 15]) -> Option<PreparedFour> {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_TWIDDLE_PREP").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     if *OFF {
         return None;
     }
     if mul_diet_disabled() {
         return None;
     }
-    static ZERO_CHAIN:std::sync::LazyLock<bool>=std::sync::LazyLock::new(||std::env::var_os("FLOCK_NO_NTT_ZERO_CHAIN").is_none());
+    static ZERO_CHAIN: crate::KFlag = crate::KFlag(true);
     static PREFETCH_LINES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("FLOCK_NTT_PREFETCH_LINES")
             .ok().and_then(|s| s.parse().ok())
@@ -9488,7 +9435,7 @@ fn zero_chain_twiddles(t:&[F128;15])->bool {
 #[cfg(target_feature = "avx512bw")]
 #[inline(always)]
 fn o31b_zero_chain_p5sched_enabled() -> bool {
-    false
+    true
 }
 
 // The checked zero path has fifteen identity butterflies. Retaining those
@@ -9972,17 +9919,7 @@ mod o33a_raw7 {
     /// `i`-outer page-coherent scatter, shared `raw7_tail4_fold`, hoisted `v2_sweep1_s2048_range`.
     #[inline(always)]
     pub(crate) fn o33a_raw7_hot_gather_enabled() -> bool {
-        use core::sync::atomic::{AtomicU8, Ordering};
-        static CACHE: AtomicU8 = AtomicU8::new(0);
-        #[cold]
-        #[inline(never)]
-        fn init() -> bool {
-            let on = std::env::var_os("FLOCK_NO_O33A_RAW7_HOT_GATHER").is_none();
-            CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-            on
-        }
-        let v = CACHE.load(Ordering::Relaxed);
-        if v != 0 { v == 2 } else { init() }
+        true
     }
 
     #[inline(never)]
@@ -10016,6 +9953,26 @@ mod o33a_raw7 {
                 }
             }
         }
+        /// Like `fold_and_scatter`, but writes a zero-extended 64-byte ZMM at
+        /// lanes 56..60 (`[val_56, 0, 0, 0]`) so reused out-of-place scratch
+        /// blocks satisfy Sweep 3's zero lanes 57..59 precondition on odd rows
+        /// in a single vector store with zero extra instructions.
+        #[inline(always)]
+        pub(crate) unsafe fn fold_and_scatter_zero57(&mut self, ptr: *mut F128, rs: [usize; 4], stride: usize, p: &PreparedFour) {
+            use core::arch::x86_64::*;
+            let tail = self.0.as_mut_ptr().cast::<F128>();
+            unsafe {
+                raw7_tail4_fold(tail, p);
+                for i in 0..16 {
+                    let row = ptr.add(i * stride * 64 + 56);
+                    for (j, &r) in rs.iter().enumerate() {
+                        let v128 = _mm_loadu_si128(tail.add(i * 4 + j).cast());
+                        let v512 = _mm512_zextsi128_si512(v128);
+                        _mm512_storeu_si512(row.add(r * 64).cast(), v512);
+                    }
+                }
+            }
+        }
     }
 
     #[cold]
@@ -10023,6 +9980,13 @@ mod o33a_raw7 {
     #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
     unsafe fn butterfly_four_h0_tail<const S16: usize, const ORD: u8>(ptr: *mut F128, p: &PreparedFour, lanes: usize) {
         unsafe { butterfly_four_fixed_registers::<S16, 64, 0, ORD>(ptr, p, lanes * 16, ptr) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn butterfly_four_h0_tail_oop<const S16: usize, const ORD: u8>(src: *const F128, dst: *mut F128, p: &PreparedFour, lanes: usize) {
+        unsafe { butterfly_four_fixed_registers_p5sched::<S16, 64, 0, ORD>(src, dst, p, lanes * 16, src) };
     }
 
     #[cfg(test)]
@@ -10069,7 +10033,7 @@ mod o33a_raw7 {
                     let pf_lead = if H == 0 { 0 } else if r == 7 { lead.min(8) } else { lead };
                     let pf_ptr = if H == 0 { ptr } else { ptr.add(r * 64 + pf_lead) };
                     if p5 {
-                        butterfly_four_fixed_registers_p5sched::<8, 64, H, ORD>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
+                        butterfly_four_fixed_registers_p5sched::<8, 64, H, ORD>(ptr.add(r * 64), ptr.add(r * 64), p, lanes * 16, pf_ptr);
                     } else {
                         butterfly_four_fixed_registers_legacy::<8, 64, H, ORD>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
                     }
@@ -10078,6 +10042,108 @@ mod o33a_raw7 {
             }
             tail.fold_and_scatter(ptr, [1, 3, 5, 7], 8, p);
         }
+    }
+
+    /// Out-of-place `rows_raw7_s8`: reads 128-row block from `src` (never
+    /// dirtying `src`), writes layers 13..17 output into `dst` (`ring_blk` or
+    /// `sync_blk`) with odd-row lanes 57..59 zeroed for Sweep 3.
+    pub(crate) unsafe fn rows_raw7_s8_oop(src: *const F128, dst: *mut F128, t: &[F128; 15], hint: u8) -> bool {
+        if !super::super::super::ntt_shaped_enabled() || !o30b_f4_p5sched_enabled() {
+            return false;
+        }
+        let Some(p) = (unsafe { prepare_four(t) }) else { return false; };
+        let ordered = super::super::super::ntt_alias_load_order_enabled();
+        unsafe {
+            match (hint, ordered) {
+                (0, false) => rows_raw7_s8_oop_impl::<0, 0>(src, dst, &p),
+                (0, true) => rows_raw7_s8_oop_impl::<0, 1>(src, dst, &p),
+                (1, false) => rows_raw7_s8_oop_impl::<1, 0>(src, dst, &p),
+                (1, true) => rows_raw7_s8_oop_impl::<3, 1>(src, dst, &p),
+                (_, false) => rows_raw7_s8_oop_impl::<2, 0>(src, dst, &p),
+                (_, true) => rows_raw7_s8_oop_impl::<2, 1>(src, dst, &p),
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn rows_raw7_s8_oop_impl<const H: u8, const ORD: u8>(src: *const F128, dst: *mut F128, p: &PreparedFour) {
+        let mut tail = Raw7Field56Tail::uninit();
+        let lead = (p.prefetch_lines * 4).min(64);
+        unsafe {
+            for r in 0..8 {
+                let odd = r & 1 == 1;
+                let lanes = if odd { 56 } else { 64 };
+                let pf_lead = if H == 0 { 0 } else if r == 7 { lead.min(8) } else { lead };
+                let pf_ptr = if H == 0 { src } else { src.add(r * 64 + pf_lead) };
+                butterfly_four_fixed_registers_p5sched::<8, 64, H, ORD>(
+                    src.add(r * 64),
+                    dst.add(r * 64),
+                    p,
+                    lanes * 16,
+                    pf_ptr,
+                );
+                if odd {
+                    tail.gather_col(r >> 1, src, r, 8);
+                }
+            }
+            tail.fold_and_scatter_zero57(dst, [1, 3, 5, 7], 8, p);
+        }
+    }
+
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+    unsafe fn v2_sweep1_s128_oop_impl<const H: u8>(
+        src: *const F128, dst: *mut F128, r0: usize, r1: usize, sixteenth: usize, odd_tail: usize, raw7: bool, p: &PreparedFour,
+    ) {
+        let lead = (p.prefetch_lines * 4).min(64);
+        let (mut tail, mut pending, mut n_pending) = (Raw7Field56Tail::uninit(), [0usize; 4], 0usize);
+        unsafe {
+            for r in r0..r1 {
+                let odd = r & 1 == 1;
+                let packed = raw7 && odd;
+                let lanes = if packed { 56 } else if odd { 64 - odd_tail } else { 64 };
+                let last = r + 1 >= sixteenth;
+                if H != 0 && last && !packed {
+                    butterfly_four_h0_tail_oop::<128, 1>(src.add(r * 64), dst.add(r * 64), p, lanes);
+                } else {
+                    let pf_ptr = if H == 0 { src } else if last { src.add(r * 64 + lead.min(8)) } else { src.add(r * 64 + lead) };
+                    butterfly_four_fixed_registers_p5sched::<128, 64, H, 1>(src.add(r * 64), dst.add(r * 64), p, lanes * 16, pf_ptr);
+                }
+                if packed {
+                    pending[n_pending] = r;
+                    tail.gather_col(n_pending, src, r, 128);
+                    n_pending += 1;
+                    if n_pending == 4 {
+                        n_pending = 0;
+                        tail.fold_and_scatter_zero57(dst, pending, 128, p);
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(n_pending, 0);
+    }
+
+    /// Out-of-place Sweep 1 (`S16 = 128`, natural order): reads cleanly from
+    /// layer-9 `src` (never dirtying the 1 GiB codeword) and writes layers
+    /// 9..13 output into L2/L3-hot `dst` with `raw7` field-56 packing.
+    pub(crate) unsafe fn v2_sweep1_s128_oop_range(
+        src: *const F128, dst: *mut F128, r0: usize, r1: usize, sixteenth: usize, odd_tail: usize, hint: u8, raw7: bool, p: &PreparedFour,
+    ) -> bool {
+        if !o33a_raw7_hot_gather_enabled() || !super::super::super::ntt_shaped_enabled()
+            || !super::super::super::ntt_alias_load_order_enabled() || !o30b_f4_p5sched_enabled() {
+            return false;
+        }
+        unsafe {
+            match hint {
+                0 => v2_sweep1_s128_oop_impl::<0>(src, dst, r0, r1, sixteenth, odd_tail, raw7, p),
+                1 | 3 => v2_sweep1_s128_oop_impl::<3>(src, dst, r0, r1, sixteenth, odd_tail, raw7, p),
+                2 => v2_sweep1_s128_oop_impl::<2>(src, dst, r0, r1, sixteenth, odd_tail, raw7, p),
+                _ => v2_sweep1_s128_oop_impl::<4>(src, dst, r0, r1, sixteenth, odd_tail, raw7, p),
+            }
+        }
+        true
     }
 
     #[inline(never)]
@@ -10097,7 +10163,7 @@ mod o33a_raw7 {
                     butterfly_four_h0_tail::<2048, 1>(ptr.add(r * 64), p, lanes);
                 } else {
                     let pf_ptr = if H == 0 { ptr } else if last { ptr.add(r * 64 + lead.min(8)) } else { ptr.add(r * 64 + lead) };
-                    butterfly_four_fixed_registers_p5sched::<2048, 64, H, 1>(ptr.add(r * 64), p, lanes * 16, pf_ptr);
+                    butterfly_four_fixed_registers_p5sched::<2048, 64, H, 1>(ptr.add(r * 64), ptr.add(r * 64), p, lanes * 16, pf_ptr);
                 }
                 if packed {
                     pending[n_pending] = r;
@@ -10130,10 +10196,206 @@ mod o33a_raw7 {
 }
 #[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
 pub(crate) use o33a_raw7::{
-    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, raw7_pack4_field56, rows_raw7_s8, v2_sweep1_s2048_range,
+    Raw7Field56Tail, o33a_raw7_hot_gather_enabled, raw7_pack4_field56, rows_raw7_s8,
+    rows_raw7_s8_oop, v2_sweep1_s128_oop_range, v2_sweep1_s2048_range,
 };
 #[cfg(all(test, target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
 pub(crate) use o33a_raw7::RAW7_PACK_HITS;
+
+/// Pruned-cone linear combination over a `sub_rows × 64` layer-checkpoint
+/// sub-group: computes `k` aligned `block_rows × 64` blocks at layer
+/// `log_d - log2(block_rows)` in ONE sequential streaming pass over `sub_data`,
+/// using 2-accumulator DIET (`t, t·x^64`) deferred reduction (`4 vpclmulqdq +
+/// 2 vpternlogq` per 64 bytes, single `fold_x64` reduction per output ZMM).
+///
+/// # Safety
+/// Requires `avx512f`, `avx512bw`, `vpclmulqdq`. `sub_data.len() == m_chunks *
+/// block_rows * 64`, each `weights[j]` has length `m_chunks` with
+/// `weights[j][0] == F128::ONE`, and each `out[j]` has length `block_rows * 64`.
+#[cfg(all(target_feature = "avx512f", target_feature = "avx512bw", target_feature = "vpclmulqdq"))]
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+pub(crate) unsafe fn pruned_cone_accum_x64_multi(
+    sub_data: &[F128],
+    block_rows: usize,
+    weights: &[&[F128]],
+    weights_x64: &[&[F128]],
+    outs: &mut [&mut [F128]],
+    odd_zero_tail: bool,
+) {
+    use core::arch::x86_64::*;
+    let k = weights.len();
+    debug_assert_eq!(k, weights_x64.len());
+    debug_assert_eq!(k, outs.len());
+    if k == 0 {
+        return;
+    }
+    let m_chunks = weights[0].len();
+    debug_assert!(m_chunks >= 1);
+    debug_assert_eq!(sub_data.len(), m_chunks * block_rows * 64);
+    let vecs_per_block = block_rows * 16;
+    let zero = _mm512_setzero_si512();
+    let poly = _mm512_set_epi64(0, 0x87, 0, 0x87, 0, 0x87, 0, 0x87);
+
+    // Fast path for the ~80% single-block case: stack-resident 32 KiB
+    // accumulators for block_rows == 16, zero heap allocation.
+    if k == 1 && block_rows == 16 {
+        let mut acc_lo = [zero; 256];
+        let mut acc_hi = [zero; 256];
+        let base = sub_data.as_ptr();
+        // m = 0 has weight 1: direct load into acc_lo.
+        unsafe {
+            for r in 0..16 {
+                let rp = base.add(r * 64);
+                let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+                let off = r * 16;
+                for v in 0..lim {
+                    acc_lo[off + v] = _mm512_loadu_si512(rp.add(v * 4).cast());
+                }
+            }
+            let w0 = weights[0];
+            let wx0 = weights_x64[0];
+            for m in 1..m_chunks {
+                let c = _mm512_broadcast_i32x4(_mm_loadu_si128(w0.as_ptr().add(m).cast()));
+                let cx = _mm512_broadcast_i32x4(_mm_loadu_si128(wx0.as_ptr().add(m).cast()));
+                let chunk_ptr = base.add(m * 16 * 64);
+                let pf_chunk = if m + 1 < m_chunks { base.add((m + 1) * 16 * 64) } else { chunk_ptr };
+                for r in 0..16 {
+                    let rp = chunk_ptr.add(r * 64);
+                    let pfp = pf_chunk.add(r * 64).cast::<i8>();
+                    let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+                    let off = r * 16;
+                    let mut v = 0;
+                    while v + 4 <= lim {
+                        _mm_prefetch::<_MM_HINT_T0>(pfp.add(v * 64));
+                        _mm_prefetch::<_MM_HINT_T0>(pfp.add((v + 1) * 64));
+                        _mm_prefetch::<_MM_HINT_T0>(pfp.add((v + 2) * 64));
+                        _mm_prefetch::<_MM_HINT_T0>(pfp.add((v + 3) * 64));
+                        for dv in 0..4 {
+                            let idx = off + v + dv;
+                            let a = _mm512_loadu_si512(rp.add((v + dv) * 4).cast());
+                            let p0 = _mm512_clmulepi64_epi128::<0x00>(a, c);
+                            let p1 = _mm512_clmulepi64_epi128::<0x01>(a, cx);
+                            let p2 = _mm512_clmulepi64_epi128::<0x10>(a, c);
+                            let p3 = _mm512_clmulepi64_epi128::<0x11>(a, cx);
+                            acc_lo[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_lo[idx], p0, p1);
+                            acc_hi[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_hi[idx], p2, p3);
+                        }
+                        v += 4;
+                    }
+                    while v < lim {
+                        let idx = off + v;
+                        let a = _mm512_loadu_si512(rp.add(v * 4).cast());
+                        let p0 = _mm512_clmulepi64_epi128::<0x00>(a, c);
+                        let p1 = _mm512_clmulepi64_epi128::<0x01>(a, cx);
+                        let p2 = _mm512_clmulepi64_epi128::<0x10>(a, c);
+                        let p3 = _mm512_clmulepi64_epi128::<0x11>(a, cx);
+                        acc_lo[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_lo[idx], p0, p1);
+                        acc_hi[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_hi[idx], p2, p3);
+                        v += 1;
+                    }
+                }
+            }
+            let dst = outs[0].as_mut_ptr();
+            for r in 0..16 {
+                let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+                let off = r * 16;
+                for v in 0..lim {
+                    let lo = acc_lo[off + v];
+                    let hi = acc_hi[off + v];
+                    let red = _mm512_ternarylogic_epi64::<0x96>(
+                        lo,
+                        _mm512_bslli_epi128::<8>(hi),
+                        _mm512_clmulepi64_epi128::<0x01>(hi, poly),
+                    );
+                    _mm512_storeu_si512(dst.add(r * 64 + v * 4).cast(), red);
+                }
+                if lim < 16 {
+                    _mm512_storeu_si512(dst.add(r * 64 + 60).cast(), zero);
+                }
+            }
+        }
+        return;
+    }
+
+    // General multi-block (k >= 2 or arbitrary block_rows): single DRAM stream
+    // over `sub_data` shared across all `k` target blocks in this sub-group.
+    let mut acc_lo = vec![zero; k * vecs_per_block];
+    let mut acc_hi = vec![zero; k * vecs_per_block];
+    let base = sub_data.as_ptr();
+    unsafe {
+        for r in 0..block_rows {
+            let rp = base.add(r * 64);
+            let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+            for v in 0..lim {
+                let a = _mm512_loadu_si512(rp.add(v * 4).cast());
+                for j in 0..k {
+                    acc_lo[j * vecs_per_block + r * 16 + v] = a;
+                }
+            }
+        }
+        for m in 1..m_chunks {
+            let chunk_ptr = base.add(m * block_rows * 64);
+            let pf_chunk = if m + 1 < m_chunks { base.add((m + 1) * block_rows * 64) } else { chunk_ptr };
+            let mut cs = [zero; 8];
+            let mut cxs = [zero; 8];
+            if k <= 8 {
+                for j in 0..k {
+                    cs[j] = _mm512_broadcast_i32x4(_mm_loadu_si128(weights[j].as_ptr().add(m).cast()));
+                    cxs[j] = _mm512_broadcast_i32x4(_mm_loadu_si128(weights_x64[j].as_ptr().add(m).cast()));
+                }
+            }
+            for r in 0..block_rows {
+                let rp = chunk_ptr.add(r * 64);
+                let pfp = pf_chunk.add(r * 64).cast::<i8>();
+                let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+                for v in 0..lim {
+                    if v & 3 == 0 {
+                        _mm_prefetch::<_MM_HINT_T0>(pfp.add(v * 64));
+                    }
+                    let a = _mm512_loadu_si512(rp.add(v * 4).cast());
+                    for j in 0..k {
+                        let (c, cx) = if k <= 8 {
+                            (cs[j], cxs[j])
+                        } else {
+                            (
+                                _mm512_broadcast_i32x4(_mm_loadu_si128(weights[j].as_ptr().add(m).cast())),
+                                _mm512_broadcast_i32x4(_mm_loadu_si128(weights_x64[j].as_ptr().add(m).cast())),
+                            )
+                        };
+                        let idx = j * vecs_per_block + r * 16 + v;
+                        let p0 = _mm512_clmulepi64_epi128::<0x00>(a, c);
+                        let p1 = _mm512_clmulepi64_epi128::<0x01>(a, cx);
+                        let p2 = _mm512_clmulepi64_epi128::<0x10>(a, c);
+                        let p3 = _mm512_clmulepi64_epi128::<0x11>(a, cx);
+                        acc_lo[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_lo[idx], p0, p1);
+                        acc_hi[idx] = _mm512_ternarylogic_epi64::<0x96>(acc_hi[idx], p2, p3);
+                    }
+                }
+            }
+        }
+        for j in 0..k {
+            let dst = outs[j].as_mut_ptr();
+            let base_j = j * vecs_per_block;
+            for r in 0..block_rows {
+                let lim = if odd_zero_tail && (r & 1 == 1) { 15 } else { 16 };
+                for v in 0..lim {
+                    let idx = base_j + r * 16 + v;
+                    let lo = acc_lo[idx];
+                    let hi = acc_hi[idx];
+                    let red = _mm512_ternarylogic_epi64::<0x96>(
+                        lo,
+                        _mm512_bslli_epi128::<8>(hi),
+                        _mm512_clmulepi64_epi128::<0x01>(hi, poly),
+                    );
+                    _mm512_storeu_si512(dst.add(r * 64 + v * 4).cast(), red);
+                }
+                if lim < 16 {
+                    _mm512_storeu_si512(dst.add(r * 64 + 60).cast(), zero);
+                }
+            }
+        }
+    }
+}
 
 
 #[cfg(all(
@@ -10166,6 +10428,7 @@ mod o30b_f4_p5sched_tests {
                 let vbytes = $lanes * core::mem::size_of::<F128>();
                 unsafe {
                     butterfly_four_fixed_registers_p5sched::<$s16, $nn, $h, $ord>(
+                        got.as_mut_ptr(),
                         got.as_mut_ptr(),
                         &prep,
                         vbytes,
