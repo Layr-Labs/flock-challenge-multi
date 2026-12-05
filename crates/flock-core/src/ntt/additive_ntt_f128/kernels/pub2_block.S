@@ -174,30 +174,23 @@ flock_seed_top_publish2_block_aligned:
 // Slice O31c (`FLOCK_NO_O31C_PUB2_BLOCK_P5SCHED=1`): 2x-interleaved Golden Cove
 // zero-P5-leak schedule + 2x4 spread prefetches behind demand loads
 // (`48.09 -> 44.09` compute cyc -8.32%, `4 -> 0` RS Port-5 leaks, 0 spills).
-.p2align 6
-.globl flock_seed_top_publish2_block_aligned_p5sched
-.hidden flock_seed_top_publish2_block_aligned_p5sched
-.type flock_seed_top_publish2_block_aligned_p5sched,@function
-flock_seed_top_publish2_block_aligned_p5sched:
+// Parameterized for both page-blocked (`natural=0`, row stride 0x20000) and
+// production natural row order (`natural=1`, row stride 0x200000, continuous
+// cross-quad prefetching across all 16 quads).
+.macro pub2_p5sched_body pfx, natural, s1, s2, s3
     mov     eax, 0x87
     vmovq   xmm6, rax
     vshufi32x4 zmm6, zmm6, zmm6, 0
     movzx   r9d, cl
     and     r9d, -8
     shl     r9d, 4
+.if \natural == 0
     mov     r10, 0x80000
     mov     r11, 0x1E80000
+.endif
     xor     r8d, r8d
 
-.p2align 5
-.Lpub2p5_quad_loop:
-    vbroadcasti32x4 zmm0, [rsi + 0x00]
-    vbroadcasti32x4 zmm1, [rsi + 0x10]
-    vbroadcasti32x4 zmm2, [rsi + 0x20]
-    vbroadcasti32x4 zmm3, [rsi + 0x30]
-    vbroadcasti32x4 zmm4, [rsi + 0x40]
-    vbroadcasti32x4 zmm5, [rsi + 0x50]
-
+.if \natural == 1
     prefetcht0 [rdi + 0x0000]
     prefetcht0 [rdi + 0x4000]
     prefetcht0 [rdi + 0x8000]
@@ -206,10 +199,31 @@ flock_seed_top_publish2_block_aligned_p5sched:
     prefetcht0 [rdi + 0x4040]
     prefetcht0 [rdi + 0x8040]
     prefetcht0 [rdi + 0xC040]
+.endif
+
+.p2align 5
+.L\pfx\()_quad_loop:
+    vbroadcasti32x4 zmm0, [rsi + 0x00]
+    vbroadcasti32x4 zmm1, [rsi + 0x10]
+    vbroadcasti32x4 zmm2, [rsi + 0x20]
+    vbroadcasti32x4 zmm3, [rsi + 0x30]
+    vbroadcasti32x4 zmm4, [rsi + 0x40]
+    vbroadcasti32x4 zmm5, [rsi + 0x50]
+
+.if \natural == 0
+    prefetcht0 [rdi + 0x0000]
+    prefetcht0 [rdi + 0x4000]
+    prefetcht0 [rdi + 0x8000]
+    prefetcht0 [rdi + 0xC000]
+    prefetcht0 [rdi + 0x0040]
+    prefetcht0 [rdi + 0x4040]
+    prefetcht0 [rdi + 0x8040]
+    prefetcht0 [rdi + 0xC040]
+.endif
     xor     eax, eax
 
 .p2align 5
-.Lpub2p5_lane8_loop:
+.L\pfx\()_lane8_loop:
     // Demand loads first (no 8-prefetch burst in front of c0/d0/c1/d1).
     vmovdqu64   zmm9,  [rdi + rax + 0x8000]
     vmovdqu64   zmm10, [rdi + rax + 0xC000]
@@ -228,12 +242,22 @@ flock_seed_top_publish2_block_aligned_p5sched:
     vpclmulqdq  zmm8,  zmm10, zmm1, 0x11
     vpxorq      zmm11, zmm11, zmm15
     cmp         rax, 768
-    ja          .Lpub2p5_no_pf1
+    ja          .L\pfx\()_pf1_hi
     prefetcht0  [rdi + rax + 0x0080]
     prefetcht0  [rdi + rax + 0x4080]
     prefetcht0  [rdi + rax + 0x8080]
     prefetcht0  [rdi + rax + 0xC080]
-.Lpub2p5_no_pf1:
+    jmp         .L\pfx\()_no_pf1
+.L\pfx\()_pf1_hi:
+.if \natural == 1
+    cmp         r8d, 15
+    jae         .L\pfx\()_no_pf1
+    prefetcht0  [rdi + 0x0400]
+    prefetcht0  [rdi + 0x4400]
+    prefetcht0  [rdi + 0x8400]
+    prefetcht0  [rdi + 0xC400]
+.endif
+.L\pfx\()_no_pf1:
     vpclmulqdq  zmm28, zmm17, zmm0, 0x00
     vpclmulqdq  zmm14, zmm17, zmm1, 0x01
     vpternlogq  zmm13, zmm16, [rdi + rax + 0x4000], 0x96
@@ -257,12 +281,22 @@ flock_seed_top_publish2_block_aligned_p5sched:
     vpclmulqdq  zmm30, zmm30, zmm6, 0x01
     vpxorq      zmm17, zmm17, zmm28
     cmp         rax, 768
-    ja          .Lpub2p5_no_pf2
+    ja          .L\pfx\()_pf2_hi
     prefetcht0  [rdi + rax + 0x00C0]
     prefetcht0  [rdi + rax + 0x40C0]
     prefetcht0  [rdi + rax + 0x80C0]
     prefetcht0  [rdi + rax + 0xC0C0]
-.Lpub2p5_no_pf2:
+    jmp         .L\pfx\()_no_pf2
+.L\pfx\()_pf2_hi:
+.if \natural == 1
+    cmp         r8d, 15
+    jae         .L\pfx\()_no_pf2
+    prefetcht0  [rdi + 0x0440]
+    prefetcht0  [rdi + 0x4440]
+    prefetcht0  [rdi + 0x8440]
+    prefetcht0  [rdi + 0xC440]
+.endif
+.L\pfx\()_no_pf2:
     // Layer 1: interleave step 0 (zmm20..23) and step 1 (zmm24..27) butterflies.
     vpclmulqdq  zmm20, zmm13, zmm2, 0x00
     vpclmulqdq  zmm14, zmm13, zmm3, 0x01
@@ -309,62 +343,96 @@ flock_seed_top_publish2_block_aligned_p5sched:
 
     vmovntdq [rdx + rax + 0x00000], zmm20
     vmovntdq [rdx + rax + 0x00040], zmm24
-    vmovntdq [rdx + rax + 0x20000], zmm21
-    vmovntdq [rdx + rax + 0x20040], zmm25
-    vmovntdq [rdx + rax + 0x40000], zmm22
-    vmovntdq [rdx + rax + 0x40040], zmm26
-    vmovntdq [rdx + rax + 0x60000], zmm23
-    vmovntdq [rdx + rax + 0x60040], zmm27
+    vmovntdq [rdx + rax + \s1],     zmm21
+    vmovntdq [rdx + rax + \s1 + 0x40], zmm25
+    vmovntdq [rdx + rax + \s2],     zmm22
+    vmovntdq [rdx + rax + \s2 + 0x40], zmm26
+    vmovntdq [rdx + rax + \s3],     zmm23
+    vmovntdq [rdx + rax + \s3 + 0x40], zmm27
 
     add     rax, 128
     cmp     rax, r9
-    jb      .Lpub2p5_lane8_loop
+    jb      .L\pfx\()_lane8_loop
 
     cmp     rax, 1024
-    je      .Lpub2p5_next_quad
+    je      .L\pfx\()_next_quad
 
     // lanes == 60: 4-lane tail at offset 896 (0x380); preserve zmm6 (0x87 poly) via zmm30.
+.if \natural == 1
+    cmp     r8d, 15
+    jae     .L\pfx\()_tail_nopf
+    prefetcht0 [rdi + 0x0400]
+    prefetcht0 [rdi + 0x4400]
+    prefetcht0 [rdi + 0x8400]
+    prefetcht0 [rdi + 0xC400]
+    prefetcht0 [rdi + 0x0440]
+    prefetcht0 [rdi + 0x4440]
+    prefetcht0 [rdi + 0x8440]
+    prefetcht0 [rdi + 0xC440]
+.L\pfx\()_tail_nopf:
+.endif
     vmovdqa64 zmm30, zmm6
     pub2_step4 0x00, zmm20, zmm21, zmm22, zmm23
     vmovdqa64 zmm6, zmm30
     vmovntdq [rdx + rax + 0x00000], zmm20
-    vmovntdq [rdx + rax + 0x20000], zmm21
-    vmovntdq [rdx + rax + 0x40000], zmm22
-    vmovntdq [rdx + rax + 0x60000], zmm23
+    vmovntdq [rdx + rax + \s1],     zmm21
+    vmovntdq [rdx + rax + \s2],     zmm22
+    vmovntdq [rdx + rax + \s3],     zmm23
 
     test    ecx, 0x10000
-    jnz     .Lpub2p5_check_poison
+    jnz     .L\pfx\()_check_poison
     vpxord  zmm20, zmm20, zmm20
-    vmovntdq [rdx + 0x003C0], zmm20
-    vmovntdq [rdx + 0x203C0], zmm20
-    vmovntdq [rdx + 0x403C0], zmm20
-    vmovntdq [rdx + 0x603C0], zmm20
-    jmp     .Lpub2p5_next_quad
+    vmovntdq [rdx + 0x003C0],      zmm20
+    vmovntdq [rdx + \s1 + 0x3C0],  zmm20
+    vmovntdq [rdx + \s2 + 0x3C0],  zmm20
+    vmovntdq [rdx + \s3 + 0x3C0],  zmm20
+    jmp     .L\pfx\()_next_quad
 
-.Lpub2p5_check_poison:
+.L\pfx\()_check_poison:
     test    ecx, 0x20000
-    jz      .Lpub2p5_next_quad
+    jz      .L\pfx\()_next_quad
     vpternlogd zmm20, zmm20, zmm20, 0xFF
-    vmovntdq [rdx + 0x003C0], zmm20
-    vmovntdq [rdx + 0x203C0], zmm20
-    vmovntdq [rdx + 0x403C0], zmm20
-    vmovntdq [rdx + 0x603C0], zmm20
+    vmovntdq [rdx + 0x003C0],      zmm20
+    vmovntdq [rdx + \s1 + 0x3C0],  zmm20
+    vmovntdq [rdx + \s2 + 0x3C0],  zmm20
+    vmovntdq [rdx + \s3 + 0x3C0],  zmm20
 
-.Lpub2p5_next_quad:
+.L\pfx\()_next_quad:
     add     rdi, 0x400
     add     rsi, 96
+.if \natural == 0
     mov     eax, r8d
     and     eax, 3
     cmp     eax, 3
     mov     rax, r10
     cmove   rax, r11
     add     rdx, rax
+.else
+    add     rdx, 0x800000
+.endif
     inc     r8d
     cmp     r8d, 16
-    jb      .Lpub2p5_quad_loop
+    jb      .L\pfx\()_quad_loop
 
     vzeroupper
     ret
+.endm
+
+.p2align 6
+.globl flock_seed_top_publish2_block_aligned_p5sched
+.hidden flock_seed_top_publish2_block_aligned_p5sched
+.type flock_seed_top_publish2_block_aligned_p5sched,@function
+flock_seed_top_publish2_block_aligned_p5sched:
+    pub2_p5sched_body pub2p5, 0, 0x20000, 0x40000, 0x60000
 .size flock_seed_top_publish2_block_aligned_p5sched, .-flock_seed_top_publish2_block_aligned_p5sched
 
+.p2align 6
+.globl flock_seed_top_publish2_block_natural_p5sched
+.hidden flock_seed_top_publish2_block_natural_p5sched
+.type flock_seed_top_publish2_block_natural_p5sched,@function
+flock_seed_top_publish2_block_natural_p5sched:
+    pub2_p5sched_body pub2nat, 1, 0x200000, 0x400000, 0x600000
+.size flock_seed_top_publish2_block_natural_p5sched, .-flock_seed_top_publish2_block_natural_p5sched
+
+.purgem pub2_p5sched_body
 .purgem pub2_step4
