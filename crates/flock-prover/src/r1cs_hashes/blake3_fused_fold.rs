@@ -243,15 +243,13 @@ impl FoldW16 {
 
 #[inline(always)]
 fn fused_fold_nospill_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED_FOLD_NOSPILL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 #[inline(always)]
 fn fused_fold_lowspill_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_FUSED_FOLD_LOWSPILL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
