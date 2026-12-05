@@ -534,8 +534,7 @@ fn select_deep_split_depth(requested: Option<usize>) -> usize {
 /// restores the strict producer/consumer roles.
 #[cfg(target_os = "linux")]
 fn deep_share_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_DEEP_SHARE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -545,8 +544,7 @@ fn deep_share_enabled() -> bool {
 /// ranked VM). `FLOCK_NO_NTT_MERGED_PASS=1` restores the two broadcasts.
 #[cfg(target_os = "linux")]
 fn merged_pass_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_MERGED_PASS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -824,9 +822,7 @@ fn deep_pf_hint() -> u8 {
 /// sweeps (see the `ord` comment in `butterfly_four_fixed_registers`).
 /// `FLOCK_NO_NTT_ALIAS_LOAD_ORDER=1` restores the original order. Read once.
 pub(crate) fn ntt_alias_load_order_enabled() -> bool {
-    static V: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ALIAS_LOAD_ORDER").is_none()
-    });
+    static V: crate::KFlag = crate::KFlag(true);
     *V
 }
 
@@ -872,8 +868,7 @@ fn ntt_shaped_enabled() -> bool {
     if NTT_SHAPED_TEST_OFF.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_SHAPED").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1039,13 +1034,11 @@ fn page_blocked_disabled() -> bool {
 /// `FLOCK_NO_NTT_RAW7_SWEEP=1` keeps the raw-seven pack to the deep
 /// per-block pass (no pack in deep sweep 1 or the seed+top fold).
 fn raw7_sweep_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_SWEEP").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 fn ntt_raw7_pack_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RAW7_PACK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1499,9 +1492,7 @@ fn st_fmp_bufs() -> usize {
     target_feature = "vpclmulqdq"
 ))]
 fn st_fmp_balanced_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_FMP_BALANCED").is_none()
-    });
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -1664,19 +1655,16 @@ pub struct WitnessSeedTarget {
 }
 
 pub fn st2_half_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_HALF").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 pub fn st2_ztail_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_ZTAIL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 fn st2_ztail_poison() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ST2_ZTAIL_POISON").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -1883,9 +1871,7 @@ fn st_fmp_run_claimed(
     assert!((2..=ST_FMP_CAP).contains(&nbuf));
     assert!(produce.is_none() || (n_tasks == 2048 && row_len == 64));
     let balanced = balanced && produce.is_some() && nbuf == ST_FMP_BALANCED_BUFS;
-    static ASSIST: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_LD_FOLD_ASSIST").is_none()
-    });
+    static ASSIST: crate::KFlag = crate::KFlag(true);
     let assist = assist.filter(|_| balanced && *ASSIST);
     // F-announced groups (balanced hand-off only, default on): the F
     // sibling claims and announces the next group the moment its own task is
@@ -1900,9 +1886,7 @@ fn st_fmp_run_claimed(
     // published exactly once by the same closures on the same staging slot.
     // `FLOCK_NO_NTT_ST_FMP_FANN=1` restores the M+P-announced schedule in
     // the same binary.
-    static FANN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_FMP_FANN").is_none()
-    });
+    static FANN: crate::KFlag = crate::KFlag(true);
     let fann = balanced && *FANN;
     let assist_first = fann;
     let half = half.filter(|_| fann && assist.is_some() && st2_half_enabled());
@@ -1928,9 +1912,7 @@ fn st_fmp_run_claimed(
     });
     let slot_pad = *SLOT_PAD_LINES * (64 / core::mem::size_of::<F128>());
     let stride = 512 * row_len + slot_pad;
-    static HUGE_STAGE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_NTT_ST_HUGE_STAGE").is_none()
-    });
+    static HUGE_STAGE: crate::KFlag = crate::KFlag(true);
     static STAGE_ALIGN_LOG: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
         std::env::var("FLOCK_NTT_ST_STAGE_ALIGN_LOG")
             .ok().and_then(|s| s.parse().ok())
@@ -1943,8 +1925,7 @@ fn st_fmp_run_claimed(
     });
     let huge_stage = produce.is_some() && nbuf == 3 && row_len == 64 && *HUGE_STAGE;
     let states: Vec<StFmpPair> = (0..n_pairs).map(|_| StFmpPair::new()).collect();
-    static HELP: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ST2_HELP").is_none());
+    static HELP: crate::KFlag = crate::KFlag(true);
     let help_on = fann && produce.is_some() && *HELP;
     #[repr(align(64))]
     struct HelpCount(std::sync::atomic::AtomicUsize);
@@ -3933,8 +3914,7 @@ impl AdditiveNttF128 {
     /// worker's cleared env never sets it.
     #[cfg(target_arch = "x86_64")]
     fn scatter_nt_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_SCATTER_NT").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -3942,8 +3922,7 @@ impl AdditiveNttF128 {
     /// order in the same binary (exact same-binary A/B); the ranked worker's
     /// cleared env never sets it.
     fn stage_perm_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_STAGE_PERM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -4185,7 +4164,6 @@ impl AdditiveNttF128 {
     ) {
         #[cfg(all(target_os = "linux", target_feature = "avx512bw"))]
         if ALIGNED_ZMM
-            && blocked
             && stage_perm
             && row_len == 64
             && block_size == (1 << 17)
@@ -4193,8 +4171,13 @@ impl AdditiveNttF128 {
             && kernels::pub2_block_fast_active()
         {
             unsafe {
-                let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
-                kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                if blocked {
+                    let dst0 = base.add(ranked_blocked_row(block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_aligned(region, tw2_block, dst0, lanes2);
+                } else {
+                    let dst0 = base.add((block * (1 << 17) + r) * 64);
+                    kernels::publish2_block_natural(region, tw2_block, dst0, lanes2);
+                }
             }
             return;
         }
@@ -7740,8 +7723,28 @@ impl Seed6Plan {
                         );
                     }
                     let to = |i: usize| dst.add((b * 4 * q + j * q + i * s16 + r) * num_ntts);
+                    let prep = tw.prepared();
                     for p in 0..4 {
                         if hot {
+                            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+                            if let Some(pf) = prep {
+                                let tw_pairs = [
+                                    pf.pair(3 + p),
+                                    pf.pair(7 + 2 * p),
+                                    pf.pair(8 + 2 * p),
+                                ];
+                                kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                                    grp.add(4 * p * nn),
+                                    nn,
+                                    to(4 * p),
+                                    to(4 * p + 1),
+                                    to(4 * p + 2),
+                                    to(4 * p + 3),
+                                    nn,
+                                    &tw_pairs,
+                                );
+                                continue;
+                            }
                             #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
                             kernels::butterfly_fused_2layer_publish_nt_hot::<true>(
                                 grp.add(4 * p * nn),
@@ -7780,14 +7783,12 @@ impl Seed6Plan {
 /// `FLOCK_NO_S6_PUB_FUSE=1` restores the seed6 task's separate staged
 /// fused-four and NT publish passes (exact same-binary A/B).
 fn s6_publish_fuse_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_S6_PUB_FUSE").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
 fn rate_seed_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_NTT_RATE_SEED").is_some());
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -7798,8 +7799,7 @@ fn rate_seed_disabled() -> bool {
 /// `FLOCK_NO_RS_F33=1`: the seed6 deep pass ends with fused-four + fused-two
 /// instead of two fused-three sweeps. Read once per process.
 fn rs_f33_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_F33").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7808,8 +7808,7 @@ fn rs_f33_enabled() -> bool {
 /// the seed of a <= 1 MiB codeword uses regular stores instead of NT.
 /// Read once per process (per commit call, never per row).
 fn lf1_small_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_LF1_SMALL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7829,8 +7828,7 @@ fn lf1_small_ntop() -> usize {
 /// `FLOCK_NO_RS_SEED_SUB=1`: recursive commits whose deep sub-groups hold
 /// whole or half seed blocks keep the separate NT seed pass. Read once.
 fn rs_seed_sub_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_SEED_SUB").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -7849,8 +7847,7 @@ fn rs_seed6_mode() -> (bool, bool) {
 /// default ON (the ranked worker clears its env).
 #[allow(dead_code)] // Retained same-binary rollback selector.
 fn seed_nt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_NT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -11129,6 +11126,101 @@ mod st2_tests {
                     assert_eq!(g_slice, e_slice, "pub2_block mismatch lanes2={lanes2:#x} m={m} q={q}");
                     assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn pub2_block_natural_matches_incumbent() {
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let x64 = F128 { lo: 0, hi: 1 };
+        let poison = F128 {
+            lo: 0x5a5a_5a5a_5a5a_5a5a,
+            hi: 0xa5a5_a5a5_a5a5_a5a5,
+        };
+        const SUB_STRIDE: usize = 1 << 11;
+        const SPAN_ROWS: usize = 64 * SUB_STRIDE + 2;
+        let mut region = vec![F128::ZERO; 64 * 64];
+        for v in &mut region {
+            *v = F128::new(next(), next());
+        }
+        let mut tw2: [[[F128; 2]; 3]; 16] = core::array::from_fn(|m| {
+            let mut mk = |idx: usize| -> F128 {
+                if m == 0 && idx == 0 {
+                    F128::ZERO
+                } else if m == 1 && idx == 1 {
+                    F128::new(next(), 0)
+                } else if m == 2 {
+                    F128::new(next(), 0)
+                } else {
+                    F128::new(next(), next())
+                }
+            };
+            let t0 = mk(0);
+            let t1 = mk(1);
+            let t2 = mk(2);
+            [[t0, t0 * x64], [t1, t1 * x64], [t2, t2 * x64]]
+        });
+        tw2[15][0][0] = F128::new(next() | 1, next() | 1);
+        tw2[15][0][1] = tw2[15][0][0] * x64;
+
+        let mut got_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let mut exp_raw = vec![poison; SPAN_ROWS * 64 + 8];
+        let align64 = |v: &mut Vec<F128>| -> usize {
+            let p = v.as_mut_ptr() as usize;
+            let rem = p % 64;
+            if rem == 0 { 0 } else { (64 - rem) / core::mem::size_of::<F128>() }
+        };
+        let goff = align64(&mut got_raw);
+        let eoff = align64(&mut exp_raw);
+
+        for lanes2 in [
+            64usize,
+            60,
+            60 | kernels::ZT_SKIP,
+            60 | kernels::ZT_SKIP | kernels::ZT_POISON,
+        ] {
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                for lane in 0..64 {
+                    got_raw[goff + row * 64 + lane] = poison;
+                    exp_raw[eoff + row * 64 + lane] = poison;
+                }
+                got_raw[goff + (row + 1) * 64] = poison;
+                exp_raw[eoff + (row + 1) * 64] = poison;
+            }
+            unsafe {
+                let got_dst0 = got_raw.as_mut_ptr().add(goff);
+                let exp_dst0 = exp_raw.as_mut_ptr().add(eoff);
+                kernels::publish2_block_natural(region.as_ptr(), &tw2, got_dst0, lanes2);
+                for (m, tw_pairs) in tw2.iter().enumerate() {
+                    let p = region.as_ptr().add(seed_top_stage_row(4 * m, true) * 64);
+                    let base_row = (4 * m) * SUB_STRIDE;
+                    kernels::butterfly_fused_2layer_publish_nt_hot_prepared::<true>(
+                        p,
+                        16 * 64,
+                        exp_dst0.add(base_row * 64),
+                        exp_dst0.add((base_row + SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 2 * SUB_STRIDE) * 64),
+                        exp_dst0.add((base_row + 3 * SUB_STRIDE) * 64),
+                        lanes2,
+                        tw_pairs,
+                    );
+                }
+                core::arch::x86_64::_mm_sfence();
+            }
+            for k in 0..64usize {
+                let row = k * SUB_STRIDE;
+                let g_slice = &got_raw[goff + row * 64..goff + (row + 1) * 64];
+                let e_slice = &exp_raw[eoff + row * 64..eoff + (row + 1) * 64];
+                assert_eq!(g_slice, e_slice, "pub2_block_natural mismatch lanes2={lanes2:#x} k={k}");
+                assert_eq!(got_raw[goff + (row + 1) * 64], poison, "guard row corrupted");
             }
         }
     }
