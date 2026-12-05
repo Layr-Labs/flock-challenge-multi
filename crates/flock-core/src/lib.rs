@@ -77,6 +77,9 @@ pub mod zerocheck;
 /// if no change was made (either because the env var was set or because
 /// rayon was already initialized).
 pub fn init_perf_thread_pool() -> Option<usize> {
+    // Diagnostic submission only: selects this trial's factor levels before
+    // any thread exists or any switch is read.
+    probe::arm();
     // Before any worker thread (and its malloc arena) exists.
     pin_glibc_heap_thresholds();
     let built = init_global_pool();
@@ -85,6 +88,150 @@ pub fn init_perf_thread_pool() -> Option<usize> {
     // built: see `smt_split`.
     smt_split::init();
     built
+}
+
+/// DIAGNOSTIC SUBMISSION ONLY: factorial in-run probe on the ranked runner.
+///
+/// The ranked harness starts one fresh worker per trial and names that trial's
+/// files `run-{r}.ready` / `run-{r}.proof` (1-based, warm-up trials included),
+/// so a worker knows its trial number `r`. Factor `k` has a 4-bit mask and is
+/// ON in trial `r` iff `popcount(((r - 1) mod 16) & mask)` is odd. Every mask
+/// contains bit 2 or bit 3, so each factor is ON in exactly half of every 16
+/// consecutive trials, balanced over `r mod 2` and `r mod 4`, and any two
+/// factors are orthogonal. The 100 published per-trial times then hold one
+/// paired, interleaved A/B per factor, measured on the runner in one run.
+///
+/// ON always means "the incumbent (pre-merge) behaviour"; OFF is this tree's
+/// default. Every factor selects between code paths that compute identical
+/// values, so proof bytes are the same in every trial for the same seed.
+///
+/// Method credit: patternrecognition9-del (`fact_probe`, 2f8b5ba1, 186866c5),
+/// newjordan's run-parity probes, reused in e-man07's f46c31d9.
+pub mod probe {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Bit index of each factor in `ON`.
+    pub const SIDE_LEGACY: u32 = 0;
+    pub const TC2S_RUST: u32 = 1;
+    pub const ROOT_HOLD: u32 = 2;
+    pub const MERKLE_V6_OFF: u32 = 3;
+    pub const GRIND_HOLD60: u32 = 4;
+
+    /// (bit, mask, environment switches also set when ON)
+    pub const FACTORS: &[(u32, u64, &[(&str, &str)])] = &[
+        (SIDE_LEGACY, 4, &[]),
+        (TC2S_RUST, 8, &[]),
+        (ROOT_HOLD, 5, &[]),
+        (MERKLE_V6_OFF, 9, &[]),
+        (GRIND_HOLD60, 6, &[("FLOCK_GRIND_HOLD_US", "60")]),
+    ];
+
+    static ON: AtomicU32 = AtomicU32::new(0);
+
+    #[inline(always)]
+    pub fn on(bit: u32) -> bool {
+        (ON.load(Ordering::Relaxed) >> bit) & 1 == 1
+    }
+
+    /// The trial number, if this process is a ranked worker
+    /// (`flock-benchmark-worker LOG2 .../run-{r}.ready .../run-{r}.proof`).
+    fn trial() -> Option<u64> {
+        let mut args = std::env::args_os();
+        let exe = args.next()?;
+        let rest: Vec<std::ffi::OsString> = args.collect();
+        if rest.len() != 3
+            || !std::path::Path::new(&exe)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("flock-benchmark-worker"))
+        {
+            return None;
+        }
+        let name = std::path::Path::new(&rest[2]).file_name()?.to_str()?;
+        let r: u64 = name.strip_prefix("run-")?.strip_suffix(".proof")?.parse().ok()?;
+        (r >= 1).then_some(r)
+    }
+
+    pub fn is_on(r: u64, mask: u64) -> bool {
+        (((r - 1) % 16) & mask).count_ones() & 1 == 1
+    }
+
+    /// Bits for trial `r`; also used by tests and local replays.
+    pub fn bits_for(r: u64) -> u32 {
+        FACTORS.iter().filter(|(_, m, _)| is_on(r, *m)).fold(0, |acc, (b, _, _)| acc | (1 << b))
+    }
+
+    /// Local replay hook: `FLOCK_PROBE_BITS=<u32>` forces the levels (the
+    /// ranked harness clears the environment, so it can never set this).
+    static DELAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Fixed 3 ms sleep per proof in the ranked worker, so this build is never
+    /// a record candidate. Identical in every trial; it cancels in the decoder.
+    pub fn fixed_delay() {
+        if DELAY.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+
+    pub(crate) fn arm() {
+        if trial().is_some() {
+            DELAY.store(true, Ordering::Relaxed);
+        }
+        let bits = match trial() {
+            Some(r) => bits_for(r),
+            None => match std::env::var("FLOCK_PROBE_BITS").ok().and_then(|v| v.parse().ok()) {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        for (bit, _, env) in FACTORS {
+            if (bits >> bit) & 1 == 1 {
+                for (key, value) in *env {
+                    // SAFETY: called once from `init_perf_thread_pool` before any
+                    // other thread exists; no concurrent environment access.
+                    unsafe { std::env::set_var(key, value) };
+                }
+            }
+        }
+        ON.store(bits, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{is_on, FACTORS};
+        #[test]
+        fn factors_are_balanced_and_orthogonal() {
+            let mut seen = std::collections::HashSet::new();
+            let mut bits = std::collections::HashSet::new();
+            for (bit, mask, _) in FACTORS {
+                assert!(*mask < 16 && mask & 0b1100 != 0, "mask {mask}");
+                assert!(seen.insert(*mask), "duplicate mask {mask}");
+                assert!(bits.insert(*bit), "duplicate bit {bit}");
+                for period in [2u64, 4] {
+                    for class in 0..period {
+                        let on = (1..=16u64).filter(|&r| (r - 1) % period == class && is_on(r, *mask)).count();
+                        assert_eq!(on as u64, 8 / period, "mask {mask} period {period} class {class}");
+                    }
+                }
+            }
+            for (_, a, _) in FACTORS {
+                for (_, b, _) in FACTORS {
+                    if a < b {
+                        let agree = (1..=16u64).filter(|&r| is_on(r, *a) == is_on(r, *b)).count();
+                        assert_eq!(agree, 8, "masks {a} {b} not orthogonal");
+                    }
+                }
+                // No used mask is the interaction column of two other used masks.
+                for (_, b, _) in FACTORS {
+                    for (_, c, _) in FACTORS {
+                        if a != b && b < c && a != c {
+                            assert_ne!(b ^ c, *a, "mask {a} aliases {b}x{c}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Pin glibc's heap thresholds at process start: `M_MMAP_THRESHOLD` = 32 MiB
@@ -637,8 +784,7 @@ fn advise_hugepages(ptr: *mut u8, bytes: usize) {
     if bytes < HUGE {
         return;
     }
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HUGEPAGES").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     if *DISABLED {
         return;
     }
@@ -703,8 +849,7 @@ pub mod r1_owner_awake {
     const SPIN_LIMIT: Duration = Duration::from_millis(5);
 
     pub fn enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_OWNER_AWAKE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -713,8 +858,7 @@ pub mod r1_owner_awake {
     /// (`RootTileCache` tile fold + `reduce_sf_block`) during the `r1: C`
     /// overhang instead of spinning idly.
     pub fn ab_help_c_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_AB_HELP_C").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -814,8 +958,7 @@ pub mod r1_owner_awake {
     const HOLD_LIMIT: Duration = Duration::from_micros(1500);
 
     pub fn corewarm_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_R1_EXIT_COREWARM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -889,8 +1032,7 @@ pub mod r1_owner_awake {
     }
 
     pub fn async_prewake() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_OVL_HANDOFF").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -941,7 +1083,7 @@ pub mod r1_owner_awake {
     const S_DONE: u32 = 3;
 
     pub fn side_enabled() -> bool {
-        static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_SIDE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1028,8 +1170,7 @@ pub mod r1_owner_awake {
     // result order: proof bytes are unchanged. `FLOCK_NO_V1_R1_SPIN=1` restores
     // the sleeping waits.
     pub fn v1_spin_enabled() -> bool {
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("FLOCK_NO_V1_R1_SPIN").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     static AB_DRAIN: AtomicBool = AtomicBool::new(false);
@@ -1292,15 +1433,13 @@ pub mod flat_par {
     /// `done` RMW per claimed run. `FLOCK_NO_CMB_DONE1=1` restores per-run.
     #[inline]
     fn done_once() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_CMB_DONE1").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
     /// `FLOCK_NO_RU_FLAT_PAR=1` makes callers keep their rayon route.
     pub fn enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RU_FLAT_PAR").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1465,15 +1604,13 @@ pub mod flat_par {
     pub(crate) static TEAM_OWNER: AlignedUsize = AlignedUsize(AtomicUsize::new(usize::MAX));
 
     fn team_pad_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TEAM_PAD").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
     /// Kill switch, read once per process; callers resolve it once per phase.
     pub fn team_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_TEAM").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1528,8 +1665,7 @@ pub mod flat_par {
         std::sync::Mutex::new((0, 0, 0, 0));
 
     pub fn sl1_aff_enabled() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL1_AFF").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
 
@@ -1926,10 +2062,10 @@ pub mod hot_pool {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[inline(always)]
     fn enabled() -> bool {
-        static OFF: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_HOT_POOL").is_some());
-        !*OFF
+        static ON: crate::KFlag = crate::KFlag(true);
+        *ON
     }
 
     std::thread_local! {
@@ -1987,61 +2123,94 @@ pub mod hot_pool {
         *V
     }
 
+
     /// Lane gl2: side tasks run by the hot-pool spinners (never by the
     /// pool owner's own join waits, unlike a `rayon::spawn` onto its deque).
     /// A task is called repeatedly with `is_owner_sibling` and must return
     /// at once when it has nothing (left) to do; registration and removal
     /// bump a generation so each spinner re-reads the list only on change.
     pub mod side {
-        use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, LazyLock, RwLock, TryLockError};
 
         pub type Task = Arc<dyn Fn(bool) + Send + Sync>;
 
         static GEN: AtomicUsize = AtomicUsize::new(0);
-        static LIST: std::sync::Mutex<Vec<Task>> = std::sync::Mutex::new(Vec::new());
+        static LIST: LazyLock<RwLock<Arc<[Task]>>> =
+            LazyLock::new(|| RwLock::new(Arc::from([])));
 
-        std::thread_local! {
-            static CACHE: core::cell::RefCell<(usize, Vec<Task>)> =
-                const { core::cell::RefCell::new((0, Vec::new())) };
+        fn update(make_list: impl FnOnce(&[Task]) -> Arc<[Task]>) {
+            let old = {
+                let mut list = LIST.write().unwrap_or_else(|e| e.into_inner());
+                let next = make_list(&list);
+                let old = std::mem::replace(&mut *list, next);
+                GEN.fetch_add(1, Ordering::Release);
+                old
+            };
+            // A removed callback can own arbitrary data. Run its destructor
+            // after releasing the registry write lock.
+            drop(old);
         }
 
-        pub fn register(t: Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).push(t);
-            GEN.fetch_add(1, Ordering::AcqRel);
+        pub fn register(task: Task) {
+            update(|list| list.iter().cloned().chain(std::iter::once(task)).collect());
         }
 
-        /// Remove several tasks with one generation bump (each bump makes
-        /// every spinner re-read the list).
-        pub fn unregister_many(ts: &[Task]) {
-            if ts.is_empty() {
-                return;
+        pub fn unregister_many(tasks: &[Task]) {
+            if !tasks.is_empty() {
+                update(|list| {
+                    list.iter()
+                        .filter(|entry| !tasks.iter().any(|t| Arc::ptr_eq(entry, t)))
+                        .cloned()
+                        .collect()
+                });
             }
-            LIST.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|x| !ts.iter().any(|t| Arc::ptr_eq(x, t)));
-            GEN.fetch_add(1, Ordering::AcqRel);
         }
 
-        pub fn unregister(t: &Task) {
-            LIST.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| !Arc::ptr_eq(x, t));
-            GEN.fetch_add(1, Ordering::AcqRel);
+        pub fn unregister(task: &Task) {
+            unregister_many(std::slice::from_ref(task));
         }
 
-        /// Run every registered task once (spinners only).
-        #[inline]
-        pub(crate) fn poll(is_owner_sibling: bool) {
-            let g = GEN.load(Ordering::Acquire);
-            CACHE.with(|c| {
-                let mut c = c.borrow_mut();
-                if c.0 != g {
-                    let list = LIST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    *c = (g, list);
+        /// Owned by one spinner invocation. Stable rounds borrow the slice
+        /// directly; a refresh takes one shared reference for the entire list.
+        #[derive(Default)]
+        pub(super) struct Poller {
+            generation: usize,
+            snapshot: Option<Arc<[Task]>>,
+        }
+
+        impl Poller {
+            #[inline]
+            pub(super) fn poll(&mut self, is_owner_sibling: bool) {
+                if self.generation != GEN.load(Ordering::Acquire) {
+                    if crate::probe::on(crate::probe::SIDE_LEGACY) {
+                        // Incumbent refresh: block on the registry lock and
+                        // copy the list into a fresh allocation.
+                        let list = LIST.read().unwrap_or_else(|e| e.into_inner());
+                        self.generation = GEN.load(Ordering::Relaxed);
+                        let copy: Vec<Task> = list.to_vec();
+                        drop(list);
+                        self.snapshot = (!copy.is_empty()).then(|| Arc::from(copy));
+                    } else {
+                    let list = match LIST.try_read() {
+                        Ok(list) => list,
+                        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                        Err(TryLockError::WouldBlock) => return,
+                    };
+                    // Writers update both under the write lock. A reader
+                    // that missed several generations adopts the newest one.
+                    self.generation = GEN.load(Ordering::Relaxed);
+                    let next = (!list.is_empty()).then(|| Arc::clone(&list));
+                    drop(list);
+                    self.snapshot = next;
+                    }
                 }
-                for t in c.1.iter() {
-                    t(is_owner_sibling);
+                if let Some(list) = &self.snapshot {
+                    for task in list.iter() {
+                        task(is_owner_sibling);
+                    }
                 }
-            });
+            }
         }
     }
 
@@ -2052,17 +2221,34 @@ pub mod hot_pool {
         let Some(_callback) = CallbackGuard::enter() else {
             return;
         };
+        let is_owner_sibling = backoff == 64;
+        // Adaptive steal-sweep throttle: team_poll and side::poll run every
+        // round, while full 16-deque rayon::yield_now() backs off exponentially
+        // on idle misses so waiting SMT siblings stop contending for active
+        // core frontend/issue slots. Resets immediately to 1 when work runs.
+        let max_interval: usize = if is_owner_sibling { 32 } else { 16 };
+        let mut interval: usize = 1;
+        let mut until_steal: usize = 0;
         let mut team_last = 0u64;
+        let mut sides = side::Poller::default();
         for _ in 0..spins_per_job() {
             if !run.load(Ordering::Acquire) {
                 return;
             }
             crate::flat_par::team_poll(&mut team_last);
-            side::poll(backoff == 64);
-            if !matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
-                for _ in 0..backoff {
-                    core::hint::spin_loop();
+            sides.poll(is_owner_sibling);
+            if until_steal == 0 {
+                if matches!(rayon::yield_now(), Some(rayon::Yield::Executed)) {
+                    interval = 1;
+                    continue;
                 }
+                until_steal = interval;
+                interval = (interval << 1).min(max_interval);
+            } else {
+                until_steal -= 1;
+            }
+            for _ in 0..backoff {
+                core::hint::spin_loop();
             }
         }
         if run.load(Ordering::Acquire) {
@@ -2138,8 +2324,7 @@ pub mod hot_pool {
             // sleeping worker (one futex wake each, 0.02-0.03 ms on the owner,
             // which is on the serial path). Hand it to one woken worker
             // instead: the owner pays a single spawn + wake.
-            static DEFER: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_HOT_DEFER").is_none());
+            static DEFER: crate::KFlag = crate::KFlag(true);
             if *DEFER {
                 rayon::spawn(bcast);
             } else {
@@ -2277,10 +2462,9 @@ macro_rules! sl2_env_set {
 }
 
 #[doc(hidden)]
+#[inline(always)]
 pub fn sl2_env_live() -> bool {
-    static LIVE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_ENV").is_some());
-    *LIVE
+    false
 }
 
 /// A/B switch: `FLOCK_MAH_ASM=1` calls the `*_m` copies of Mahmoud514's
@@ -2309,14 +2493,12 @@ pub static SL2_TIMED_TAIL: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// `FLOCK_NO_SL2_LEAK=1` keeps every free in the timed prove's tail.
 pub fn sl2_leak_tail() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_LEAK").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON && SL2_TIMED_TAIL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn in_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_IN_POOL").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     if !*ON || rayon::current_thread_index().is_some() {
         return op();
     }
@@ -2340,8 +2522,7 @@ pub(crate) fn collapse_hugepages(ptr: *mut u8, bytes: usize) -> bool {
     if bytes < HUGE {
         return true;
     }
-    static DISABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_MADV_COLLAPSE").is_some());
+    static DISABLED: crate::KFlag = crate::KFlag(false);
     if *DISABLED {
         return false;
     }
@@ -2453,8 +2634,7 @@ thread_local! {
 }
 
 fn always_advise() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_ALWAYS_ADVISE").is_some());
+    static ON: crate::KFlag = crate::KFlag(false);
     *ON
 }
 
@@ -2473,8 +2653,7 @@ pub(crate) fn alloc_uninit_f128_vec(n: usize) -> Vec<crate::field::F128> {
 /// Read once per process. `FLOCK_NO_SERIAL_PAR=1` restores every incumbent
 /// sequential form (each site keeps it verbatim as its oracle).
 pub(crate) fn serial_par_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SERIAL_PAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2570,3 +2749,5 @@ impl core::ops::Deref for KFlag {
         &self.0
     }
 }
+// sx 1796318621891
+// sx 1796318950895

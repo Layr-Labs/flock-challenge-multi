@@ -608,8 +608,8 @@ fn prove_packed_padded_inner<C: Challenger>(
     // environment): rebuild canonical rows and run the incumbent reader for
     // round two (`FLOCK_OCTA_R2_CANON=1`) and/or rounds 3+4+5
     // (`FLOCK_OCTA_R345_CANON=1`), to bisect a mismatch between the layouts.
-    let octa_r2_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R2_CANON").is_some();
-    let octa_r345_canon = octa_blocks.is_some() && std::env::var_os("FLOCK_OCTA_R345_CANON").is_some();
+    let octa_r2_canon = false && octa_blocks.is_some();
+    let octa_r345_canon = false && octa_blocks.is_some();
     let octa_canon = octa_blocks.filter(|_| octa_r2_canon || octa_r345_canon).map(|(oa, ob)| {
         assert_eq!(m, 32, "octa-major packed rows are the ranked 2^18-compression shape");
         (octa_blocks_to_canonical(oa, false), octa_blocks_to_canonical(ob, true))
@@ -666,8 +666,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     // Lane v1: round two's packed split eq depends on `r` only; with the
     // switch on, the first idle AB thread of round one builds it (the same
     // call as below, so the tensors are bit-identical). `FLOCK_NO_V1_PEQ_EARLY=1`.
-    static V1_PEQ_EARLY: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_V1_PEQ_EARLY").is_none());
+    static V1_PEQ_EARLY: crate::KFlag = crate::KFlag(true);
     let peq_slot: std::sync::OnceLock<crate::zerocheck::univariate_skip::SplitEqGhash> =
         std::sync::OnceLock::new();
     let mlv_pre: Vec<F128> = {
@@ -677,8 +676,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     };
     // Lane gl1 (`FLOCK_NO_GL1_R345_PRE`): the same idle thread then builds
     // the rounds 3+4+5 pass's challenge-independent tables from that eq.
-    static GL1_R345_PRE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_GL1_R345_PRE").is_none());
+    static GL1_R345_PRE: crate::KFlag = crate::KFlag(true);
     let gl1_r345_pre = *GL1_R345_PRE;
     let r345_pre_slot: std::sync::OnceLock<(Vec<F128>, Option<Vec<F128>>, Option<Vec<F128>>)> = std::sync::OnceLock::new();
     let teq_slot: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -692,8 +690,7 @@ fn prove_packed_padded_inner<C: Challenger>(
     let peq_idle_arg: Option<&(dyn Fn() + Sync)> = if *V1_PEQ_EARLY { Some(&peq_idle) } else { None };
     // Keep-warm guard taken right after the round-one join instead of after z
     // is sampled (`FLOCK_NO_ZC_R1_EXIT_WARM` restores the later start).
-    static R1_EXIT_WARM: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_ZC_R1_EXIT_WARM").is_none());
+    static R1_EXIT_WARM: crate::KFlag = crate::KFlag(true);
     let mut early_hot: Option<crate::hot_pool::HotPool> = None;
     let (round1_ab_opt, round1_c_opt, s_hat_v_c) = if let Some(ab_inner) = precomputed_ab.as_mut() {
         assert!(
@@ -792,10 +789,8 @@ fn prove_packed_padded_inner<C: Challenger>(
             // Falls back to
             // the incumbent `rayon::join` whenever the pools are absent.
             crate::rstrace::ev("r1:start", 0);
-            static AB1_R1_SEQPOOL: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_AB1_R1_SEQPOOL").is_some());
-            static V1_R1_SEQ: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_V1_R1_SEQ").is_some());
+            static AB1_R1_SEQPOOL: crate::KFlag = crate::KFlag(false);
+            static V1_R1_SEQ: crate::KFlag = crate::KFlag(false);
             let ((mut ab, t_ab_ms), (c, s_hat_v_c, quad, fold4, fold8, one_ab, canon, t_c_ms)) =
                 match crate::smt_split::zc_r1_pools() {
                     // Timing probe: each arm alone on the full 16-thread pool.

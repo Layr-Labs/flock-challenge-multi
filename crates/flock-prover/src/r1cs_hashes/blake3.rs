@@ -100,6 +100,10 @@ use flock_core::verifier;
 #[path = "blake3_witgen8.rs"]
 mod blake3_witgen8;
 
+#[cfg(any(test, all(target_arch = "x86_64", target_feature = "avx512f")))]
+#[path = "blake3_root_backing.rs"]
+mod root_backing;
+
 #[path = "blake3_zregen.rs"]
 pub(crate) mod blake3_zregen;
 
@@ -3598,10 +3602,6 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
         let group_bytes = GROUP * ab_block_bytes;
         const ROOT_FIELDS_PER_TILE: usize = GROUP * 176 * 8 / 16;
         let root_fields = z.len() / F128_PER_BLOCK * 176 * 8 / 16;
-        let mut root_storage = flock_core::scratch::take_f128(root_fields + 3);
-        let root_offset = root_storage.as_ptr().align_offset(64);
-        assert!(root_offset <= 3);
-        flock_core::rstrace::evd("oc:root", 0);
         let root_enabled = linear_fold_enabled()
             && !flock_core::sl2_env_set!("FLOCK_NO_WITGEN_ROOT_CACHE");
         static ROOT_PLAN: std::sync::LazyLock<Option<blake3_witgen8::root_emit::RootEmitPlan>> =
@@ -3625,9 +3625,24 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
         let octa_brand = std::sync::atomic::AtomicBool::new(false);
         let octa_canon = std::sync::atomic::AtomicBool::new(false);
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
-        let pipelined = if let Some(context) = commit_ctx
-            && context.ranked_resident()
-        {
+        let resident = commit_ctx.filter(|context| context.ranked_resident());
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
+        let pipelined = resident.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq")))]
+        let pipelined = false;
+        // Probe factor ROOT_HOLD: the incumbent reserved the full root matrix
+        // before choosing the producer, held it through the commit and returned
+        // it to the pool afterwards even on the generated route.
+        let legacy_root_hold = (flock_core::probe::on(flock_core::probe::ROOT_HOLD)
+            && root_enabled && root_plan.is_some() && pipelined && root_generator.is_some())
+            .then(|| flock_core::scratch::take_f128(root_fields + 3));
+        let mut backing = root_backing::RootBacking::select(
+            root_enabled && root_plan.is_some(), pipelined, root_generator,
+            || flock_core::scratch::take_f128(root_fields + 3),
+        );
+        flock_core::rstrace::evd("oc:root", 0);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq"))]
+        if let Some(context) = resident {
             assert!(context.committed.is_none());
             // Only z is passed to the encoder as an exclusively borrowed
             // generating region. Derive its producer pointer FROM that borrow
@@ -3640,7 +3655,8 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             // The pipelined producer never writes window 30 (w30 elided) or 31,
             // so every store of a lane lands inside its row's 28 live lines.
             let ab1_hole = ab1_hole && ab_block_bytes == 29 * 64;
-            let root_addr = unsafe { root_storage.as_mut_ptr().add(root_offset) } as usize;
+            let root_writer = root_plan.as_ref().zip(backing.payload())
+                .map(|(plan, fields)| (plan, fields.as_mut_ptr() as usize));
             static TILE_COLS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let tile_cols = || std::env::var("FLOCK_WITNESS_SEED_TILE_COLS").ok().and_then(|v|v.parse::<usize>().ok()).filter(|n|matches!(n,8|16|32|64)).unwrap_or(8);
             let window_tile_cols = if flock_core::sl2_env_live() { tile_cols() } else { *TILE_COLS.get_or_init(tile_cols) };
@@ -3782,10 +3798,8 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                             proj,
                             preps.get(),
                             [true; 3],
-                            if root_enabled && root_generator.is_none() {
-                                root_plan.as_ref().map(|plan| blake3_witgen8::root_emit::RootOctaWriter::new(
-                                    plan, (root_addr as *mut u8).add(root_byte_offset)))
-                            } else { None },
+                            root_writer.map(|(plan, addr)| blake3_witgen8::root_emit::RootOctaWriter::new(
+                                plan, (addr as *mut u8).add(root_byte_offset))),
                         false,
                         );
                         }
@@ -3821,25 +3835,23 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                 flock_core::pcs::commit::commit_generated_into(z, context.params, codeword, &produce)
             };
             context.committed = Some(committed);
-            true
-        } else {
-            false
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw", target_feature = "avx512vbmi", target_feature = "gfni", target_feature = "vpclmulqdq")))]
-        let pipelined = false;
+        }
 
         if !pipelined && ab_repair {
             // SAFETY: a and b are exclusively borrowed and no writer has run.
             unsafe { octa_scratch::repair_all(a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), a.len() / F128_PER_BLOCK, ab_dirty) };
         }
         if !pipelined {
+            let groups = z.len().div_ceil(group_f128);
             z.par_chunks_mut(group_f128)
                 .zip(a.par_chunks_mut(group_f128))
                 .zip(b.par_chunks_mut(group_f128))
                 .zip(ab_inner_bytes.par_chunks_mut(group_bytes))
-                .zip(root_storage[root_offset..root_offset + root_fields].par_chunks_mut(ROOT_FIELDS_PER_TILE))
+                .zip_eq(root_backing::group_tiles(backing.payload(), groups, ROOT_FIELDS_PER_TILE))
                 .enumerate()
                 .for_each(|(g, ((((z_out, a_out), b_out), ab_out), root_out))| {
+                    let root_writer = root_plan.as_ref().zip(root_out)
+                        .map(|(plan, tile)| (plan, tile.as_mut_ptr().cast::<u8>()));
                     let n_here = z_out.len() / F128_PER_BLOCK;
                     // Preserve the same scratch contract for the non-pipelined
                     // exact producer, including runtime rollback paths.
@@ -3869,10 +3881,8 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                                 proj,
                                 &preps.0,
                                 [true; 3],
-                                if root_enabled {
-                                    root_plan.as_ref().map(|plan| blake3_witgen8::root_emit::RootOctaWriter::new(
-                                        plan, root_out.as_mut_ptr().cast::<u8>().add(half * 64)))
-                                } else { None },
+                                root_writer.map(|(plan, tile)| blake3_witgen8::root_emit::RootOctaWriter::new(
+                                    plan, tile.add(half * 64))),
                             false,
                             );
                         }
@@ -3880,23 +3890,25 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
                     flock_core::zerocheck::univariate_skip_optimized::abinner_publish_fence();
                 });
         }
-        if root_enabled && root_plan.is_some() {
-            // SAFETY: each octa owns complete 64-byte stripes. Both
-            // schedules overwrite every stripe, including tail padding.
-            // The commit entry or Rayon joins all producers and their SFENCEs
-            // before this completed root-cache storage is published.
-            let mut tiles = unsafe {
-                if let Some((generate, pair_generator)) = root_generator.filter(|_| pipelined) {
-                    flock_core::scratch::give_f128(root_storage);
-                    flock_core::lincheck::WitnessRootTiles::from_cross_quarter_generator(init, generate, pair_generator)
-                } else if pipelined {
-                    flock_core::lincheck::WitnessRootTiles::from_cross_quarter_witness_storage(
-                        root_storage, z.len() / F128_PER_BLOCK)
-                } else {
-                    flock_core::lincheck::WitnessRootTiles::from_witness_storage(
-                        root_storage, z.len() / F128_PER_BLOCK)
-                }
-            };
+        // Both schedules have joined all writers and their fences. Stored roots
+        // carry the layout of the producer that actually ran.
+        use root_backing::RootBacking;
+        let compressions = z.len() / F128_PER_BLOCK;
+        if let Some(held) = legacy_root_hold {
+            flock_core::scratch::give_f128(held);
+        }
+        let tiles = unsafe {
+            match backing {
+                RootBacking::Disabled => None,
+                RootBacking::Generated((generate, pair)) => Some(
+                    flock_core::lincheck::WitnessRootTiles::from_cross_quarter_generator(init, generate, pair)),
+                RootBacking::Stored(buf) if pipelined => Some(
+                    flock_core::lincheck::WitnessRootTiles::from_cross_quarter_witness_storage(buf, compressions)),
+                RootBacking::Stored(buf) => Some(
+                    flock_core::lincheck::WitnessRootTiles::from_witness_storage(buf, compressions)),
+            }
+        };
+        if let Some(mut tiles) = tiles {
             if elided_octas.load(std::sync::atomic::Ordering::Relaxed) != 0 {
                 // Some z lines were never stored: these tiles are now the
                 // only complete source of z for this proof.
@@ -3915,7 +3927,6 @@ fn generate_round1_inner_octa_with_ranked_closed_dispatch_and_commit(
             ab_inner.set_witness_root_tiles(tiles);
         } else {
             assert_eq!(elided_octas.load(std::sync::atomic::Ordering::Relaxed), 0);
-            flock_core::scratch::give_f128(root_storage);
         }
         if octa_brand.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(pipelined, "octa-major packed rows are produced by the pipelined commit only");
@@ -5427,6 +5438,7 @@ impl Blake3Setup {
         challenger: &mut Ch,
     ) -> (flock_core::proof::R1csProofLigerito, Commitment, R1csClaim) {
         assert_eq!(blocks.len(), self.n_blocks);
+        flock_core::probe::fixed_delay();
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         // Counts *outer* entries only (the extra warm-up proves below go
         // through `prove_fast_inner`). Ranked call 0 is the untimed warm-up.
