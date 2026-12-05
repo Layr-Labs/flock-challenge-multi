@@ -1,35 +1,20 @@
-// Original pipelined 16-lane AVX-512 BLAKE3 1 KiB leaf & plane-parent kernels (Slice 12v3).
-// Leaf kernel (`flock_leaf_scalar_pipe16_v3`):
-// - Word-outer 64-bit scalar loads (`mov r9/r10, [r8+1024*lane+8*pair]` + `shr 32`) cut L1D
-//   scalar reads in half (256 -> 128/blk) while writing sequential cache lines [rsp+0..1023]
-//   (1 KiB single buffer = 2 KiB SMT-2 L1D; finishes in half-round 25 -> 0 STLF stalls!).
-// - 16x in-bounds `prefetcht0` two blocks ahead hides 1024 B-strided L2/L3/DRAM latency.
-// - Round-0 EVEX broadcast-memory folding eliminates 10 vector setup ops/blk.
-// Parent kernels (`flock_parent_planes16_fast` / `flock_parent_planes16_keep`):
-// - Zero stack frame, zero callee-saved pushes, hardcoded PARENT/len=64/ctr=0, Round-0 folding.
+// Sixteen 1 KiB leaves live at a constant byte stride. Load adjacent word pairs
+// in banks of eight leaves and form the two BLAKE3 message planes in registers.
 .text
 
-// Emit one 64-bit word-pair transpose (2 dwords of 1 lane -> 2 sequential cache lines)
-// using alternating GPRs r9 (even p) and r10 (odd p). Total 128 pairs (p = 0..127),
-// emitted at 6 pairs/half-round so all 16 stack lines finish by half-round 21
-// (>200 instructions / >100 core cycles before next block's vmovdqa32 zmm16..31 -> 0 STLF!).
-.macro v3_put p
-    .if (\p) < 128
-        .if ((\p) & 1) == 0
-            mov r9, qword ptr [r8 + 1024*((\p)%16) + 8*((\p)/16)]
-            mov dword ptr [rsp + 128*((\p)/16) + 4*((\p)%16)], r9d
-            shr r9, 32
-            mov dword ptr [rsp + 128*((\p)/16) + 64 + 4*((\p)%16)], r9d
-        .else
-            mov r10, qword ptr [r8 + 1024*((\p)%16) + 8*((\p)/16)]
-            mov dword ptr [rsp + 128*((\p)/16) + 4*((\p)%16)], r10d
-            shr r10, 32
-            mov dword ptr [rsp + 128*((\p)/16) + 64 + 4*((\p)%16)], r10d
-        .endif
-    .endif
+.macro v3_load_pair word, even, odd
+    // Each 128-bit sublane receives two leaves from each bank. Low dwords
+    // form the even plane and high dwords form the odd plane.
+    kmovw k1, k7
+    kmovw k2, k7
+    vpgatherdq zmm\even{{k1}}, qword ptr [r8 + ymm8 + 4*\word]
+    vpgatherdq zmm\odd{{k2}}, qword ptr [r8 + ymm8 + 2048 + 4*\word]
+    vshufps zmm9, zmm\even, zmm\odd, 0x88
+    vshufps zmm\odd, zmm\even, zmm\odd, 0xdd
+    vmovdqa32 zmm\even, zmm9
 .endm
 
-// Prefetch 1 cache line (lane = pos) two blocks ahead for half-rounds 0..15.
+// Prefetch 1 cache line (lane = pos) ahead for half-rounds 0..15.
 .macro v3_pf pos
     .if (\pos) < 16
         prefetcht0 [r11 + 1024*(\pos)]
@@ -43,64 +28,53 @@
     vpaddd zmm2, zmm2, zmm\m2
     v3_pf 0
     vpaddd zmm3, zmm3, zmm\m3
-    v3_put 0
     vpaddd zmm0, zmm0, zmm4
     vpaddd zmm1, zmm1, zmm5
     vpaddd zmm2, zmm2, zmm6
     vpaddd zmm3, zmm3, zmm7
-    v3_put 1
     vpxord zmm14, zmm2, dword ptr [.Lv3_LEN+rip]{{1to16}}
-    vpxord zmm15, zmm3, dword ptr [rsp+1024]{{1to16}}
+    vpxord zmm15, zmm3, dword ptr [rsp - 4]{{1to16}}
     vprord zmm12, zmm0, 16
     vprord zmm13, zmm1, 16
-    v3_put 2
     vprord zmm14, zmm14, 16
     vprord zmm15, zmm15, 16
     vpaddd zmm8, zmm12, dword ptr [.Lv3_IV0+rip]{{1to16}}
     vpaddd zmm9, zmm13, dword ptr [.Lv3_IV1+rip]{{1to16}}
-    v3_put 3
     vpaddd zmm10, zmm14, dword ptr [.Lv3_IV2+rip]{{1to16}}
     vpaddd zmm11, zmm15, dword ptr [.Lv3_IV3+rip]{{1to16}}
     vpxord zmm4, zmm4, zmm8
     vpxord zmm5, zmm5, zmm9
-    v3_put 4
     vpxord zmm6, zmm6, zmm10
     vpxord zmm7, zmm7, zmm11
     vprord zmm4, zmm4, 12
     vprord zmm5, zmm5, 12
     vprord zmm6, zmm6, 12
     vprord zmm7, zmm7, 12
-    v3_put 5
 .endm
 
-// Standard half-round with 6 interleaved 64-bit word-pair transposes + 1 prefetch.
+// Standard half-round with one prefetch per lane across the first four rounds.
 .macro v3_mix b0,b1,b2,b3,c0,c1,c2,c3,d0,d1,d2,d3,m0,m1,m2,m3,rd,rb,pos
     vpaddd zmm0, zmm0, zmm\m0
     vpaddd zmm1, zmm1, zmm\m1
     vpaddd zmm2, zmm2, zmm\m2
     v3_pf \pos
     vpaddd zmm3, zmm3, zmm\m3
-    v3_put (6*(\pos)+0)
     vpaddd zmm0, zmm0, zmm\b0
     vpaddd zmm1, zmm1, zmm\b1
     vpaddd zmm2, zmm2, zmm\b2
     vpaddd zmm3, zmm3, zmm\b3
-    v3_put (6*(\pos)+1)
     vpxord zmm\d0, zmm\d0, zmm0
     vpxord zmm\d1, zmm\d1, zmm1
     vpxord zmm\d2, zmm\d2, zmm2
     vpxord zmm\d3, zmm\d3, zmm3
-    v3_put (6*(\pos)+2)
     vprord zmm\d0, zmm\d0, \rd
     vprord zmm\d1, zmm\d1, \rd
     vprord zmm\d2, zmm\d2, \rd
     vprord zmm\d3, zmm\d3, \rd
-    v3_put (6*(\pos)+3)
     vpaddd zmm\c0, zmm\c0, zmm\d0
     vpaddd zmm\c1, zmm\c1, zmm\d1
     vpaddd zmm\c2, zmm\c2, zmm\d2
     vpaddd zmm\c3, zmm\c3, zmm\d3
-    v3_put (6*(\pos)+4)
     vpxord zmm\b0, zmm\b0, zmm\c0
     vpxord zmm\b1, zmm\b1, zmm\c1
     vpxord zmm\b2, zmm\b2, zmm\c2
@@ -109,7 +83,6 @@
     vprord zmm\b1, zmm\b1, \rb
     vprord zmm\b2, zmm\b2, \rb
     vprord zmm\b3, zmm\b3, \rb
-    v3_put (6*(\pos)+5)
 .endm
 
 .macro v3_round0 x0,x1,x2,x3,x4,x5,x6,x7,x8,x9,x10,x11,x12,x13,x14,x15
@@ -132,36 +105,10 @@
 .hidden flock_leaf_scalar_pipe16_v3
 .type flock_leaf_scalar_pipe16_v3,@function
 flock_leaf_scalar_pipe16_v3:
-    push rbp
-    mov rbp, rsp
-    sub rsp, 1088
-    and rsp, -64
-    // Seed word planes for block 0 of group 0 using 64-bit loads (8 iters x 16 lanes),
-    // and prefetch block 1 of all 16 lanes into L1D.
+    kxnorw k7, k7, k7
     .irp lane,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         prefetcht0 [rdi + 1024*\lane + 64]
     .endr
-    mov r8, rdi
-    mov r11, rsp
-    mov eax, 8
-.Lv3_seed_pair:
-    .irp lane,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        .if (\lane & 1) == 0
-            mov r9, qword ptr [r8 + 1024*\lane]
-            mov dword ptr [r11 + 4*\lane], r9d
-            shr r9, 32
-            mov dword ptr [r11 + 64 + 4*\lane], r9d
-        .else
-            mov r10, qword ptr [r8 + 1024*\lane]
-            mov dword ptr [r11 + 4*\lane], r10d
-            shr r10, 32
-            mov dword ptr [r11 + 64 + 4*\lane], r10d
-        .endif
-    .endr
-    add r8, 8
-    add r11, 128
-    dec eax
-    jne .Lv3_seed_pair
 .p2align 5
 .Lv3_group:
     .irp i,0,1,2,3,4,5,6,7
@@ -170,34 +117,31 @@ flock_leaf_scalar_pipe16_v3:
     xor eax, eax
 .p2align 5
 .Lv3_block:
-    // Compute flags (1 for blk 0, 0 for blk 1..14, 2 for blk 15) before 16 ZMM loads -> 0 STLF!
     xor r9d, r9d
     test eax, eax
     sete r9b
     mov r10d, 2
     cmp eax, 960
     cmove r9d, r10d
-    mov dword ptr [rsp+1024], r9d
-    // Compute in-bounds next-block load ptr (r8) and 2-ahead prefetch ptr (r11).
-    lea r8, [rdi + rax + 64]
-    lea r11, [rdi + rax + 128]
+    mov dword ptr [rsp - 4], r9d
+    lea r8, [rdi + rax]
+    // Preserve the two-block lookahead across a 16-leaf group boundary.
+    lea r11, [r8 + 128]
     cmp eax, 896
-    jb .Lv3_ptrs_ok
-    lea r11, [rdi + 16384]
-    cmp eax, 960
-    jne .Lv3_chk_last
-    mov r8, r11
-    lea r11, [rdi + 16448]
-.Lv3_chk_last:
+    jb .Lv3_load_planes
+    lea r11, [r8 + 15488]
     cmp rsi, 16
     cmove r11, rdi
-    jne .Lv3_ptrs_ok
-    cmp eax, 960
-    cmove r8, rdi
-.Lv3_ptrs_ok:
-    .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-        vmovdqa32 zmm\i, zmmword ptr [rsp + 64*(\i-16)]
-    .endr
+.Lv3_load_planes:
+    vmovdqa32 ymm8, ymmword ptr [rip + .Lv3_leaf_offsets]
+    v3_load_pair  0, 16, 17
+    v3_load_pair  2, 18, 19
+    v3_load_pair  4, 20, 21
+    v3_load_pair  6, 22, 23
+    v3_load_pair  8, 24, 25
+    v3_load_pair 10, 26, 27
+    v3_load_pair 12, 28, 29
+    v3_load_pair 14, 30, 31
     v3_round0 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     v3_round  18,22,19,26,23,16,20,29,17,27,28,21,25,30,31,24,1
     v3_round  19,20,26,28,29,18,23,30,22,21,25,16,27,31,24,17,2
@@ -223,8 +167,6 @@ flock_leaf_scalar_pipe16_v3:
     add rcx, 512
     sub rsi, 16
     jne .Lv3_group
-    mov rsp, rbp
-    pop rbp
     vzeroupper
     ret
 .size flock_leaf_scalar_pipe16_v3,.-flock_leaf_scalar_pipe16_v3
@@ -401,7 +343,7 @@ flock_parent_planes16_keep:
 .size flock_parent_planes16_keep,.-flock_parent_planes16_keep
 .size flock_parent_planes16_fast,.-flock_parent_planes16_fast
 
-.purgem v3_put
+.purgem v3_load_pair
 .purgem v3_pf
 .purgem v3_mix_r0_h0
 .purgem v3_mix
@@ -412,6 +354,9 @@ flock_parent_planes16_keep:
 .purgem v3p_deint
 
 .section .rodata
+.p2align 5
+.Lv3_leaf_offsets:
+    .long 0,1024,4096,5120,8192,9216,12288,13312
 .p2align 6
 .Lv3_EVEN:
     .long 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30

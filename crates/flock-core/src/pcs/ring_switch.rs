@@ -2076,8 +2076,7 @@ const FOLD_N_BYTES: usize = 16;
 const FOLD_TABLE_SIZE: usize = 256;
 
 fn fold_table_uninit_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_XP_FOLD_TABLE_UNINIT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -2957,21 +2956,18 @@ fn direct_fold8_round0(witness: &[F128], basis: &[F128]) -> (F128, F128) {
 /// `FLOCK_NO_RS_ELIDE_DEAD_BASIS=1` restores the full `build_eq_split`.
 #[inline]
 fn rs_elide_dead_basis_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_ELIDE_DEAD_BASIS").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 #[inline]
 fn rs_reuse_fold8_a_state_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_REUSE_FOLD8_A").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn rs_tail_par_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_TAIL_PAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3192,9 +3188,7 @@ fn direct_fold8_states_seq(
 /// `FLOCK_NO_DF8_STATE_DIRECT=1` restores the collect-then-gather state build.
 #[inline]
 fn df8_state_direct_disabled() -> bool {
-    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        std::env::var_os("FLOCK_NO_DF8_STATE_DIRECT").is_some()
-    });
+    static OFF: crate::KFlag = crate::KFlag(false);
     *OFF
 }
 
@@ -3234,8 +3228,7 @@ unsafe fn direct_fold8_w_state_gfni_from_generators(
 }
 
 fn sl2_wpar_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_WPAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3243,8 +3236,7 @@ fn sl2_wpar_enabled() -> bool {
 /// `direct_fold8_w_rows`, zero-clone `sl2_colpar` reduction, and deferring
 /// `eq128` / `s_hat_v` transpose / `inner_product` into the parallel claim tail.
 fn rs_tail_opt_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_TAIL_OPT").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -3950,8 +3942,7 @@ mod sl2_pre {
     pub(super) static STATE: AtomicU8 = AtomicU8::new(3);
     pub(super) static SLOT: std::sync::Mutex<Option<Pre>> = std::sync::Mutex::new(None);
     pub(super) fn on() -> bool {
-        static ON: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_PRE").is_none());
+        static ON: crate::KFlag = crate::KFlag(true);
         *ON
     }
     /// Wait for a running job / cancel a queued one; then take the slot.
@@ -4014,14 +4005,12 @@ pub fn sl2_pre_settle() {
 }
 
 fn sl2_colpar_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_COLPAR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
 fn sl2_f8late_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_F8LATE").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -4834,8 +4823,7 @@ impl EarlyA {
 }
 
 fn sl2_aearly_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SL2_AEARLY").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }
 
@@ -6577,7 +6565,6 @@ mod tests {
 /// Bank-major collapses (`FLOCK_NO_RS_BANK_MAJOR` restores the per-bank
 /// scale/accumulate leaves).
 fn rs_bank_major_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RS_BANK_MAJOR").is_none());
+    static ON: crate::KFlag = crate::KFlag(true);
     *ON
 }

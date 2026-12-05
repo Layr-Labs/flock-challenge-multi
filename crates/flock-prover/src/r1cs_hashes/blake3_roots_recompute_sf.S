@@ -16,15 +16,6 @@
 .quad 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0x5718eb7230f06800, 0x736ae31d6e461e0d
 .Lgen16_dconsts:
 .long 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 64, 11, 0x7fffffff, 1
-.p2align 4
-.Lgen16_sched:
-.short 0,64,128,192,256,320,384,448,512,576,640,704,768,832,896,960
-.short 128,384,192,640,448,0,256,832,64,704,768,320,576,896,960,512
-.short 192,256,640,768,832,128,448,896,384,320,576,0,704,960,512,64
-.short 640,448,768,576,896,192,832,960,256,0,704,128,320,512,64,384
-.short 768,832,576,704,960,640,896,512,448,128,320,192,0,64,384,256
-.short 576,896,704,320,512,768,960,64,832,192,0,640,128,384,256,448
-.short 704,960,320,0,64,576,512,384,896,640,128,768,192,256,448,832
 .text
 .macro smix2_pub d0, d1, do_pub, plo, phi, poff
  vpaddq zmm18, zmm8, zmm10
@@ -80,21 +71,14 @@
   vmovdqa64 [r11 + \poff + 64], zmm27
  .endif
 .endm
-.macro g16_pair a0, b0, c0, d0, a1, b1, c1, d1, m_base, is_g0
- movzx eax, WORD PTR [rdx + \m_base]
- movzx r8d, WORD PTR [rdx + \m_base + 4]
- movzx r9d, WORD PTR [rdx + \m_base + 2]
- movzx r10d, WORD PTR [rdx + \m_base + 6]
- vmovdqa64 zmm18, [rsp + rax]
- vmovdqa64 zmm19, [rsp + r8]
+.macro g16_begin a0, b0, a1, b1
  vpaddd zmm20, zmm\a0, zmm\b0
  vpaddd zmm22, zmm\a1, zmm\b1
  vpternlogd zmm\a0, zmm\b0, zmm20, 0x42
  vpternlogd zmm\a1, zmm\b1, zmm22, 0x42
- .if \is_g0
-  vpandd zmm\a0, zmm\a0, zmm28
-  vpternlogd zmm28, zmm28, zmm28, 0xff
- .endif
+.endm
+
+.macro g16_body a0, b0, c0, d0, a1, b1, c1, d1
  vpaddd zmm21, zmm20, zmm18
  vpaddd zmm23, zmm22, zmm19
  vpternlogd zmm20, zmm18, zmm21, 0x42
@@ -127,21 +111,19 @@
  vprold zmm\b1, zmm\b1, 20
  vmovdqa64 [rsi + 384], zmm26
  vmovdqa64 [rsi + 448], zmm27
- vmovdqa64 zmm18, [rsp + r9]
- vmovdqa64 zmm19, [rsp + r10]
  vpaddd zmm20, zmm21, zmm\b0
  vpaddd zmm22, zmm23, zmm\b1
  vpternlogd zmm21, zmm\b0, zmm20, 0x42
  vpternlogd zmm23, zmm\b1, zmm22, 0x42
  vshufi64x2 zmm24, zmm\c0, zmm21, 0x44
  vshufi64x2 zmm25, zmm\c0, zmm21, 0xEE
- vpaddd zmm\a0, zmm20, zmm18
+ vpaddd zmm\a0, zmm20, zmm28
  vshufi64x2 zmm26, zmm\c1, zmm23, 0x44
  vshufi64x2 zmm27, zmm\c1, zmm23, 0xEE
- vpaddd zmm\a1, zmm22, zmm19
- vpternlogd zmm20, zmm18, zmm\a0, 0x42
+ vpaddd zmm\a1, zmm22, zmm29
+ vpternlogd zmm20, zmm28, zmm\a0, 0x42
  vpermb zmm24, zmm16, zmm24
- vpternlogd zmm22, zmm19, zmm\a1, 0x42
+ vpternlogd zmm22, zmm29, zmm\a1, 0x42
  vpermb zmm25, zmm16, zmm25
  vpxord zmm\d0, zmm\d0, zmm\a0
  vpermb zmm26, zmm16, zmm26
@@ -276,21 +258,56 @@ flock_generate_pair_tile_sf_asm:
  vpxord zmm13, zmm13, zmm13
  vpbroadcastd zmm14, DWORD PTR [rip + .Lgen16_dconsts + 16]
  vpbroadcastd zmm15, DWORD PTR [rip + .Lgen16_dconsts + 20]
- vpbroadcastd zmm28, DWORD PTR [rip + .Lgen16_dconsts + 24]
- lea rdx, [rip + .Lgen16_sched]
- mov ecx, 7
-.p2align 5
-.Lgen16_round_loop:
- g16_pair 0, 4, 8, 12,  1, 5, 9, 13,  0, 1
- g16_pair 2, 6, 10, 14, 3, 7, 11, 15, 8, 0
- g16_pair 0, 5, 10, 15, 1, 6, 11, 12, 16, 0
- g16_pair 2, 7, 8, 13,  3, 4, 9, 14,  24, 0
- add rdx, 32
- dec ecx
- jnz .Lgen16_round_loop
+ // Four fixed message displacements per paired G. Loading before the
+ // local call keeps rsp at the aligned base of the sixteen message rows.
+ .macro g16_messages target, x0, y0, x1, y1
+  vmovdqa64 zmm18, [rsp + 64 * \x0]
+  vmovdqa64 zmm19, [rsp + 64 * \x1]
+  vmovdqa64 zmm28, [rsp + 64 * \y0]
+  vmovdqa64 zmm29, [rsp + 64 * \y1]
+  call \target
+ .endm
+ .macro g16_round col01, m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15
+  g16_messages \col01,          \m0,  \m1,  \m2,  \m3
+  g16_messages .Lgen16_col23,   \m4,  \m5,  \m6,  \m7
+  g16_messages .Lgen16_diag01,  \m8,  \m9,  \m10, \m11
+  g16_messages .Lgen16_diag23,  \m12, \m13, \m14, \m15
+ .endm
+ g16_round .Lgen16_first, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+ g16_round .Lgen16_col01, 2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8
+ g16_round .Lgen16_col01, 3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1
+ g16_round .Lgen16_col01, 10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6
+ g16_round .Lgen16_col01, 12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4
+ g16_round .Lgen16_col01, 9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7
+ g16_round .Lgen16_col01, 11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13
  mov rsp, rbp
  pop rbp
  ret
+// The first carry field has width 31. Later rounds use all 32 bits.
+.Lgen16_first:
+ g16_begin 0, 4, 1, 5
+ vpandd zmm0, zmm0, DWORD PTR [rip + .Lgen16_dconsts + 24]{1to16}
+ jmp .Lgen16_col01_body
+.Lgen16_col01:
+ g16_begin 0, 4, 1, 5
+.Lgen16_col01_body:
+ g16_body 0, 4, 8, 12, 1, 5, 9, 13
+ ret
+.Lgen16_col23:
+ g16_begin 2, 6, 3, 7
+ g16_body 2, 6, 10, 14, 3, 7, 11, 15
+ ret
+.Lgen16_diag01:
+ g16_begin 0, 5, 1, 6
+ g16_body 0, 5, 10, 15, 1, 6, 11, 12
+ ret
+.Lgen16_diag23:
+ g16_begin 2, 7, 3, 4
+ g16_body 2, 7, 8, 13, 3, 4, 9, 14
+ ret
 .size flock_generate_pair_tile_sf_asm, .-flock_generate_pair_tile_sf_asm
 .purgem smix2_pub
-.purgem g16_pair
+.purgem g16_begin
+.purgem g16_body
+.purgem g16_messages
+.purgem g16_round
