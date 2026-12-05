@@ -1648,19 +1648,91 @@ enum SeedInput<'a> {
     },
 }
 
+/// Progress for one producer callback. Only the fold owner carries a hook.
+/// Announcements are cumulative across groups on a sibling pair.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq")))]
+#[derive(Clone, Copy, Default)]
+struct SeedProgress<'a> {
+    evens: Option<&'a std::sync::atomic::AtomicUsize>,
+    early: Option<EarlyHalf<'a>>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq")))]
+#[derive(Clone, Copy)]
+struct EarlyHalf<'a> {
+    threshold: usize,
+    done: &'a core::cell::Cell<bool>,
+    fold: &'a dyn Fn(),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq")))]
+struct OctaProgress<'a> {
+    target: SeedProgress<'a>,
+    pending: core::cell::Cell<usize>,
+    ran: core::cell::Cell<usize>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq")))]
+impl<'a> OctaProgress<'a> {
+    fn new(target: SeedProgress<'a>) -> Self {
+        Self { target, pending: 0.into(), ran: 0.into() }
+    }
+
+    #[inline]
+    fn complete(&self, kpair: usize) {
+        use std::sync::atomic::Ordering;
+        self.ran.set(self.ran.get() + 1);
+        let Some(evens) = self.target.evens else { return };
+        if kpair & 1 == 0 {
+            let count = self.pending.get() + 1;
+            self.pending.set(count);
+            // Ranked tickets put the evens first. Flush a complete one-worker
+            // run immediately. A shorter run flushes on the next odd or exit.
+            if count < 16 {
+                return;
+            }
+        }
+        self.publish();
+        if let Some(half) = self.target.early
+            && !half.done.get()
+            && evens.load(Ordering::Acquire) >= half.threshold
+        {
+            // Every producer's publication releases all of its preceding
+            // even rows. Only odd rows can still be written in this group.
+            (half.fold)();
+            half.done.set(true);
+        }
+    }
+
+    #[inline]
+    fn publish(&self) {
+        let count = self.pending.replace(0);
+        if count != 0 {
+            self.target.evens.unwrap().fetch_add(count, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn finish(&self) -> usize {
+        self.publish();
+        self.ran.get()
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+type StProducer<'a> = dyn Fn(usize, usize, *mut F128, *mut F128, SeedProgress<'_>) -> usize + Sync + 'a;
+
 /// Explicit destination for seeding a generated octa while its local input is
 /// still resident. Constructed by the encoder for the current pass only.
 /// Both producer roles receive the same two output blocks and own disjoint
 /// `kpair` values; no shared slice of either output exists during production.
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-pub struct WitnessSeedTarget {
+pub struct WitnessSeedTarget<'a> {
     output: [*mut F128; 2],
     odd_tail: usize,
     stage_perm: bool,
     right: F128,
     dense: [F128; 3],
-    evens: *const std::sync::atomic::AtomicUsize,
-    ran: core::cell::Cell<usize>,
+    progress: OctaProgress<'a>,
 }
 
 pub fn st2_half_enabled() -> bool {
@@ -1686,13 +1758,10 @@ pub const fn st2_half_kpair(n: usize) -> usize {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
-impl WitnessSeedTarget {
+impl WitnessSeedTarget<'_> {
     #[inline(always)]
     pub fn octa_done(&self, kpair: usize) {
-        self.ran.set(self.ran.get() + 1);
-        if kpair & 1 == 0 && !self.evens.is_null() {
-            unsafe { (*self.evens).fetch_add(1, std::sync::atomic::Ordering::Release) };
-        }
+        self.progress.complete(kpair);
     }
 
     /// Seed both r parities for the octa with lanes `2*q + kbit`. This uses
@@ -1831,7 +1900,7 @@ fn st_fmp_run(
     publish: &(dyn Fn(*mut F128, usize) + Sync),
     assist: Option<&(dyn Fn(*mut F128, usize, bool) + Sync)>,
     half: Option<&(dyn Fn(*mut F128, usize, bool) + Sync)>,
-    produce: Option<&(dyn Fn(usize, usize, *mut F128, *mut F128, *const std::sync::atomic::AtomicUsize) -> usize + Sync)>,
+    produce: Option<&StProducer<'_>>,
     after: Option<&(dyn Fn(usize) + Sync)>,
 ) -> bool {
     let Some(pairs) = st_fmp_pairs() else {
@@ -1870,7 +1939,7 @@ fn st_fmp_run_claimed(
     publish: &(dyn Fn(*mut F128, usize) + Sync),
     assist: Option<&(dyn Fn(*mut F128, usize, bool) + Sync)>,
     half: Option<&(dyn Fn(*mut F128, usize, bool) + Sync)>,
-    produce: Option<&(dyn Fn(usize, usize, *mut F128, *mut F128, *const std::sync::atomic::AtomicUsize) -> usize + Sync)>,
+    produce: Option<&StProducer<'_>>,
     after: Option<&(dyn Fn(usize) + Sync)>,
     pairs: &[(usize, usize)],
     nbuf: usize,
@@ -1893,11 +1962,8 @@ fn st_fmp_run_claimed(
     // the odd task. M+P joins that group's production when its fold is done;
     // the per-group octa claims share the witness work between whoever is
     // producing, so the sibling with the shorter fold/publish chain simply
-    // produces more octas. M+P also runs F's four-lane assist before, not
-    // after, its own publication, so F is not held at the assist join by a
-    // publish it does not depend on. Only which logical CPU runs which call,
-    // and when, changes: every task is still seeded, folded, assisted and
-    // published exactly once by the same closures on the same staging slot.
+    // produces more octas. When row-group folding is unavailable, M+P
+    // completes the four-lane assist before publishing its older task.
     // `FLOCK_NO_NTT_ST_FMP_FANN=1` restores the M+P-announced schedule in
     // the same binary.
     static FANN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -1906,6 +1972,9 @@ fn st_fmp_run_claimed(
     let fann = balanced && *FANN;
     let assist_first = fann;
     let half = half.filter(|_| fann && assist.is_some() && st2_half_enabled());
+    // A half-row fold owns all live lanes in its row groups. The full-fold
+    // fallback has the same ownership. Neither needs a later suffix visit.
+    let assist = assist.filter(|_| half.is_none());
     crate::rstrace::ev("st:setup", 0);
     // Engagement is PRINTED, never inferred. Diagnostics only: the ranked
     // worker runs under `env_clear()`, so this is compiled in and dead there.
@@ -2063,14 +2132,27 @@ fn st_fmp_run_claimed(
                         st.group.load(Ordering::Relaxed)
                     };
                     crate::rstrace::evd("f:ann", group as u32);
-                    produce(group, 1,
-                        st.producer_output[0].load(Ordering::Relaxed) as *mut F128,
-                        st.producer_output[1].load(Ordering::Relaxed) as *mut F128,
-                        if half.is_some() { &st.evens } else { core::ptr::null() });
+                    let output0 = st.producer_output[0].load(Ordering::Relaxed) as *mut F128;
+                    let output1 = st.producer_output[1].load(Ordering::Relaxed) as *mut F128;
+                    let done = core::cell::Cell::new(false);
+                    if let Some(fold_half) = half {
+                        let fold_ready = || {
+                            fold_half(output0, 2 * group, false);
+                            crate::rstrace::evd("f:half", group as u32);
+                        };
+                        let progress = SeedProgress {
+                            evens: Some(&st.evens),
+                            early: Some(EarlyHalf { threshold: 16 * epoch, done: &done, fold: &fold_ready }),
+                        };
+                        produce(group, 1, output0, output1, progress);
+                    } else {
+                        produce(group, 1, output0, output1, SeedProgress::default());
+                    }
+                    half_done = done.get();
                     unsafe { core::arch::x86_64::_mm_sfence() };
                     st.witness_done.store(epoch, Ordering::Release);
                     crate::rstrace::evd("f:prod", group as u32);
-                    if let Some(h) = half {
+                    if let Some(h) = half.filter(|_| !half_done) {
                         loop {
                             if st.seeded.load(Ordering::Acquire) > i {
                                 break;
@@ -2288,7 +2370,7 @@ fn st_fmp_run_claimed(
                 let output1 = st.producer_output[1].load(Ordering::Relaxed) as *mut F128;
                 crate::rstrace::evd("mp:claim", (2 * group) as u32);
                 produce(group, 0, output0, output1,
-                    if half.is_some() { &st.evens } else { core::ptr::null() });
+                    SeedProgress { evens: half.map(|_| &st.evens), early: None });
                 unsafe { core::arch::x86_64::_mm_sfence() };
                 crate::rstrace::evd("mp:prod", group as u32);
                 while st.witness_done.load(Ordering::Acquire) < epoch {
@@ -2339,7 +2421,7 @@ fn st_fmp_run_claimed(
                 epoch += 1;
                 st.group.store(first_r / 2, Ordering::Relaxed);
                 st.announced.store(epoch, Ordering::Release);
-                produce(first_r / 2, 0, output0, output1, core::ptr::null());
+                produce(first_r / 2, 0, output0, output1, SeedProgress::default());
                 unsafe { core::arch::x86_64::_mm_sfence() };
                 crate::rstrace::evd("mp:prod", (first_r / 2) as u32);
                 while st.witness_done.load(Ordering::Acquire) < epoch {
@@ -2417,7 +2499,7 @@ fn st_fmp_run_claimed(
                 let o0 = ps.producer_output[0].load(Ordering::Relaxed) as *mut F128;
                 let o1 = ps.producer_output[1].load(Ordering::Relaxed) as *mut F128;
                 helpers[p].0.fetch_add(1, Ordering::SeqCst);
-                let ran = produce(g, 32, o0, o1, &ps.evens);
+                let ran = produce(g, 32, o0, o1, SeedProgress { evens: Some(&ps.evens), early: None });
                 unsafe { core::arch::x86_64::_mm_sfence() };
                 helpers[p].0.fetch_sub(1, Ordering::Release);
                 if ran == 0 {
@@ -2674,8 +2756,11 @@ unsafe fn st_fmp_fold4_range(
     }
 }
 
+/// Fold all live lanes in the selected row groups of an even task.
 ///
 /// # Safety
+/// The producer must have published every selected row. The caller owns
+/// those rows exclusively until the corresponding fold has completed.
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -2702,7 +2787,7 @@ unsafe fn st_fmp_fold4_groups(
             let region = bufp.add(block * 64 * row_len);
             let tw = &tw4[block];
             for j in js.clone() {
-                let lanes4 = row_lanes(r + j * sub_stride, row_len, lanes4_tail).min(60);
+                let lanes4 = row_lanes(r + j * sub_stride, row_len, lanes4_tail);
                 kernels::butterfly_fused_4layer_cached(
                     region.add(j * g4_base * row_len),
                     g4_stride,
@@ -4827,15 +4912,14 @@ impl AdditiveNttF128 {
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
         let produce = msg.producer().map(|produce| {
-            move |group, role, output0, output1, evens: *const std::sync::atomic::AtomicUsize| {
+            move |group, role, output0, output1, progress: SeedProgress<'_>| {
                 let target = WitnessSeedTarget {
                     output: [output0, output1],
                     odd_tail: if seed_odd_tail { odd_tail } else { 0 },
-                    stage_perm, right: seed_right, dense: seed_dense, evens,
-                    ran: core::cell::Cell::new(0),
+                    stage_perm, right: seed_right, dense: seed_dense, progress: OctaProgress::new(progress),
                 };
                 produce(src_addr as *mut F128, group, role, Some(&target));
-                target.ran.get()
+                target.progress.finish()
             }
         });
         const PARALLEL_TASK_THRESHOLD: usize = 32;
@@ -4864,12 +4948,6 @@ impl AdditiveNttF128 {
                 target_feature = "avx512f",
                 target_feature = "vpclmulqdq"
             ))]
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "vpclmulqdq"
-            ))]
             let half_fold = |bufp: *mut F128, r: usize, second: bool| {
                 unsafe {
                     if r & 1 == 1 {
@@ -4881,6 +4959,12 @@ impl AdditiveNttF128 {
                     st_fmp_fold4_groups(bufp, row_len, sub_stride, r, lanes4_tail, stage_perm, &tw4, if second { 2..4 } else { 0..2 });
                 }
             };
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "vpclmulqdq"
+            ))]
             if direct_publish && st_fmp_run(
                 sub_stride, row_len, &seed, &fold4, &publish2,
                 Some(&|bufp, r, helper| unsafe {
@@ -4888,7 +4972,7 @@ impl AdditiveNttF128 {
                     st_fmp_fold4_range(bufp, row_len, sub_stride, r, lanes4_tail, stage_perm, &tw4, start, count, raw7);
                 }),
                 (r_even_half_ok(row_len, lanes4_tail)).then_some(&half_fold as &(dyn Fn(*mut F128, usize, bool) + Sync)),
-                produce.as_ref().map(|f| f as &(dyn Fn(usize, usize, *mut F128, *mut F128, *const std::sync::atomic::AtomicUsize) -> usize + Sync)), after,
+                produce.as_ref().map(|f| f as &StProducer<'_>), after,
             )
             {
                 return after.is_some();
@@ -10470,7 +10554,7 @@ mod generated_pair_dispatch_tests {
             impl Drop for Guard<'_>{fn drop(&mut self){self.0.fetch_sub(1,AcqRel);}}
             let enter=||{live.fetch_add(1,AcqRel);Guard(&live)};
             let fail=|point|{if injection==point && !injected.swap(true,AcqRel){panic!("injected octa dispatch point {point}")}};
-            let produce=|group:usize,role:usize,out0:*mut F128,out1:*mut F128,_evens:*const std::sync::atomic::AtomicUsize| -> usize {
+            let produce=|group:usize,role:usize,out0:*mut F128,out1:*mut F128,_progress:SeedProgress<'_>| -> usize {
                 if role>=2 {return 0;}
                 let _guard=enter();assert!(group<1024 && role<2);
                 assert_eq!(counts[2*group+role].fetch_add(1,Relaxed),0);
@@ -10534,8 +10618,8 @@ mod generated_pair_dispatch_tests {
                 assert!(counts.iter().all(|v|v.load(Relaxed)==1));
                 after_count.fetch_add(1,Relaxed);
             };
-            if !generating {for group in 0..1024{produce(group,0,core::ptr::null_mut(),core::ptr::null_mut(),core::ptr::null());produce(group,1,core::ptr::null_mut(),core::ptr::null_mut(),core::ptr::null());}}
-            let producer=generating.then_some(&produce as &(dyn Fn(usize,usize,*mut F128,*mut F128,*const std::sync::atomic::AtomicUsize)->usize+Sync));
+            if !generating {for group in 0..1024{produce(group,0,core::ptr::null_mut(),core::ptr::null_mut(),SeedProgress::default());produce(group,1,core::ptr::null_mut(),core::ptr::null_mut(),SeedProgress::default());}}
+            let producer=generating.then_some(&produce as &StProducer<'_>);
             let claim=StFmpClaim::take().expect("previous call leaked its claim");
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||pool.install(||st_fmp_run_claimed(
                 2048,64,&seed,&fold,&publish,Some(&assist),None,producer,Some(&after),&pairs,nbuf,balanced,claim))));
@@ -10696,7 +10780,7 @@ mod octa_seed_geometry_tests {
             let mut expected=vec![poison;2*512*64+8];let mut actual=expected.clone();
             unsafe {
                 for parity in 0..2{seed_compact_witness_group(expected.as_mut_ptr().add(4+parity*512*64),input.as_ptr(),parity,64,tail,perm,right,&dense);}
-                let target=WitnessSeedTarget{output:[actual.as_mut_ptr().add(4),actual.as_mut_ptr().add(4+512*64)],odd_tail:tail,stage_perm:perm,right,dense,evens:core::ptr::null(),ran:core::cell::Cell::new(0)};
+                let target=WitnessSeedTarget{output:[actual.as_mut_ptr().add(4),actual.as_mut_ptr().add(4+512*64)],odd_tail:tail,stage_perm:perm,right,dense,progress:OctaProgress::new(SeedProgress::default())};
                 // Actual producer order: roles process alternating kpair, each
                 // fully consumes its reusable local input before overwriting.
                 let mut local=[F128::ZERO;8*128];
@@ -10710,7 +10794,7 @@ mod octa_seed_geometry_tests {
             assert!(actual[..4].iter().chain(actual[actual.len()-4..].iter()).all(|v|*v==poison));
             let mut wrong=vec![poison;2*512*64+8];let mut local=input[..1024].to_vec();
             for lane in 0..128{local.swap(lane,4*128+lane);}
-            unsafe {let target=WitnessSeedTarget{output:[wrong.as_mut_ptr().add(4),wrong.as_mut_ptr().add(4+512*64)],odd_tail:tail,stage_perm:perm,right,dense,evens:core::ptr::null(),ran:core::cell::Cell::new(0)};target.seed_octa(local.as_ptr(),0);}
+            unsafe {let target=WitnessSeedTarget{output:[wrong.as_mut_ptr().add(4),wrong.as_mut_ptr().add(4+512*64)],odd_tail:tail,stage_perm:perm,right,dense,progress:OctaProgress::new(SeedProgress::default())};target.seed_octa(local.as_ptr(),0);}
             // Compare one independently selected output lane affected by q0.
             assert_ne!(wrong[4],expected[4]);negative_controls+=1;cases+=1;
         }}}}
@@ -10720,9 +10804,9 @@ mod octa_seed_geometry_tests {
 
 /// Proof-local immutable coefficient preparation for incremental witness seeding.
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="vpclmulqdq"))]
-pub struct WitnessWindowSeed<'a>{target:&'a WitnessSeedTarget,prepared:[F128;8]}
+pub struct WitnessWindowSeed<'a>{target:&'a WitnessSeedTarget<'a>,prepared:[F128;8]}
 #[cfg(all(target_os="linux",target_arch="x86_64",target_feature="avx512f",target_feature="avx512bw",target_feature="vpclmulqdq"))]
-impl WitnessSeedTarget{
+impl WitnessSeedTarget<'_>{
  #[inline(always)]
  pub fn prepare_windows(&self)->WitnessWindowSeed<'_>{
   let ts=[self.right,self.dense[0],self.dense[1],self.dense[2]];
@@ -10785,7 +10869,7 @@ mod witness_window_tests{
   for low in[false,true]{for odd_tail in[0,4]{for stage_perm in[false,true]{for kpair in[0,1,15,31]{
    let mut old:[Vec<F128>;2]=core::array::from_fn(|_|vec![poison;512*64]);let mut new=old.clone();
    let right=F128{lo:next(),hi:next()};let dense=[F128{lo:next(),hi:if low{0}else{next()}},F128{lo:next(),hi:next()},F128{lo:next(),hi:next()}];
-   let target=|out:&mut[Vec<F128>;2]|WitnessSeedTarget{output:[out[0].as_mut_ptr(),out[1].as_mut_ptr()],odd_tail,stage_perm,right,dense,evens:core::ptr::null(),ran:core::cell::Cell::new(0)};
+   let target=|out:&mut[Vec<F128>;2]|WitnessSeedTarget{output:[out[0].as_mut_ptr(),out[1].as_mut_ptr()],odd_tail,stage_perm,right,dense,progress:OctaProgress::new(SeedProgress::default())};
    target(&mut old).seed_octa(input.as_ptr(),kpair);
    let new_target=target(&mut new);let windows=new_target.prepare_windows();
    for(first,count)in core::iter::once((4,4)).chain((8..120).step_by(8).map(|first|(first,8))).chain([(120,8),(0,4)]){windows.seed_range_full(input.as_ptr(),kpair,first,count);}
@@ -10982,6 +11066,194 @@ fn raw7_ranked_encoder_and_callback_match_parent() {
 #[cfg(test)]
 mod st2_tests {
     use super::*;
+
+    #[test]
+    fn early_half_matches_joined_fold_for_both_layouts() {
+        use core::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for perm in [false, true] {
+            for delayed in [false, true] {
+                for epoch in [1, 3] {
+                    let evens = AtomicUsize::new(16 * (epoch - 1));
+                    let rows = [const { Cell::new(0usize) }; 64];
+                    let done = Cell::new(false);
+                    let calls = Cell::new(0);
+                    let transform = |second: bool| {
+                        let (stride, base) = if perm { (1, 16) } else { (4, 1) };
+                        for j in if second { 2..4 } else { 0..2 } {
+                            for t in 0..16 {
+                                let row = j * base + t * stride;
+                                assert_eq!(rows[row].get(), row + 1);
+                                rows[row].set((row + 1) * 3);
+                            }
+                        }
+                    };
+                    let fold = || {
+                        calls.set(calls.get() + 1);
+                        transform(false);
+                    };
+                    let owner = OctaProgress::new(SeedProgress {
+                        evens: Some(&evens),
+                        early: Some(EarlyHalf { threshold: 16 * epoch, done: &done, fold: &fold }),
+                    });
+                    let peer = OctaProgress::new(SeedProgress { evens: Some(&evens), early: None });
+                    let seed = |k, progress: &OctaProgress<'_>| {
+                        for bit in 0..2 {
+                            let row = seed_top_stage_row(2 * k + bit, perm);
+                            assert_eq!(rows[row].replace(row + 1), 0);
+                        }
+                        progress.complete(k);
+                    };
+                    for k in (0..30).step_by(2) {
+                        seed(k, &owner);
+                        assert!(!done.get());
+                    }
+                    if delayed {
+                        seed(1, &owner);
+                        seed(30, &peer);
+                        assert_eq!(peer.finish(), 1);
+                        assert!(!done.get());
+                        seed(3, &owner);
+                    } else {
+                        seed(30, &owner);
+                        seed(1, &peer);
+                        seed(3, &owner);
+                    }
+                    assert!(done.get());
+                    for k in (5..32).step_by(2) {
+                        seed(k, &owner);
+                    }
+                    assert_eq!(peer.finish() + owner.finish(), 32);
+                    transform(true);
+                    assert_eq!(evens.load(Ordering::Relaxed), 16 * epoch);
+                    assert_eq!(calls.get(), 1);
+                    for (i, row) in rows.iter().enumerate() {
+                        assert_eq!(row.get(), (i + 1) * 3);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx512f", target_feature = "vpclmulqdq"))]
+    #[test]
+    fn early_half_all_lanes_match_separate_suffix() {
+        let tw = (0..8).map(|block| kernels::FourBlock::new(core::array::from_fn(|i| {
+            F128::new(31 * block + i as u64, 11 + i as u64)
+        }))).collect::<Vec<_>>();
+        let input = (0..512 * 64 + 8).map(|i| {
+            let x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            F128::new(x, x.rotate_left(27))
+        }).collect::<Vec<_>>();
+        for perm in [false, true] {
+            for tail in [0, 4] {
+                let mut got = input.clone();
+                let mut expected = input.clone();
+                unsafe {
+                    let a = got.as_mut_ptr().add(4);
+                    let b = expected.as_mut_ptr().add(4);
+                    st_fmp_fold4_range(b, 64, 2048, 14, tail, perm, &tw, 0, 60, false);
+                    st_fmp_fold4_range(b, 64, 2048, 14, tail, perm, &tw, 60, 4, false);
+                    st_fmp_fold4_groups(a, 64, 2048, 14, tail, perm, &tw, 0..2);
+                    for k in 0..64 {
+                        let row = seed_top_stage_row(k, perm);
+                        for block in 0..8 {
+                            let pos = 4 + (64 * block + row) * 64;
+                            let wanted = if (k / 2) % 2 == 0 { &expected } else { &input };
+                            assert_eq!(&got[pos..pos + 64], &wanted[pos..pos + 64]);
+                        }
+                    }
+                    st_fmp_fold4_groups(a, 64, 2048, 14, tail, perm, &tw, 2..4);
+                }
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn early_half_batches_publication_across_worker_splits() {
+        use core::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for delay in 0..=32 {
+            let evens = AtomicUsize::new(0);
+            let done = Cell::new(false);
+            let at = Cell::new(None);
+            let issued = Cell::new(0);
+            let fold = || { assert!(at.replace(Some(issued.get())).is_none()); };
+            let owner = OctaProgress::new(SeedProgress {
+                evens: Some(&evens),
+                early: Some(EarlyHalf { threshold: 16, done: &done, fold: &fold }),
+            });
+            let peer = OctaProgress::new(SeedProgress { evens: Some(&evens), early: None });
+            let mut publications = 0;
+            for ticket in 0..32 {
+                issued.set(ticket + 1);
+                let worker = if ticket < delay || ticket % 2 == 0 { &owner } else { &peer };
+                let previous = evens.load(Ordering::Relaxed);
+                worker.complete(st2_half_kpair(ticket));
+                publications += usize::from(evens.load(Ordering::Relaxed) != previous);
+            }
+            for worker in [&owner, &peer] {
+                let previous = evens.load(Ordering::Relaxed);
+                worker.finish();
+                publications += usize::from(evens.load(Ordering::Relaxed) != previous);
+            }
+            assert_eq!(evens.load(Ordering::Relaxed), 16);
+            assert!((1..=2).contains(&publications));
+            let fold_at = at.get().unwrap();
+            assert!((16..=19).contains(&fold_at), "delay {delay}, fold at {fold_at}");
+        }
+    }
+
+    #[test]
+    fn early_half_sees_peer_writes_and_join_covers_late_completion() {
+        use core::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for owner_polls in [false, true] {
+            let rows = [const { AtomicUsize::new(0) }; 16];
+            let evens = AtomicUsize::new(0);
+            let done = Cell::new(false);
+            let folds = Cell::new(0);
+            let fold = || {
+                for (i, row) in rows.iter().enumerate() {
+                    assert_eq!(row.load(Ordering::Relaxed), i + 1);
+                }
+                folds.set(folds.get() + 1);
+            };
+            let progress = OctaProgress::new(SeedProgress {
+                evens: Some(&evens),
+                early: Some(EarlyHalf { threshold: 16, done: &done, fold: &fold }),
+            });
+            std::thread::scope(|scope| {
+                for worker in 0..2 {
+                    let (rows, evens) = (&rows, &evens);
+                    scope.spawn(move || {
+                        let peer = OctaProgress::new(SeedProgress { evens: Some(evens), early: None });
+                        for i in (worker..16).step_by(2) {
+                            rows[i].store(i + 1, Ordering::Relaxed);
+                            peer.complete(2 * i);
+                        }
+                        assert_eq!(peer.finish(), 8);
+                    });
+                }
+                if owner_polls {
+                    while !done.get() {
+                        progress.complete(1);
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            assert_eq!(done.get(), owner_polls);
+            if !done.get() { fold(); }
+            assert_eq!(folds.get(), 1);
+        }
+        let inactive = OctaProgress::new(SeedProgress::default());
+        inactive.complete(0);
+        assert_eq!(inactive.finish(), 1);
+    }
 
     #[test]
     fn st2_half_order_and_row_groups() {
