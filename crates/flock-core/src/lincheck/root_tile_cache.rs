@@ -960,8 +960,7 @@ impl RootTileCache {
                 *active = u8::from(!first);
                 crate::rstrace::evd("rf:w1", worker as u32);
         };
-        static C4_FOLD_TEAM: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_FOLDTEAM").is_none());
+        static C4_FOLD_TEAM: crate::KFlag = crate::KFlag(true);
         if r1_assist {
             let planes_addr = planes.as_mut_ptr() as usize;
             let active_addr = active.as_mut_ptr() as usize;
@@ -1048,8 +1047,7 @@ impl RootTileCache {
         // Every element is written below (live blocks by the reduction, the
         // omitted group by the boundary move and fill), so the buffer need not
         // be cleared first. `FLOCK_NO_RF_UNINIT` restores the cleared buffer.
-        static RF_UNINIT: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_RF_UNINIT").is_none());
+        static RF_UNINIT: crate::KFlag = crate::KFlag(true);
         let n_out = output_blocks * 64;
         let mut out: Vec<F128> = if *RF_UNINIT {
             let mut v = Vec::with_capacity(n_out);
@@ -1087,8 +1085,7 @@ impl RootTileCache {
                     }
                 }
             };
-            static C4_RED_TEAM: std::sync::LazyLock<bool> =
-                std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_REDTEAM").is_none());
+            static C4_RED_TEAM: crate::KFlag = crate::KFlag(true);
             if r1_assist {
                 let next_blk = std::sync::atomic::AtomicUsize::new(0);
                 let drain_blocks = || loop {
@@ -1160,8 +1157,7 @@ impl RootTileCache {
                 reduce_worker_plane_block(&planes, stride, &active_workers, source, dst);
             }
         };
-        static C4_RED_TEAM: std::sync::LazyLock<bool> =
-            std::sync::LazyLock::new(|| std::env::var_os("FLOCK_C4_NO_REDTEAM").is_none());
+        static C4_RED_TEAM: crate::KFlag = crate::KFlag(true);
         if *C4_RED_TEAM && crate::flat_par::team_enabled() && crate::flat_par::team_ready() {
             let oa = out.as_mut_ptr() as usize;
             crate::flat_par::team_map_reduce(
