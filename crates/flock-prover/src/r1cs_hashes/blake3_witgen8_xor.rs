@@ -730,10 +730,8 @@ const BYTE_TR: [u8; 64] = [
 // band x back to byte 16q+d with eq_hi[(x & 31) + 32k]
 // (flock_core::zerocheck::univariate_skip_optimized, `tc` fold).
 // `FLOCK_NO_TC=1` keeps the incumbent layout and fold.
-static TC_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TC").is_none());
-static TC2_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TC2").is_none());
+static TC_ON: crate::KFlag = crate::KFlag(true);
+static TC2_ON: crate::KFlag = crate::KFlag(true);
 pub(super) fn tc2_layout_active() -> bool {
     tc_layout_active() && *TC2_ON
 }
@@ -1624,15 +1622,12 @@ unsafe fn ring_prepared_pack_partial_row<const TC: bool>(v: __m512i, subsets_u64
 }
 
 #[cfg(target_os = "linux")]
-static TERN_ACC_PAIR_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_TERN_ACC_PAIR").is_none());
+static TERN_ACC_PAIR_ON: crate::KFlag = crate::KFlag(true);
 
 #[cfg(target_os = "linux")]
-static SEED_XOR_RS_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_SEED_XOR_RS").is_none());
+static SEED_XOR_RS_ON: crate::KFlag = crate::KFlag(true);
 
-static B_STAGE_HOIST_ON: std::sync::LazyLock<bool> =
-    std::sync::LazyLock::new(|| std::env::var_os("FLOCK_NO_B_STAGE_HOIST").is_none());
+static B_STAGE_HOIST_ON: crate::KFlag = crate::KFlag(true);
 
 const OP_SKIP: u8 = 0;
 const OP_FIRST: u8 = 1;
