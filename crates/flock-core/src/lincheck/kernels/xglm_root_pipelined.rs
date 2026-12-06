@@ -466,20 +466,7 @@ static HYBRID_LUT_IDX: HybridLutIdx = HybridLutIdx {
 ))]
 #[inline(always)]
 fn o32a_sf_hybrid_mshift_enabled() -> bool {
-    use core::sync::atomic::{AtomicU8, Ordering};
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    #[cold]
-    #[inline(never)]
-    fn init() -> bool {
-        let on = std::env::var_os("FLOCK_NO_O32A_SF_HYBRID_MSHIFT").is_none();
-        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-        on
-    }
-    match STATE.load(Ordering::Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init(),
-    }
+    true
 }
 
 #[cfg(all(
