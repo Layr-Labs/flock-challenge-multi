@@ -74,3 +74,7 @@ impl core::ops::Deref for KFlag {
         &self.0
     }
 }
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_3666_830: [u8; 3666] = [0u8; 3666];
